@@ -59,9 +59,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "enabled": False,
             "type": "dsh",
             "command": "dsh",
-            "profile": "",
-            "models": {"cheap": "", "strong": ""},
-            "env_passthrough": [],
+            "profile": "headless",
+            "permission_mode": "workspace-write",
+            "approval_policy": "never",
+            "provider": "deepseek-official",
+            "models": {"cheap": "deepseek-flash", "strong": "deepseek-v4-pro"},
+            "env_passthrough": ["DEEPSEEK_API_KEY"],
             "extra_args": [],
         },
     },
@@ -130,10 +133,20 @@ def secrets_env_path(data_dir: Path | None = None) -> Path:
     return (data_dir or get_data_dir()) / ".env"
 
 
+def _allowed_secret_keys() -> frozenset[str]:
+    try:
+        from server.adapters import get_allowed_secret_keys
+
+        return ALLOWED_SECRET_KEYS | get_allowed_secret_keys()
+    except Exception:
+        return ALLOWED_SECRET_KEYS
+
+
 def _validate_secret_key(key: str) -> str:
     clean = str(key or "").strip().upper()
-    if clean not in ALLOWED_SECRET_KEYS or not _ENV_KEY_RE.match(clean):
-        allowed = ", ".join(sorted(ALLOWED_SECRET_KEYS))
+    allowed_keys = _allowed_secret_keys()
+    if clean not in allowed_keys or not _ENV_KEY_RE.match(clean):
+        allowed = ", ".join(sorted(allowed_keys))
         raise TurnoutError("INVALID_ARGUMENT", f"不支持的凭据键名：{key}（目前支持：{allowed}）")
     return clean
 
@@ -142,6 +155,7 @@ def load_secrets(data_dir: Path | None = None) -> dict[str, str]:
     path = secrets_env_path(data_dir)
     if not path.exists():
         return {}
+    allowed_keys = _allowed_secret_keys()
     secrets_map: dict[str, str] = {}
     try:
         for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -150,7 +164,7 @@ def load_secrets(data_dir: Path | None = None) -> dict[str, str]:
                 continue
             k, v = line.split("=", 1)
             key = k.strip()
-            if key not in ALLOWED_SECRET_KEYS:
+            if key not in allowed_keys:
                 continue
             val = v.strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
@@ -206,7 +220,7 @@ def clear_secret(key: str, data_dir: Path | None = None) -> dict[str, Any]:
 
 def secret_status(keys: list[str] | None = None, data_dir: Path | None = None) -> dict[str, dict[str, Any]]:
     vault = load_secrets(data_dir)
-    target_keys = sorted(ALLOWED_SECRET_KEYS) if keys is None else sorted(set(keys))
+    target_keys = sorted(_allowed_secret_keys()) if keys is None else sorted(set(keys))
     out: dict[str, dict[str, Any]] = {}
     for k in target_keys:
         if k in vault:
@@ -389,7 +403,10 @@ def save_backend_settings(
         if strong_model is not None:
             models["strong"] = str(strong_model).strip()
         if mode_options:
-            allowed_opts = {"permission_mode", "approval_policy", "agent", "thinking", "profile", "standalone"}
+            from server.adapters import get_allowed_mode_options
+
+            btype = str(bcfg.get("type", backend)).strip().lower()
+            allowed_opts = get_allowed_mode_options(btype) or get_allowed_mode_options()
             for k, v in mode_options.items():
                 if k not in allowed_opts:
                     raise TurnoutError("INVALID_ARGUMENT", f"不支持的后端模式项：{k}")
@@ -406,46 +423,19 @@ def save_backend_settings(
 
 def list_backend_models(backend: str = "opencode", data_dir: Path | None = None) -> dict[str, Any]:
     """Discover available models for a backend CLI without exposing secrets."""
+    from server.adapters import list_models_for_backend
+
     cfg, _, _ = load_config(data_dir)
     bcfg = (cfg.get("backends") or {}).get(backend)
     if not isinstance(bcfg, dict):
         raise TurnoutError("NO_BACKEND_AVAILABLE", f"未找到后端配置：{backend}")
-    btype = str(bcfg.get("type", backend)).strip().lower()
-    if btype == "opencode":
-        exe, reason = resolve_executable(str(bcfg.get("command", "")))
-        if not exe:
-            raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {backend} 不可用：{reason}")
-        env = build_child_env(bcfg, data_dir=data_dir)
-        try:
-            proc = subprocess.run(
-                [exe, "models"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                shell=False,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise TurnoutError("ADAPTER_ERROR", f"获取模型列表失败：{exc}") from exc
-        if proc.returncode != 0:
-            detail = redact_secrets((proc.stderr or proc.stdout).strip()[:300])
-            raise TurnoutError("ADAPTER_ERROR", f"opencode models 失败：{detail}")
-        models = [line.strip() for line in proc.stdout.splitlines() if line.strip() and "/" in line]
-        return {"backend": backend, "models": models, "source": "cli"}
-    if btype == "dsh":
-        # Verified default in dsh 0.3.0-rc.4 headless config; user may enter custom IDs.
-        return {
-            "backend": backend,
-            "models": ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
-            "source": "preset_hint",
-        }
-    return {"backend": backend, "models": [], "source": "none"}
+    env = build_child_env(bcfg, data_dir=data_dir)
+    return list_models_for_backend(backend, bcfg, env=env)
 
 
 def probe_backends(cfg: dict[str, Any], data_dir: Path | None = None) -> list[dict[str, Any]]:
+    from server.adapters import get_allowed_mode_options
+
     backends = cfg.get("backends") or {}
     vault = load_secrets(data_dir)
     results: list[dict[str, Any]] = []
@@ -466,6 +456,7 @@ def probe_backends(cfg: dict[str, Any], data_dir: Path | None = None) -> list[di
             if str(k).strip()
         }
         models = bcfg.get("models") if isinstance(bcfg.get("models"), dict) else {}
+        option_keys = sorted(get_allowed_mode_options(btype) or get_allowed_mode_options())
         results.append(
             {
                 "name": name,
@@ -477,11 +468,7 @@ def probe_backends(cfg: dict[str, Any], data_dir: Path | None = None) -> list[di
                     "cheap": str(models.get("cheap", "")),
                     "strong": str(models.get("strong", "")),
                 },
-                "mode_options": {
-                    k: bcfg[k]
-                    for k in ("permission_mode", "approval_policy", "agent", "thinking", "profile", "standalone")
-                    if k in bcfg
-                },
+                "mode_options": {k: bcfg[k] for k in option_keys if k in bcfg},
                 "env_present": env_present,
                 "reason": reason,
             }

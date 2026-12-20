@@ -19,6 +19,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from server import __version__  # noqa: E402
+from server.adapters import get_adapter_ui_schemas, get_secret_specs
 from server.config import (  # noqa: E402
     TurnoutError,
     clear_secret,
@@ -298,6 +299,8 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
         "default_backend": summary.get("default_backend", "auto"),
         "backends": summary["backends"],
         "secrets": summary.get("secrets", {}),
+        "adapter_schemas": get_adapter_ui_schemas(),
+        "secret_specs": get_secret_specs(),
         "jobs": jobs,
         "selected": selected,
     }

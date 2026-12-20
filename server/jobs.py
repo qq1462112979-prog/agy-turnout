@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from server.adapters import build_command, select_backend
+from server.adapters import build_command, parse_backend_output, select_backend
 from server.config import (
     TurnoutError,
     atomic_write_json,
@@ -191,70 +191,12 @@ def parse_ndjson_summary(
     except OSError:
         return {"summary": raw_tail, "session_id": None, "usage": None}
 
-    texts: list[str] = []
-    session_id: str | None = None
-    in_tok = out_tok = reason_tok = cache_read = cache_write = 0
-    total_cost = 0.0
-    saw_tokens = False
-    saw_json = False
-
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("{"):
-            continue
-        try:
-            evt = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(evt, dict):
-            continue
-        saw_json = True
-        sid = evt.get("sessionID") or evt.get("session_id")
-        if isinstance(sid, str) and sid:
-            session_id = sid
-
-        etype = evt.get("type")
-        part = evt.get("part") if isinstance(evt.get("part"), dict) else {}
-
-        if etype == "text" and isinstance(part.get("text"), str):
-            texts.append(part["text"])
-        elif etype in ("assistant", "message", "final") and isinstance(evt.get("text"), str):
-            texts.append(evt["text"])
-
-        tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else evt.get("tokens")
-        if isinstance(tokens, dict):
-            saw_tokens = True
-            in_tok += int(tokens.get("input") or 0)
-            out_tok += int(tokens.get("output") or 0)
-            reason_tok += int(tokens.get("reasoning") or 0)
-            cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-            cache_read += int(cache.get("read") or 0)
-            cache_write += int(cache.get("write") or 0)
-        if isinstance(part.get("cost"), (int, float)):
-            total_cost += float(part["cost"])
-
-    usage = None
-    if saw_tokens:
-        usage = {
-            "input_tokens": in_tok,
-            "output_tokens": out_tok,
-            "reasoning_tokens": reason_tok,
-            "cache_read_tokens": cache_read,
-            "cache_write_tokens": cache_write,
-            "total_tokens": in_tok + out_tok + reason_tok,
-            "cost": round(total_cost, 6),
-        }
-
-    if texts:
-        joined = "\n".join(t.strip() for t in texts if t.strip()).strip()
-        if len(joined) > tail_chars:
-            joined = "... [truncated]\n" + joined[-tail_chars:]
-        return {"summary": joined, "session_id": session_id, "usage": usage}
-
-    if saw_json and backend_type == "opencode":
-        return {"summary": raw_tail, "session_id": session_id, "usage": usage}
-
-    return {"summary": raw_tail, "session_id": session_id, "usage": usage}
+    parsed = parse_backend_output(backend_type, content, raw_tail, tail_chars=tail_chars)
+    return {
+        "summary": parsed.summary,
+        "session_id": parsed.session_id,
+        "usage": parsed.usage,
+    }
 
 
 def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Path | None = None) -> dict[str, Any]:
@@ -307,10 +249,18 @@ def start_job(
     wait_sec = max(0, min(int(wait_sec), 30))
     max_summary = int(cfg.get("limits", {}).get("max_summary_chars", 1500))
 
-    bname, bcfg = select_backend(cfg, requested=backend)
-    plan = build_command(bname, bcfg, prompt=prompt, tier=tier, mode=mode, session_id=session_id)
-
     job_id = new_job_id()
+    bname, bcfg = select_backend(cfg, requested=backend)
+    plan = build_command(
+        bname,
+        bcfg,
+        prompt=prompt,
+        tier=tier,
+        mode=mode,
+        session_id=session_id,
+        data_dir=ddir,
+        job_id=job_id,
+    )
     wt_path: Path | None = None
     repo_root: Path | None = None
     base_commit: str | None = None
@@ -481,6 +431,11 @@ def start_job(
         if parsed.get("usage") is not None:
             current["usage"] = parsed["usage"]
         save_job(current, ddir)
+        for temp_file in plan.cleanup_files:
+            try:
+                Path(temp_file).unlink(missing_ok=True)
+            except OSError:
+                pass
         with _LOCK:
             _MONITOR_THREADS.pop(job_id, None)
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   OpticalScrollArea,
   OpticalSegmentedControl,
@@ -7,12 +7,16 @@ import {
 } from '../optical/react/index';
 import { useOpticalContext } from '../optical/react/OpticalProvider';
 import type {
+  AdapterOptionSpec,
+  AdapterUiSchema,
   BackendSummary,
   DispatchMode,
   SaveSettingsArgs,
+  SecretSpec,
   SecretStatusItem,
   ViewMode,
 } from '../types';
+import { OpticalCombobox, type ComboboxOption } from './OpticalCombobox';
 
 export interface SettingsDrawerProps {
   open: boolean;
@@ -22,6 +26,8 @@ export interface SettingsDrawerProps {
   defaultBackend: string;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
+  adapterSchemas?: Record<string, AdapterUiSchema>;
+  secretSpecs?: SecretSpec[];
   modelChoices: Record<string, string[]>;
   modelsLoading: boolean;
   saving: boolean;
@@ -30,12 +36,9 @@ export interface SettingsDrawerProps {
   onSaveSettings: (args: SaveSettingsArgs) => Promise<void>;
 }
 
-type SecretKey = 'DEEPSEEK_API_KEY' | 'OPENCODE_API_KEY';
-type PermissionMode = 'read-only' | 'workspace-write';
-
 const DISPATCH_OPTIONS: readonly { value: DispatchMode; label: string }[] = [
-  { value: 'auto', label: '自动委派' },
-  { value: 'manual', label: '手动确认' },
+  { value: 'auto', label: '自动' },
+  { value: 'manual', label: '手动' },
 ];
 
 const VIEW_OPTIONS: readonly { value: ViewMode; label: string }[] = [
@@ -50,37 +53,137 @@ const THEME_OPTIONS: readonly { value: OpticalTheme; label: string }[] = [
   { value: 'eclipse-red', label: '绯红' },
 ];
 
-const SECRET_KEY_OPTIONS: readonly { value: SecretKey; label: string }[] = [
-  { value: 'DEEPSEEK_API_KEY', label: 'DeepSeek Key' },
-  { value: 'OPENCODE_API_KEY', label: 'OpenCode Key' },
+const FALLBACK_SECRET_SPECS: readonly SecretSpec[] = [
+  { key: 'DEEPSEEK_API_KEY', label: 'DeepSeek Key', required_for_headless: true },
+  { key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false },
 ];
 
-const DSH_PERMISSION_OPTIONS: readonly { value: PermissionMode; label: string }[] = [
-  { value: 'read-only', label: '只读' },
-  { value: 'workspace-write', label: '工作区写入' },
-];
+const FALLBACK_SCHEMAS: Record<string, AdapterUiSchema> = {
+  opencode: {
+    type: 'opencode',
+    display_name: 'OpenCode',
+    options: [
+      { key: 'standalone', label: '独立运行', kind: 'boolean', default: true, hint: '避免复用外部守护进程' },
+      { key: 'thinking', label: '深度思考', kind: 'boolean', default: false, hint: '输出思考链' },
+      {
+        key: 'agent',
+        label: 'Agent 角色',
+        kind: 'combobox',
+        default: '',
+        choices: [
+          { value: '', label: '默认' },
+          { value: 'build', label: 'build' },
+          { value: 'plan', label: 'plan' },
+        ],
+        placeholder: '默认（或自定义）',
+      },
+    ],
+    secrets: [{ key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false }],
+  },
+  dsh: {
+    type: 'dsh',
+    display_name: 'DSH',
+    options: [
+      {
+        key: 'permission_mode',
+        label: '写入权限',
+        kind: 'select',
+        default: 'workspace-write',
+        choices: [
+          { value: 'read-only', label: '只读' },
+          { value: 'workspace-write', label: '可写' },
+        ],
+        hint: '仅对 rw 生效',
+      },
+      {
+        key: 'approval_policy',
+        label: '审批策略',
+        kind: 'select',
+        default: 'never',
+        choices: [
+          { value: 'never', label: '免审' },
+          { value: 'ask', label: '询问' },
+        ],
+        hint: '无头后台建议免审',
+      },
+      {
+        key: 'provider',
+        label: '模型提供商',
+        kind: 'combobox',
+        default: 'deepseek-official',
+        choices: [{ value: 'deepseek-official', label: 'deepseek-official' }],
+        placeholder: 'deepseek-official',
+      },
+    ],
+    secrets: [
+      {
+        key: 'DEEPSEEK_API_KEY',
+        label: 'DeepSeek Key',
+        required_for_headless: true,
+        hint: 'DSH 无头模式需先在下方「密钥保险箱」填入 DEEPSEEK_API_KEY 方可运行。',
+      },
+    ],
+  },
+};
+
+function SectionBlock(props: { eyebrow: string; children: React.ReactNode }) {
+  return (
+    <section className="space-y-2">
+      <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+        {props.eyebrow}
+      </div>
+      <div className="rounded-opt-lg bg-surface-1 divide-y divide-divider">{props.children}</div>
+    </section>
+  );
+}
 
 function SwitchRow(props: {
   label: string;
-  hint: string;
+  hint?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
   const { label, hint, checked, onChange } = props;
   return (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex items-center justify-between gap-3 px-3.5 py-3">
       <div className="min-w-0">
-        <div className="text-xs text-ink-primary truncate">{label}</div>
-        <div className="text-[11px] text-ink-muted truncate">{hint}</div>
+        <div className="text-xs font-medium text-ink-primary truncate">{label}</div>
+        {hint ? <div className="text-[11px] text-ink-muted truncate mt-0.5">{hint}</div> : null}
       </div>
       <button
         type="button"
         role="switch"
         aria-checked={checked}
         aria-label={label}
-        className="optical-switch"
+        className="optical-switch shrink-0"
         onClick={() => onChange(!checked)}
       />
+    </div>
+  );
+}
+
+function InlineSegmentedRow<T extends string>(props: {
+  label: string;
+  hint?: string;
+  options: readonly { value: T; label: string }[];
+  value: T;
+  onChange: (next: T) => void;
+}) {
+  const { label, hint, options, value, onChange } = props;
+  return (
+    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+      <div className="min-w-0">
+        <div className="text-xs font-medium text-ink-primary truncate">{label}</div>
+        {hint ? <div className="text-[11px] text-ink-muted truncate mt-0.5">{hint}</div> : null}
+      </div>
+      <div className="shrink-0">
+        <OpticalSegmentedControl
+          options={options}
+          value={value}
+          onChange={onChange}
+          ariaLabel={label}
+        />
+      </div>
     </div>
   );
 }
@@ -94,6 +197,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     defaultBackend,
     backends,
     secrets,
+    adapterSchemas,
+    secretSpecs,
     modelChoices,
     modelsLoading,
     saving,
@@ -105,22 +210,32 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const optical = useOpticalContext();
   const { config, updateConfig } = useOpticalConfig();
 
+  const resolvedSecretSpecs = useMemo<readonly SecretSpec[]>(() => {
+    if (secretSpecs && secretSpecs.length > 0) return secretSpecs;
+    return FALLBACK_SECRET_SPECS;
+  }, [secretSpecs]);
+
   const [activeBackend, setActiveBackend] = useState<string>(
     defaultBackend === 'auto' ? (backends[0]?.name ?? '') : defaultBackend,
   );
   const [enabled, setEnabled] = useState<boolean>(false);
   const [cheapModel, setCheapModel] = useState<string>('');
   const [strongModel, setStrongModel] = useState<string>('');
-  const [standalone, setStandalone] = useState<boolean>(false);
-  const [thinking, setThinking] = useState<boolean>(false);
-  const [agent, setAgent] = useState<string>('');
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>('read-only');
-  const [secretKey, setSecretKey] = useState<SecretKey>('DEEPSEEK_API_KEY');
+  const [optionDraft, setOptionDraft] = useState<Record<string, unknown>>({});
+  const [secretKey, setSecretKey] = useState<string>(
+    resolvedSecretSpecs[0]?.key ?? 'DEEPSEEK_API_KEY',
+  );
   const [secretValue, setSecretValue] = useState<string>('');
   const [secretBusy, setSecretBusy] = useState<boolean>(false);
   const autoRequestedBackends = useRef<Set<string>>(new Set());
 
   const backend = backends.find((item) => item.name === activeBackend) ?? null;
+
+  const activeSchema: AdapterUiSchema | null = useMemo(() => {
+    if (!backend) return null;
+    const key = backend.type.toLowerCase();
+    return adapterSchemas?.[key] ?? FALLBACK_SCHEMAS[key] ?? null;
+  }, [adapterSchemas, backend]);
 
   const backendKey = backend
     ? [
@@ -128,10 +243,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         backend.enabled ? '1' : '0',
         backend.models.cheap,
         backend.models.strong,
-        String(backend.mode_options['standalone']),
-        String(backend.mode_options['thinking']),
-        String(backend.mode_options['permission_mode']),
-        typeof backend.mode_options['agent'] === 'string' ? backend.mode_options['agent'] : '',
+        JSON.stringify(backend.mode_options ?? {}),
       ].join('|')
     : '';
 
@@ -142,7 +254,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
         onClose();
       }
@@ -156,16 +268,16 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     setEnabled(backend.enabled);
     setCheapModel(backend.models.cheap);
     setStrongModel(backend.models.strong);
-    setStandalone(backend.mode_options['standalone'] === true);
-    setThinking(backend.mode_options['thinking'] === true);
-    const rawAgent = backend.mode_options['agent'];
-    setAgent(typeof rawAgent === 'string' ? rawAgent : '');
-    setPermissionMode(
-      backend.mode_options['permission_mode'] === 'workspace-write'
-        ? 'workspace-write'
-        : 'read-only',
-    );
-    // Re-hydrate the draft only when the selected backend or its persisted values change.
+    const nextDraft: Record<string, unknown> = { ...(backend.mode_options ?? {}) };
+    if (activeSchema) {
+      for (const spec of activeSchema.options) {
+        if (nextDraft[spec.key] === undefined && spec.default !== undefined) {
+          nextDraft[spec.key] = spec.default;
+        }
+      }
+    }
+    setOptionDraft(nextDraft);
+    // Re-hydrate draft only when selected backend or persisted config changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backendKey]);
 
@@ -176,6 +288,13 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   }, [activeBackend, backends]);
 
   useEffect(() => {
+    if (!resolvedSecretSpecs.some((s) => s.key === secretKey)) {
+      const first = resolvedSecretSpecs[0]?.key;
+      if (first) setSecretKey(first);
+    }
+  }, [resolvedSecretSpecs, secretKey]);
+
+  useEffect(() => {
     if (!open || !activeBackend) return;
     if (modelChoices[activeBackend] !== undefined) return;
     if (modelsLoading) return;
@@ -184,30 +303,59 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     onRefreshModels(activeBackend);
   }, [open, activeBackend, modelChoices, modelsLoading, onRefreshModels]);
 
+  const modelComboboxOptions: ComboboxOption[] = useMemo(() => {
+    const raw = modelChoices[activeBackend] ?? [];
+    const seen = new Set<string>();
+    const out: ComboboxOption[] = [];
+    for (const item of raw) {
+      if (item && !seen.has(item)) {
+        seen.add(item);
+        out.push({ value: item, label: item });
+      }
+    }
+    return out;
+  }, [activeBackend, modelChoices]);
+
+  const missingRequiredSecrets = useMemo(() => {
+    if (!activeSchema) return [];
+    return activeSchema.secrets.filter(
+      (sec) => sec.required_for_headless && secrets[sec.key]?.configured !== true,
+    );
+  }, [activeSchema, secrets]);
+
+  const handleOptionChange = (key: string, value: unknown) => {
+    setOptionDraft((prev) => ({ ...prev, [key]: value }));
+  };
+
   const handleSaveBackend = () => {
     if (!backend) return;
-    const modeOptions: Record<string, unknown> = { ...backend.mode_options };
-    if (backend.name === 'opencode') {
-      modeOptions['standalone'] = standalone;
-      modeOptions['thinking'] = thinking;
-      modeOptions['agent'] = agent.trim();
-    } else if (backend.name === 'dsh') {
-      modeOptions['permission_mode'] = permissionMode;
+    const modeOptions: Record<string, unknown> = {};
+    if (activeSchema) {
+      for (const spec of activeSchema.options) {
+        const val = optionDraft[spec.key];
+        if (spec.kind === 'boolean') {
+          modeOptions[spec.key] = val === true;
+        } else if (typeof val === 'string') {
+          modeOptions[spec.key] = val.trim();
+        } else if (val !== undefined) {
+          modeOptions[spec.key] = val;
+        }
+      }
     }
     void onSaveSettings({
       backend: backend.name,
       enabled,
-      cheap_model: cheapModel,
-      strong_model: strongModel,
+      cheap_model: cheapModel.trim(),
+      strong_model: strongModel.trim(),
       mode_options: modeOptions,
     });
   };
 
   const handleWriteSecret = async () => {
-    if (!secretValue) return;
+    if (!secretValue.trim()) return;
     setSecretBusy(true);
     try {
-      await onSaveSettings({ secret_key: secretKey, secret_value: secretValue });
+      await onSaveSettings({ secret_key: secretKey, secret_value: secretValue.trim() });
       setSecretValue('');
     } finally {
       setSecretBusy(false);
@@ -224,9 +372,85 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     }
   };
 
+  const renderSchemaOption = (spec: AdapterOptionSpec) => {
+    const rawVal = optionDraft[spec.key] ?? spec.default;
+
+    if (spec.kind === 'boolean') {
+      const checked = rawVal === true;
+      return (
+        <SwitchRow
+          key={spec.key}
+          label={spec.label}
+          hint={spec.hint}
+          checked={checked}
+          onChange={(next) => handleOptionChange(spec.key, next)}
+        />
+      );
+    }
+
+    if (spec.kind === 'select' && spec.choices && spec.choices.length > 0 && spec.choices.length <= 3) {
+      const strVal = typeof rawVal === 'string' && rawVal ? rawVal : (spec.choices[0]?.value ?? '');
+      return (
+        <InlineSegmentedRow
+          key={spec.key}
+          label={spec.label}
+          hint={spec.hint}
+          options={spec.choices}
+          value={strVal}
+          onChange={(next) => handleOptionChange(spec.key, next)}
+        />
+      );
+    }
+
+    if (spec.kind === 'combobox') {
+      const strVal = typeof rawVal === 'string' ? rawVal : '';
+      const opts: ComboboxOption[] = (spec.choices ?? []).map((c) => ({
+        value: c.value,
+        label: c.label,
+      }));
+      return (
+        <div key={spec.key} className="flex items-center gap-3 px-3.5 py-2.5">
+          <div className="w-[72px] shrink-0">
+            <div className="text-xs font-medium text-ink-primary truncate">{spec.label}</div>
+          </div>
+          <OpticalCombobox
+            value={strVal}
+            onChange={(next) => handleOptionChange(spec.key, next)}
+            options={opts}
+            placeholder={spec.placeholder ?? '选择或输入'}
+            ariaLabel={spec.label}
+          />
+        </div>
+      );
+    }
+
+    const textVal = typeof rawVal === 'string' ? rawVal : '';
+    return (
+      <div key={spec.key} className="flex items-center gap-3 px-3.5 py-2.5">
+        <div className="w-[72px] shrink-0">
+          <div className="text-xs font-medium text-ink-primary truncate">{spec.label}</div>
+        </div>
+        <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
+          <input
+            type="text"
+            value={textVal}
+            onChange={(event) => handleOptionChange(spec.key, event.target.value)}
+            placeholder={spec.placeholder}
+            aria-label={spec.label}
+            spellCheck={false}
+            className="w-full rounded-opt-md bg-surface-2 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none transition-colors duration-150"
+          />
+        </div>
+      </div>
+    );
+  };
+
   const currentSecret = secrets[secretKey];
-  const choices = modelChoices[activeBackend] ?? [];
   const secretDisabled = saving || secretBusy;
+  const defaultBackendOptions = [
+    { value: 'auto', label: '自动' },
+    ...backends.map((item) => ({ value: item.name, label: item.name })),
+  ];
 
   return (
     <>
@@ -237,58 +461,258 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         onClick={onClose}
       />
       <aside
-        className="optical-drawer flex flex-col overflow-hidden"
+        role="dialog"
+        aria-modal="true"
+        className="optical-drawer optical-prism prism-hover flex flex-col overflow-hidden"
         data-open={open ? 'true' : 'false'}
         aria-hidden={!open}
         aria-label="插件设置"
       >
-        <header className="flex items-center justify-between gap-3 border-b border-divider px-4 py-3">
-          <h2 className="text-sm font-medium text-ink-primary">配置与外观</h2>
+        <header className="flex items-center justify-between gap-3 border-b border-divider px-4 py-3.5 shrink-0">
+          <div className="min-w-0">
+            <div className="text-[10px] font-mono uppercase tracking-wider text-ink-subtle">
+              TURNOUT CONFIG
+            </div>
+            <h2 className="text-sm font-medium text-ink-primary mt-0.5">配置与外观</h2>
+          </div>
           <button
             type="button"
-            className="optical-btn-ghost rounded-full px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer"
+            className="optical-btn-ghost w-7 h-7 rounded-full flex items-center justify-center text-sm cursor-pointer"
             aria-label="关闭设置"
             onClick={onClose}
           >
-            关闭
+            ×
           </button>
         </header>
 
         <OpticalScrollArea
           meltSurface="surface-2"
           className="flex-1 min-h-0"
-          viewportClassName="h-full p-4 space-y-5"
+          viewportClassName="h-full px-4 py-5 space-y-6"
         >
-          <section className="space-y-2.5">
-            <div className="text-[11px] font-medium uppercase tracking-wide text-ink-muted">
-              工作流模式
-            </div>
-            <div className="space-y-2">
-              <div className="text-xs text-ink-secondary">委派模式</div>
-              <OpticalSegmentedControl
-                options={DISPATCH_OPTIONS}
-                value={dispatchMode}
-                onChange={(value) => onSetModes({ dispatch_mode: value })}
-                ariaLabel="委派模式"
+          {/* 01 // Workflow & Default Routing */}
+          <SectionBlock eyebrow="01 / 工作流">
+            <InlineSegmentedRow
+              label="委派模式"
+              options={DISPATCH_OPTIONS}
+              value={dispatchMode}
+              onChange={(value) => onSetModes({ dispatch_mode: value })}
+            />
+            <InlineSegmentedRow
+              label="面板视图"
+              options={VIEW_OPTIONS}
+              value={viewMode}
+              onChange={(value) => onSetModes({ view_mode: value })}
+            />
+            {defaultBackendOptions.length <= 3 ? (
+              <InlineSegmentedRow
+                label="默认后端"
+                options={defaultBackendOptions}
+                value={defaultBackend}
+                onChange={(value) => void onSaveSettings({ default_backend: value })}
               />
-            </div>
-            <div className="space-y-2">
-              <div className="text-xs text-ink-secondary">面板视图</div>
-              <OpticalSegmentedControl
-                options={VIEW_OPTIONS}
-                value={viewMode}
-                onChange={(value) => onSetModes({ view_mode: value })}
-                ariaLabel="面板视图"
-              />
-            </div>
-          </section>
+            ) : (
+              <div className="flex items-center gap-3 px-3.5 py-2.5">
+                <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
+                  默认后端
+                </div>
+                <OpticalCombobox
+                  value={defaultBackend}
+                  onChange={(value) => void onSaveSettings({ default_backend: value })}
+                  options={defaultBackendOptions}
+                  ariaLabel="默认后端"
+                />
+              </div>
+            )}
+          </SectionBlock>
 
-          <section className="space-y-2.5">
-            <div className="text-[11px] font-medium uppercase tracking-wide text-ink-muted">
-              光学外观
+          {/* 02 // Backend Adapter & Model Selection (100% Schema-Driven) */}
+          <SectionBlock eyebrow="02 / 子代理与模型">
+            {backends.length > 0 ? (
+              <div
+                className="flex items-center justify-between gap-2 px-3 py-2"
+                role="tablist"
+                aria-label="编辑目标后端"
+              >
+                <div className="flex flex-wrap items-center gap-1">
+                  {backends.map((item) => (
+                    <button
+                      key={item.name}
+                      type="button"
+                      role="tab"
+                      className="optical-file-tab inline-flex items-center gap-1.5"
+                      aria-selected={item.name === activeBackend}
+                      onClick={() => setActiveBackend(item.name)}
+                    >
+                      <span
+                        className={`inline-block h-1.5 w-1.5 rounded-full ${
+                          item.enabled && item.available ? 'bg-status-success' : 'bg-ink-subtle'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span>{item.name}</span>
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={modelsLoading || !activeBackend}
+                  onClick={() => {
+                    if (activeBackend) onRefreshModels(activeBackend);
+                  }}
+                  className="optical-btn-ghost rounded-full px-2.5 py-1 text-[11px] font-medium min-w-[60px] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                >
+                  {modelsLoading ? '刷新中…' : '刷新模型'}
+                </button>
+              </div>
+            ) : (
+              <div className="px-3.5 py-3 text-xs text-ink-muted">暂无已配置后端</div>
+            )}
+
+            {backend ? (
+              <>
+                <SwitchRow
+                  label={`启用 ${activeSchema?.display_name ?? backend.name}`}
+                  hint={backend.available ? `已就绪 · ${backend.type}` : (backend.reason ?? '未检测到 CLI')}
+                  checked={enabled}
+                  onChange={setEnabled}
+                />
+
+                <div className="flex items-center gap-3 px-3.5 py-2.5">
+                  <div className="w-[72px] shrink-0">
+                    <div className="text-xs font-medium text-ink-primary">Cheap</div>
+                    <div className="text-[10px] text-ink-subtle">轻量任务</div>
+                  </div>
+                  <OpticalCombobox
+                    value={cheapModel}
+                    onChange={setCheapModel}
+                    options={modelComboboxOptions}
+                    placeholder="选择或输入轻量模型"
+                    ariaLabel="Cheap 模型"
+                    mono
+                    loading={modelsLoading}
+                    onRefresh={() => onRefreshModels(backend.name)}
+                  />
+                </div>
+
+                <div className="flex items-center gap-3 px-3.5 py-2.5">
+                  <div className="w-[72px] shrink-0">
+                    <div className="text-xs font-medium text-ink-primary">Strong</div>
+                    <div className="text-[10px] text-ink-subtle">复杂任务</div>
+                  </div>
+                  <OpticalCombobox
+                    value={strongModel}
+                    onChange={setStrongModel}
+                    options={modelComboboxOptions}
+                    placeholder="选择或输入强力模型"
+                    ariaLabel="Strong 模型"
+                    mono
+                    loading={modelsLoading}
+                    onRefresh={() => onRefreshModels(backend.name)}
+                  />
+                </div>
+
+                {(activeSchema?.options ?? []).map((spec) => renderSchemaOption(spec))}
+
+                {missingRequiredSecrets.length > 0 ? (
+                  <div className="px-3.5 py-2.5">
+                    {missingRequiredSecrets.map((sec) => (
+                      <div
+                        key={sec.key}
+                        className="rounded-opt-md bg-surface-2 px-3 py-2 text-[11px] leading-relaxed text-status-warning"
+                      >
+                        {sec.hint || `运行此后端前需先在下方「密钥保险箱」配置 ${sec.key}。`}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="flex items-center justify-between gap-3 px-3.5 py-3">
+                  <span className="text-[11px] text-ink-subtle truncate">
+                    修改当前后端后点击保存
+                  </span>
+                  <button
+                    type="button"
+                    className="optical-btn-primary rounded-full px-4 py-1.5 text-xs font-medium min-w-[104px] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    disabled={saving}
+                    onClick={handleSaveBackend}
+                  >
+                    {saving ? '保存中…' : '保存后端设置'}
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </SectionBlock>
+
+          {/* 03 // Local Secret Vault (Schema-Driven) */}
+          <SectionBlock eyebrow="03 / 密钥保险箱">
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+              {resolvedSecretSpecs.length <= 2 ? (
+                <OpticalSegmentedControl
+                  options={resolvedSecretSpecs.map((s) => ({ value: s.key, label: s.label }))}
+                  value={secretKey}
+                  onChange={setSecretKey}
+                  ariaLabel="密钥名"
+                />
+              ) : (
+                <OpticalCombobox
+                  value={secretKey}
+                  onChange={setSecretKey}
+                  options={resolvedSecretSpecs.map((s) => ({ value: s.key, label: s.label }))}
+                  ariaLabel="密钥名"
+                />
+              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span
+                  className={`inline-block h-1.5 w-1.5 rounded-full ${
+                    currentSecret?.configured === true ? 'bg-status-success' : 'bg-ink-subtle'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="text-[11px] text-ink-muted whitespace-nowrap">
+                  {currentSecret?.configured === true ? '已配置' : '未配置'}
+                </span>
+              </div>
             </div>
-            <div className="space-y-2">
-              <div className="text-xs text-ink-secondary">主题</div>
+
+            <div className="px-3.5 py-3 space-y-2.5">
+              <div className="optical-prism prism-focus-within rounded-opt-md">
+                <input
+                  type="password"
+                  value={secretValue}
+                  onChange={(event) => setSecretValue(event.target.value)}
+                  placeholder={`输入 ${secretKey}（仅存本机，不回显）`}
+                  className="w-full rounded-opt-md bg-surface-2 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none transition-colors duration-150"
+                  aria-label="密钥值"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  className="optical-btn-tonal rounded-full px-3 py-1 text-xs font-medium min-w-[56px] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  disabled={secretDisabled}
+                  onClick={() => void handleClearSecret()}
+                >
+                  清除
+                </button>
+                <button
+                  type="button"
+                  className="optical-btn-primary rounded-full px-3.5 py-1 text-xs font-medium min-w-[80px] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  disabled={secretDisabled || !secretValue.trim()}
+                  onClick={() => void handleWriteSecret()}
+                >
+                  写入密钥
+                </button>
+              </div>
+            </div>
+          </SectionBlock>
+
+          {/* 04 // 4D Optical Appearance */}
+          <SectionBlock eyebrow="04 / 光学外观">
+            <div className="px-3.5 py-3 space-y-2">
+              <div className="text-xs font-medium text-ink-primary">主题色板</div>
               <OpticalSegmentedControl
                 options={THEME_OPTIONS}
                 value={config.theme}
@@ -298,272 +722,17 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             </div>
             <SwitchRow
               label="色散棱镜"
-              hint={config.prism === 'on' ? '开' : 'APO 单色'}
+              hint={config.prism === 'on' ? '光谱色散' : 'APO 单色'}
               checked={config.prism === 'on'}
               onChange={(next) => updateConfig({ prism: next ? 'on' : 'apo' })}
             />
             <SwitchRow
               label="流光呼吸"
-              hint={config.ambient === 'on' ? '开' : '关'}
+              hint={config.ambient === 'on' ? '聚焦呼吸光效' : '仅悬停聚光'}
               checked={config.ambient === 'on'}
               onChange={(next) => updateConfig({ ambient: next ? 'on' : 'off' })}
             />
-          </section>
-
-          <section className="space-y-2.5">
-            <div className="text-[11px] font-medium uppercase tracking-wide text-ink-muted">
-              子代理后端与模型
-            </div>
-            <div className="space-y-2">
-              <div className="text-xs text-ink-secondary">默认后端</div>
-              <OpticalSegmentedControl
-                options={[
-                  { value: 'auto', label: '自动' },
-                  ...backends.map((item) => ({ value: item.name, label: item.name })),
-                ]}
-                value={defaultBackend}
-                onChange={(value) => void onSaveSettings({ default_backend: value })}
-                ariaLabel="默认后端"
-              />
-            </div>
-
-            {backends.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="编辑目标后端">
-                {backends.map((item) => (
-                  <button
-                    key={item.name}
-                    type="button"
-                    role="tab"
-                    className="optical-file-tab"
-                    aria-selected={item.name === activeBackend}
-                    onClick={() => setActiveBackend(item.name)}
-                  >
-                    {item.name}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="text-xs text-ink-muted">暂无可用后端</div>
-            )}
-
-            {backend ? (
-              <>
-                <SwitchRow
-                  label={`启用 ${backend.name}`}
-                  hint={backend.available ? `可用 · ${backend.type}` : (backend.reason ?? '不可用')}
-                  checked={enabled}
-                  onChange={setEnabled}
-                />
-
-                <div className="space-y-2">
-                  <div className="text-xs text-ink-secondary">Cheap 模型</div>
-                  <div className="optical-prism prism-focus-within rounded-opt-md">
-                    <input
-                      type="text"
-                      value={cheapModel}
-                      onChange={(event) => setCheapModel(event.target.value)}
-                      className="w-full bg-surface-1 rounded-opt-md px-2.5 py-1.5 text-xs text-ink-primary focus:bg-surface-3 outline-none"
-                      aria-label="Cheap 模型"
-                      spellCheck={false}
-                    />
-                  </div>
-                  <div className="text-xs text-ink-secondary">Strong 模型</div>
-                  <div className="optical-prism prism-focus-within rounded-opt-md">
-                    <input
-                      type="text"
-                      value={strongModel}
-                      onChange={(event) => setStrongModel(event.target.value)}
-                      className="w-full bg-surface-1 rounded-opt-md px-2.5 py-1.5 text-xs text-ink-primary focus:bg-surface-3 outline-none"
-                      aria-label="Strong 模型"
-                      spellCheck={false}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-ink-muted">
-                      {modelsLoading ? '正在刷新模型列表…' : `可选 ${choices.length} 个模型`}
-                    </span>
-                    <button
-                      type="button"
-                      className="optical-btn-tonal rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                      disabled={modelsLoading}
-                      onClick={() => onRefreshModels(activeBackend)}
-                    >
-                      刷新模型列表
-                    </button>
-                  </div>
-                  {choices.length > 0 ? (
-                    <div className="space-y-1 rounded-opt-md bg-surface-1 p-1.5 max-h-44 overflow-y-auto">
-                      {choices.map((model) => (
-                        <div
-                          key={model}
-                          className="flex items-center justify-between gap-2 rounded-opt-sm px-2 py-1"
-                        >
-                          <span className="text-xs font-mono text-ink-primary truncate" title={model}>
-                            {model}
-                          </span>
-                          <div className="flex shrink-0 gap-1">
-                            <button
-                              type="button"
-                              className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
-                              onClick={() => setCheapModel(model)}
-                            >
-                              Cheap
-                            </button>
-                            <button
-                              type="button"
-                              className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
-                              onClick={() => setStrongModel(model)}
-                            >
-                              Strong
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-
-                {backend.name === 'opencode' ? (
-                  <>
-                    <SwitchRow
-                      label="standalone"
-                      hint={standalone ? '开' : '关'}
-                      checked={standalone}
-                      onChange={setStandalone}
-                    />
-                    <SwitchRow
-                      label="thinking"
-                      hint={thinking ? '开' : '关'}
-                      checked={thinking}
-                      onChange={setThinking}
-                    />
-                    <div className="space-y-2">
-                      <div className="text-xs text-ink-secondary">Agent 角色（可选）</div>
-                      <div className="optical-prism prism-focus-within rounded-opt-md">
-                        <input
-                          type="text"
-                          value={agent}
-                          onChange={(event) => setAgent(event.target.value)}
-                          placeholder="留空使用默认，如 build / plan"
-                          className="w-full bg-surface-1 rounded-opt-md px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none"
-                          aria-label="Agent 角色（可选）"
-                          spellCheck={false}
-                        />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1">
-                        <button
-                          type="button"
-                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
-                          onClick={() => setAgent('')}
-                        >
-                          默认
-                        </button>
-                        <button
-                          type="button"
-                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
-                          onClick={() => setAgent('build')}
-                        >
-                          build
-                        </button>
-                        <button
-                          type="button"
-                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
-                          onClick={() => setAgent('plan')}
-                        >
-                          plan
-                        </button>
-                      </div>
-                    </div>
-                  </>
-                ) : null}
-
-                {backend.name === 'dsh' ? (
-                  <>
-                    <div className="space-y-2">
-                      <div className="text-xs text-ink-secondary">权限模式</div>
-                      <OpticalSegmentedControl
-                        options={DSH_PERMISSION_OPTIONS}
-                        value={permissionMode}
-                        onChange={setPermissionMode}
-                        ariaLabel="权限模式"
-                      />
-                    </div>
-                    {secrets['DEEPSEEK_API_KEY']?.configured !== true ? (
-                      <div className="rounded-opt-md bg-surface-1 px-2.5 py-2 text-[11px] text-status-warning">
-                        DSH 无头模式需先在下方「本地密钥保险箱」填入 DEEPSEEK_API_KEY 方可运行。
-                      </div>
-                    ) : null}
-                  </>
-                ) : null}
-
-                <button
-                  type="button"
-                  className="optical-btn-primary rounded-full px-4 py-1.5 text-xs font-medium min-w-[108px] whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  disabled={saving}
-                  onClick={handleSaveBackend}
-                >
-                  {saving ? '保存中…' : '保存后端设置'}
-                </button>
-              </>
-            ) : null}
-          </section>
-
-          <section className="space-y-2.5">
-            <div className="text-[11px] font-medium uppercase tracking-wide text-ink-muted">
-              本地密钥保险箱
-            </div>
-            <div className="space-y-2">
-              <div className="text-xs text-ink-secondary">密钥名</div>
-              <OpticalSegmentedControl
-                options={SECRET_KEY_OPTIONS}
-                value={secretKey}
-                onChange={setSecretKey}
-                ariaLabel="密钥名"
-              />
-              <div className="flex items-center gap-2">
-                <span
-                  className={`inline-block h-1.5 w-1.5 rounded-full ${
-                    currentSecret?.configured === true ? 'bg-status-success' : 'bg-ink-muted'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="text-[11px] text-ink-muted">
-                  {currentSecret?.configured === true ? '已配置' : '未配置'}
-                  {currentSecret?.source ? ` · ${currentSecret.source}` : ''}
-                </span>
-              </div>
-              <div className="optical-prism prism-focus-within rounded-opt-md">
-                <input
-                  type="password"
-                  value={secretValue}
-                  onChange={(event) => setSecretValue(event.target.value)}
-                  placeholder={`输入 ${secretKey}（不会回显）`}
-                  className="w-full bg-surface-1 rounded-opt-md px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none"
-                  aria-label="密钥值"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className="optical-btn-primary rounded-full px-3.5 py-1.5 text-xs font-medium min-w-[84px] whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  disabled={secretDisabled || !secretValue}
-                  onClick={() => void handleWriteSecret()}
-                >
-                  写入密钥
-                </button>
-                <button
-                  type="button"
-                  className="optical-btn-tonal rounded-full px-3.5 py-1.5 text-xs font-medium min-w-[64px] whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  disabled={secretDisabled}
-                  onClick={() => void handleClearSecret()}
-                >
-                  清除
-                </button>
-              </div>
-            </div>
-          </section>
+          </SectionBlock>
         </OpticalScrollArea>
       </aside>
     </>

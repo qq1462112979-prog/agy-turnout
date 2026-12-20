@@ -29,12 +29,15 @@
       "enabled": false,
       "type": "dsh",
       "command": "dsh",
-      "profile": "",
+      "profile": "headless",
+      "permission_mode": "workspace-write",
+      "approval_policy": "never",
+      "provider": "deepseek-official",
       "models": {
-        "cheap": "",
-        "strong": ""
+        "cheap": "deepseek-flash",
+        "strong": "deepseek-v4-pro"
       },
-      "env_passthrough": [],
+      "env_passthrough": ["DEEPSEEK_API_KEY"],
       "extra_args": []
     }
   }

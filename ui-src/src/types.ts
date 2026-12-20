@@ -33,6 +33,35 @@ export interface SecretStatusItem {
   source: 'env' | 'vault' | 'none' | string;
 }
 
+export interface SecretSpec {
+  key: string;
+  label: string;
+  required_for_headless?: boolean;
+  hint?: string;
+}
+
+export interface AdapterOptionChoice {
+  value: string;
+  label: string;
+}
+
+export interface AdapterOptionSpec {
+  key: string;
+  label: string;
+  kind: 'boolean' | 'select' | 'combobox' | 'text' | string;
+  default?: unknown;
+  choices?: AdapterOptionChoice[];
+  placeholder?: string;
+  hint?: string;
+}
+
+export interface AdapterUiSchema {
+  type: string;
+  display_name: string;
+  options: AdapterOptionSpec[];
+  secrets: SecretSpec[];
+}
+
 export interface JobUsage {
   input_tokens?: number;
   output_tokens?: number;
@@ -82,6 +111,8 @@ export interface UiStateResponse {
   default_backend: string;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
+  adapter_schemas?: Record<string, AdapterUiSchema>;
+  secret_specs?: SecretSpec[];
   jobs: JobRecord[];
   selected: JobRecord | null;
 }

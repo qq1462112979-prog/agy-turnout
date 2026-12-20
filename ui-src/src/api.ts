@@ -61,8 +61,13 @@ const MOCK_STATE: UiStateResponse = {
       enabled: false,
       available: true,
       resolved_command: 'dsh.cmd',
-      models: { cheap: 'deepseek-flash', strong: 'deepseek-reasoner' },
-      mode_options: { profile: 'headless', permission_mode: 'workspace-write' },
+      models: { cheap: 'deepseek-flash', strong: 'deepseek-v4-pro' },
+      mode_options: {
+        profile: 'headless',
+        permission_mode: 'workspace-write',
+        approval_policy: 'never',
+        provider: 'deepseek-official',
+      },
       env_present: { DEEPSEEK_API_KEY: false },
       reason: '未启用',
     },
@@ -71,6 +76,77 @@ const MOCK_STATE: UiStateResponse = {
     DEEPSEEK_API_KEY: { configured: false, source: 'none' },
     OPENCODE_API_KEY: { configured: false, source: 'none' },
   },
+  adapter_schemas: {
+    opencode: {
+      type: 'opencode',
+      display_name: 'OpenCode',
+      options: [
+        { key: 'standalone', label: '独立运行', kind: 'boolean', default: true, hint: '启用 --standalone，避免复用外部守护进程' },
+        { key: 'thinking', label: '深度思考', kind: 'boolean', default: false, hint: '启用 --thinking 输出思考链' },
+        {
+          key: 'agent',
+          label: 'Agent 角色',
+          kind: 'combobox',
+          default: '',
+          choices: [
+            { value: '', label: '默认' },
+            { value: 'build', label: 'build' },
+            { value: 'plan', label: 'plan' },
+          ],
+          placeholder: '默认（或输入自定义角色）',
+        },
+      ],
+      secrets: [{ key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false }],
+    },
+    dsh: {
+      type: 'dsh',
+      display_name: 'DSH',
+      options: [
+        {
+          key: 'permission_mode',
+          label: '写入权限',
+          kind: 'select',
+          default: 'workspace-write',
+          choices: [
+            { value: 'read-only', label: '只读' },
+            { value: 'workspace-write', label: '工作区可写' },
+          ],
+          hint: '仅对 rw 任务生效；ro 任务始终强制只读',
+        },
+        {
+          key: 'approval_policy',
+          label: '审批策略',
+          kind: 'select',
+          default: 'never',
+          choices: [
+            { value: 'never', label: '自动免审' },
+            { value: 'ask', label: '需要确认' },
+          ],
+          hint: '无头后台委派建议保持「自动免审」',
+        },
+        {
+          key: 'provider',
+          label: '模型提供商',
+          kind: 'combobox',
+          default: 'deepseek-official',
+          choices: [{ value: 'deepseek-official', label: 'deepseek-official' }],
+          placeholder: 'deepseek-official',
+        },
+      ],
+      secrets: [
+        {
+          key: 'DEEPSEEK_API_KEY',
+          label: 'DeepSeek Key',
+          required_for_headless: true,
+          hint: 'DSH 无头模式禁用了网页账号登录，需先在下方「本地密钥保险箱」填入 DEEPSEEK_API_KEY。',
+        },
+      ],
+    },
+  },
+  secret_specs: [
+    { key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false },
+    { key: 'DEEPSEEK_API_KEY', label: 'DeepSeek Key', required_for_headless: true },
+  ],
   jobs: [
     {
       job_id: 'job_demo_01',

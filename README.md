@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.0 核心需求与 Optical Lens SSOT 面板已上线（27/27 单元测试与 `tsc`/Vite 单文件构建全通过）。
+> **当前状态**：v1.0 可插拔适配器架构、DSH 适配与 Optical Lens SSOT 面板已上线（29/29 单元测试与 `tsc`/Vite 单文件构建全通过）。
 
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
@@ -68,14 +68,21 @@ agy-turnout/
 │   └── turnoutctl.cmd         # Windows 包装脚本
 ├── ui/panel.html              # 单文件离线 SEP-1865 MCP App 监控与控制面板
 ├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码
-├── server/                    # config / adapters / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 7 组 unittest 自动化测试（27 用例）
+├── server/
+│   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
+│   └── ...                    # config / worktree / snapshot / jobs / ctl / turnout_mcp
+├── tests/                     # 7 组 unittest 自动化测试（29 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── README.md
 └── AGENTS.md
 ```
 
-## 5. 常见问题与注意事项
+## 5. 开源扩展：如何接入新的 Agent 适配器
+核心调度、快照回滚与 Optical Lens 配置页均通过 `server/adapters/` 注册表与具体 Agent 解耦。社区开发者接入新 CLI（如 Codex、Claude Code、Aider）仅需 2 步，**无需修改任何核心服务或前端代码**：
+1. 在 `server/adapters/<agent>.py` 继承 `BackendAdapter`，声明 `adapter_type`、`secret_keys`、`option_specs`，并实现 `build_command()`、`list_models()`、`parse_output()`。
+2. 在 `server/adapters/__init__.py` 调用 `register_adapter(YourAdapter())` 完成注册，设置面板与密钥保险箱会自动根据声明式 Schema 渲染对应选项。
+
+## 6. 常见问题与注意事项
 > 仅记录面向使用者的注意事项；开发期底层踩坑与待验证决策统一记录在 `docs/PROGRESS.md`。
 
 - **凭据安全**：插件不会提取、保存或转发外部平台的登录凭据；外部 CLI 的授权由用户在本地独立完成。

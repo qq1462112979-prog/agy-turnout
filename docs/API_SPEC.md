@@ -115,7 +115,7 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?` | 返回当前模式开关、任务列表及选中任务元数据。 |
+| `turnout_ui_state` | `job_id?` | 返回当前模式开关、后端状态、声明式 `adapter_schemas` / `secret_specs`、任务列表及选中任务元数据。 |
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
@@ -189,23 +189,32 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
       "enabled": false,
       "type": "dsh",
       "command": "dsh",
-      "profile": "",
-      "models": { "cheap": "", "strong": "" },
-      "env_passthrough": [],
+      "profile": "headless",
+      "permission_mode": "workspace-write",
+      "approval_policy": "never",
+      "provider": "deepseek-official",
+      "models": { "cheap": "deepseek-flash", "strong": "deepseek-v4-pro" },
+      "env_passthrough": ["DEEPSEEK_API_KEY"],
       "extra_args": []
     }
   }
 }
 ```
 
-### 双后端适配器协议说明
+### 可插拔适配器架构（开源扩展契约）
+- 核心服务（`config.py` / `jobs.py` / `turnout_mcp.py` / `ctl.py`）与 Optical Lens 设置抽屉完全面向 `server/adapters/` 注册表解耦：
+  - 新增外部 Agent（如 Codex、Claude Code、Aider）仅需在 `server/adapters/<agent>.py` 继承 `BackendAdapter`，声明 `adapter_type`、`secret_keys`（自动接入本地密钥保险箱）、`option_specs`（自动驱动设置页表单控件）、`build_command()`、`list_models()`、`parse_output()`，并在 `server/adapters/__init__.py` 调用 `register_adapter(...)` 即可，**无需改动核心服务或前端代码**。
+
+### 内置双后端适配器协议说明
 - **`opencode`（已实测 `v2.6.6 run --help`）**：
   - Windows 下自动将 npm `.cmd` shim 解包为原生 `opencode.exe` 后以 `shell=False` 调用。
   - 参数固定使用：`run --format json --archived`，按配置附带 `--standalone`、`--model <id>`、`--agent <name>`、`--thinking`、`--session <id>`；**仅 `mode="rw"` 时附加 `--auto`**；`mode="ro"` 下禁止在 `extra_args` 中传入 `--auto` / `--yes` / `-y` / `--yolo` / `--dangerously-skip-permissions`。
   - 自动从 NDJSON 输出流解析纯文本 `summary`、`session_id` 及 `usage`（input/output/reasoning/cache/cost）。
   - 注：当前本机 `opencode models` 仅返回 `opencode/*` 免费模型，接入 OpenCode Go 付费模型前需先在本地完成 CLI 登录并配置 `models.cheap` / `models.strong`。
-- **`dsh`（DeepSeek Harness，已实测 `@deepseek-ai/dsh@0.3.0-rc.4 --profile headless --help`）**：
-  - 使用 `[exe, "--profile", profile, "--json", "--permission-mode", ..., "-"]`，Prompt 通过 `stdin` 传入以规避 Windows `.cmd` 转义与命令行长度限制；支持可选 `--approval-policy`、`--session-id`、`--patch <path>`。
+- **`dsh`（DeepSeek Harness，已实测 `@deepseek-ai/dsh@0.3.0-rc.4`）**：
+  - 使用 `[exe, "--profile", profile, "--json", "--permission-mode", ..., "-"]`，Prompt 通过 `stdin` 传入以规避 Windows `.cmd` 转义与命令行长度限制；支持 `--approval-policy`（`never` / `ask`）、`--session-id`、`--patch <path>`。
+  - **动态模型切换（已通过 `--dump-config` 实测验证）**：当配置了 `models.cheap` / `models.strong`（如 `deepseek-flash`、`deepseek-v4-pro` 或 `<provider>/<model>`）时，适配器自动在 `${PLUGIN_DATA}/patches/<job_id>.yml` 生成无 BOM UTF-8 Cordis patchList（覆盖 `id: agent-default-model` 的 `provider`/`model`）并通过 `--patch` 注入，任务结束后自动清理。
+  - **JSON 流解析（已对照 `@deepseek-ai/dsh-headless` 源码验证）**：从 `--json` 流解析 `session`/`final` 的 `sessionId`、`text`/`final` 摘要，以及 `step_end` 驼峰字段 `usage.{inputTokens,outputTokens,reasoningTokens,cacheReadTokens,cacheWriteTokens}`。
   - `headless` profile 禁用 GUI 登录态，密钥通过 `${PLUGIN_DATA}/.env`（或系统环境变量）中的 `DEEPSEEK_API_KEY` 在拉起子进程时按需注入。
 - **安全边界提示**：所有适配器严格采用 `subprocess.Popen(argv, shell=False)`。对于 `mode="ro"`，在目标为 Git 仓库时会额外记录前后 `git status` 并在出现新未提交改动时返回 `warning`。
 

@@ -572,6 +572,8 @@ export function App() {
         defaultBackend={state?.default_backend ?? 'auto'}
         backends={state?.backends ?? []}
         secrets={state?.secrets ?? {}}
+        adapterSchemas={state?.adapter_schemas ?? {}}
+        secretSpecs={state?.secret_specs ?? []}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}
         saving={savingSettings}

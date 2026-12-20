@@ -96,6 +96,98 @@ class TestAdapters(unittest.TestCase):
         self.assertIn("session-abc", rw_plan.argv)
         self.assertEqual(rw_plan.stdin_text, "edit file")
 
+    def test_dsh_model_patch_and_json_parser(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            bcfg = {
+                "enabled": True,
+                "type": "dsh",
+                "command": "dsh",
+                "profile": "headless",
+                "permission_mode": "workspace-write",
+                "approval_policy": "never",
+                "provider": "deepseek-official",
+                "models": {"cheap": "deepseek-flash", "strong": "deepseek-v4-pro"},
+            }
+            with mock.patch("server.adapters.resolve_executable", return_value=("Z:/npm-global/dsh.cmd", None)):
+                plan = adapters.build_command(
+                    "dsh",
+                    bcfg,
+                    prompt="refactor module",
+                    tier="strong",
+                    mode="rw",
+                    data_dir=ddir,
+                    job_id="job_test_dsh",
+                )
+            self.assertIn("--patch", plan.argv)
+            self.assertEqual(len(plan.cleanup_files), 1)
+            patch_path = Path(plan.cleanup_files[0])
+            self.assertTrue(patch_path.exists())
+            raw_bytes = patch_path.read_bytes()
+            self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"))
+            text = raw_bytes.decode("utf-8")
+            self.assertIn("id: agent-default-model", text)
+            self.assertIn('provider: "deepseek-official"', text)
+            self.assertIn('model: "deepseek-v4-pro"', text)
+
+            # Verify DSH --json output parser (camelCase sessionId + step_end usage + final text)
+            ndjson = "\n".join(
+                [
+                    '{"type":"session","sessionId":"ses_dsh_99","cwd":"/repo"}',
+                    '{"type":"text","text":"working..."}',
+                    '{"type":"status","phase":"step_end","usage":{"inputTokens":1200,"outputTokens":300,"reasoningTokens":150,"cacheReadTokens":400}}',
+                    '{"type":"final","sessionId":"ses_dsh_99","reason":"stop","text":"DSH final summary"}',
+                ]
+            )
+            parsed = adapters.parse_backend_output("dsh", ndjson, "raw-tail", tail_chars=500)
+            self.assertEqual(parsed.session_id, "ses_dsh_99")
+            self.assertEqual(parsed.summary, "DSH final summary")
+            self.assertIsNotNone(parsed.usage)
+            assert parsed.usage is not None
+            self.assertEqual(parsed.usage["input_tokens"], 1200)
+            self.assertEqual(parsed.usage["output_tokens"], 300)
+            self.assertEqual(parsed.usage["reasoning_tokens"], 150)
+            self.assertEqual(parsed.usage["cache_read_tokens"], 400)
+            self.assertEqual(parsed.usage["total_tokens"], 1650)
+
+    def test_custom_adapter_registration_decoupling(self) -> None:
+        class DummyCodexAdapter(adapters.BackendAdapter):
+            adapter_type = "dummy_codex"
+            display_name = "Dummy Codex"
+            default_command = "codex"
+            secret_keys = (adapters.SecretSpec(key="OPENAI_API_KEY", label="OpenAI Key", required_for_headless=True),)
+            option_specs = (
+                adapters.OptionSpec(key="sandbox", label="沙箱", kind="select", default="read-only"),
+            )
+
+            def build_command(self, name, bcfg, exe, prompt, model, mode, extra_args, session_id=None, data_dir=None, job_id=None):
+                return adapters.CommandPlan(
+                    backend=name,
+                    backend_type=self.adapter_type,
+                    model=model,
+                    argv=[exe, "exec", prompt],
+                    resolved_command=exe,
+                )
+
+        adapters.register_adapter(DummyCodexAdapter())
+        try:
+            self.assertIn("OPENAI_API_KEY", adapters.get_allowed_secret_keys())
+            self.assertIn("sandbox", adapters.get_allowed_mode_options("dummy_codex"))
+            schemas = adapters.get_adapter_ui_schemas()
+            self.assertIn("dummy_codex", schemas)
+            with mock.patch("server.adapters.resolve_executable", return_value=("C:/bin/codex.exe", None)):
+                plan = adapters.build_command(
+                    "dummy_codex",
+                    {"enabled": True, "type": "dummy_codex", "command": "codex"},
+                    prompt="hello",
+                )
+            self.assertEqual(plan.argv, ["C:/bin/codex.exe", "exec", "hello"])
+        finally:
+            adapters.unregister_adapter("dummy_codex")
+
     def test_unsupported_adapter_rejected(self) -> None:
         bcfg = {"enabled": True, "type": "codex", "command": "codex"}
         with mock.patch("server.adapters.resolve_executable", return_value=("codex", None)):
