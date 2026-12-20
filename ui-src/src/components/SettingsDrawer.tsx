@@ -16,6 +16,7 @@ import type {
   SecretStatusItem,
   ViewMode,
 } from '../types';
+import { OpticalCollapse } from './OpticalCollapse';
 import { OpticalCombobox, type ComboboxOption } from './OpticalCombobox';
 
 export interface SettingsDrawerProps {
@@ -120,17 +121,20 @@ const FALLBACK_SCHEMAS: Record<string, AdapterUiSchema> = {
         key: 'DEEPSEEK_API_KEY',
         label: 'DeepSeek Key',
         required_for_headless: true,
-        hint: 'DSH 无头模式需先在下方「密钥保险箱」填入 DEEPSEEK_API_KEY 方可运行。',
+        hint: 'DSH 无头模式需先配置 DEEPSEEK_API_KEY 方可运行。',
       },
     ],
   },
 };
 
-function SectionBlock(props: { eyebrow: string; children: React.ReactNode }) {
+function SectionBlock(props: { eyebrow: string; right?: React.ReactNode; children: React.ReactNode }) {
   return (
     <section className="space-y-2">
-      <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-        {props.eyebrow}
+      <div className="flex items-center justify-between gap-2 px-1">
+        <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+          {props.eyebrow}
+        </div>
+        {props.right}
       </div>
       <div className="rounded-opt-lg bg-surface-1 divide-y divide-divider">{props.children}</div>
     </section>
@@ -188,6 +192,13 @@ function InlineSegmentedRow<T extends string>(props: {
   );
 }
 
+function formatSecretSource(item?: SecretStatusItem): string {
+  if (!item?.configured) return '未配置';
+  if (item.source === 'vault') return '已配置 · 保险箱';
+  if (item.source === 'env') return '已配置 · 环境变量';
+  return '已配置';
+}
+
 export function SettingsDrawer(props: SettingsDrawerProps) {
   const {
     open,
@@ -222,11 +233,14 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [cheapModel, setCheapModel] = useState<string>('');
   const [strongModel, setStrongModel] = useState<string>('');
   const [optionDraft, setOptionDraft] = useState<Record<string, unknown>>({});
-  const [secretKey, setSecretKey] = useState<string>(
-    resolvedSecretSpecs[0]?.key ?? 'DEEPSEEK_API_KEY',
-  );
-  const [secretValue, setSecretValue] = useState<string>('');
-  const [secretBusy, setSecretBusy] = useState<boolean>(false);
+
+  // Unified secret management state (per-key targeted edit/clear, zero ambiguous sliders)
+  const [secretScope, setSecretScope] = useState<'backend' | 'all'>('backend');
+  const [editingSecretKey, setEditingSecretKey] = useState<string | null>(null);
+  const [secretDraft, setSecretDraft] = useState<string>('');
+  const [busySecretKey, setBusySecretKey] = useState<string | null>(null);
+
+  const backendRailRef = useRef<HTMLDivElement | null>(null);
   const autoRequestedBackends = useRef<Set<string>>(new Set());
 
   const backend = backends.find((item) => item.name === activeBackend) ?? null;
@@ -288,13 +302,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   }, [activeBackend, backends]);
 
   useEffect(() => {
-    if (!resolvedSecretSpecs.some((s) => s.key === secretKey)) {
-      const first = resolvedSecretSpecs[0]?.key;
-      if (first) setSecretKey(first);
-    }
-  }, [resolvedSecretSpecs, secretKey]);
-
-  useEffect(() => {
     if (!open || !activeBackend) return;
     if (modelChoices[activeBackend] !== undefined) return;
     if (modelsLoading) return;
@@ -316,12 +323,17 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     return out;
   }, [activeBackend, modelChoices]);
 
-  const missingRequiredSecrets = useMemo(() => {
-    if (!activeSchema) return [];
-    return activeSchema.secrets.filter(
-      (sec) => sec.required_for_headless && secrets[sec.key]?.configured !== true,
-    );
-  }, [activeSchema, secrets]);
+  const totalConfiguredSecrets = useMemo(
+    () => resolvedSecretSpecs.filter((s) => secrets[s.key]?.configured === true).length,
+    [resolvedSecretSpecs, secrets],
+  );
+
+  const visibleSecretSpecs = useMemo<readonly SecretSpec[]>(() => {
+    if (secretScope === 'all') return resolvedSecretSpecs;
+    const activeSecrets = activeSchema?.secrets ?? [];
+    if (activeSecrets.length > 0) return activeSecrets;
+    return resolvedSecretSpecs;
+  }, [activeSchema, resolvedSecretSpecs, secretScope]);
 
   const handleOptionChange = (key: string, value: unknown) => {
     setOptionDraft((prev) => ({ ...prev, [key]: value }));
@@ -329,16 +341,24 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   const handleSaveBackend = () => {
     if (!backend) return;
+    const persisted = backend.mode_options ?? {};
     const modeOptions: Record<string, unknown> = {};
     if (activeSchema) {
       for (const spec of activeSchema.options) {
-        const val = optionDraft[spec.key];
-        if (spec.kind === 'boolean') {
-          modeOptions[spec.key] = val === true;
-        } else if (typeof val === 'string') {
-          modeOptions[spec.key] = val.trim();
-        } else if (val !== undefined) {
-          modeOptions[spec.key] = val;
+        const raw = optionDraft[spec.key];
+        const normalized =
+          spec.kind === 'boolean'
+            ? raw === true
+            : typeof raw === 'string'
+              ? raw.trim()
+              : raw;
+        const alreadyPersisted = Object.prototype.hasOwnProperty.call(persisted, spec.key);
+        // Avoid sending unchanged schema defaults (e.g. provider) so older running MCP workers stay compatible
+        if (!alreadyPersisted && normalized === spec.default) {
+          continue;
+        }
+        if (normalized !== undefined) {
+          modeOptions[spec.key] = normalized;
         }
       }
     }
@@ -347,28 +367,42 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       enabled,
       cheap_model: cheapModel.trim(),
       strong_model: strongModel.trim(),
-      mode_options: modeOptions,
+      ...(Object.keys(modeOptions).length > 0 ? { mode_options: modeOptions } : {}),
     });
   };
 
-  const handleWriteSecret = async () => {
-    if (!secretValue.trim()) return;
-    setSecretBusy(true);
+  const handleWriteSecret = async (key: string) => {
+    const val = secretDraft.trim();
+    if (!val) return;
+    setBusySecretKey(key);
     try {
-      await onSaveSettings({ secret_key: secretKey, secret_value: secretValue.trim() });
-      setSecretValue('');
+      await onSaveSettings({ secret_key: key, secret_value: val });
+      setSecretDraft('');
+      setEditingSecretKey(null);
     } finally {
-      setSecretBusy(false);
+      setBusySecretKey(null);
     }
   };
 
-  const handleClearSecret = async () => {
-    setSecretBusy(true);
+  const handleClearSecret = async (key: string) => {
+    setBusySecretKey(key);
     try {
-      await onSaveSettings({ clear_secret_key: secretKey });
-      setSecretValue('');
+      await onSaveSettings({ clear_secret_key: key });
+      if (editingSecretKey === key) {
+        setSecretDraft('');
+        setEditingSecretKey(null);
+      }
     } finally {
-      setSecretBusy(false);
+      setBusySecretKey(null);
+    }
+  };
+
+  const handleBackendWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    const el = backendRailRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      event.preventDefault();
+      el.scrollLeft += event.deltaY;
     }
   };
 
@@ -445,12 +479,16 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     );
   };
 
-  const currentSecret = secrets[secretKey];
-  const secretDisabled = saving || secretBusy;
-  const defaultBackendOptions = [
-    { value: 'auto', label: '自动' },
-    ...backends.map((item) => ({ value: item.name, label: item.name })),
-  ];
+  const defaultBackendOptions: ComboboxOption[] = useMemo(
+    () => [
+      { value: 'auto', label: 'auto（自动路由）' },
+      ...backends.map((item) => ({
+        value: item.name,
+        label: item.enabled && item.available ? item.name : `${item.name}（未启用）`,
+      })),
+    ],
+    [backends],
+  );
 
   return (
     <>
@@ -504,45 +542,50 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               value={viewMode}
               onChange={(value) => onSetModes({ view_mode: value })}
             />
-            {defaultBackendOptions.length <= 3 ? (
-              <InlineSegmentedRow
-                label="默认后端"
-                options={defaultBackendOptions}
+            <div className="flex items-center gap-3 px-3.5 py-2.5">
+              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
+                默认后端
+              </div>
+              <OpticalCombobox
                 value={defaultBackend}
                 onChange={(value) => void onSaveSettings({ default_backend: value })}
+                options={defaultBackendOptions}
+                ariaLabel="默认后端"
               />
-            ) : (
-              <div className="flex items-center gap-3 px-3.5 py-2.5">
-                <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
-                  默认后端
-                </div>
-                <OpticalCombobox
-                  value={defaultBackend}
-                  onChange={(value) => void onSaveSettings({ default_backend: value })}
-                  options={defaultBackendOptions}
-                  ariaLabel="默认后端"
-                />
-              </div>
-            )}
+            </div>
           </SectionBlock>
 
-          {/* 02 // Backend Adapter & Model Selection (100% Schema-Driven) */}
-          <SectionBlock eyebrow="02 / 子代理与模型">
+          {/* 02 // Backend Adapter, Models & Integrated Secret Credentials */}
+          <SectionBlock
+            eyebrow="02 / 子代理、模型与凭据"
+            right={
+              <span className="text-[11px] text-ink-subtle optical-tabular">
+                密钥 {totalConfiguredSecrets}/{resolvedSecretSpecs.length}
+              </span>
+            }
+          >
+            {/* Horizontally wheel-scrollable backend rail (zero wrap, scales to N agents) */}
             {backends.length > 0 ? (
-              <div
-                className="flex items-center justify-between gap-2 px-3 py-2"
-                role="tablist"
-                aria-label="编辑目标后端"
-              >
-                <div className="flex flex-wrap items-center gap-1">
+              <div className="flex items-center justify-between gap-2 px-3 py-2">
+                <div
+                  ref={backendRailRef}
+                  onWheel={handleBackendWheel}
+                  role="tablist"
+                  aria-label="编辑目标后端"
+                  className="optical-scroll-viewport flex items-center gap-1 min-w-0 flex-1 overflow-x-auto"
+                >
                   {backends.map((item) => (
                     <button
                       key={item.name}
                       type="button"
                       role="tab"
-                      className="optical-file-tab inline-flex items-center gap-1.5"
+                      className="optical-file-tab inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
                       aria-selected={item.name === activeBackend}
-                      onClick={() => setActiveBackend(item.name)}
+                      onClick={() => {
+                        setActiveBackend(item.name);
+                        setEditingSecretKey(null);
+                        setSecretDraft('');
+                      }}
                     >
                       <span
                         className={`inline-block h-1.5 w-1.5 rounded-full ${
@@ -560,7 +603,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   onClick={() => {
                     if (activeBackend) onRefreshModels(activeBackend);
                   }}
-                  className="optical-btn-ghost rounded-full px-2.5 py-1 text-[11px] font-medium min-w-[60px] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  className="optical-btn-ghost shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium min-w-[60px] whitespace-nowrap cursor-pointer disabled:opacity-50"
                 >
                   {modelsLoading ? '刷新中…' : '刷新模型'}
                 </button>
@@ -614,18 +657,160 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
                 {(activeSchema?.options ?? []).map((spec) => renderSchemaOption(spec))}
 
-                {missingRequiredSecrets.length > 0 ? (
-                  <div className="px-3.5 py-2.5">
-                    {missingRequiredSecrets.map((sec) => (
-                      <div
-                        key={sec.key}
-                        className="rounded-opt-md bg-surface-2 px-3 py-2 text-[11px] leading-relaxed text-status-warning"
+                {/* Integrated Height-Capped Per-Key Secret List (replaces separate slider vault) */}
+                <div className="px-3.5 py-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-medium text-ink-primary whitespace-nowrap">
+                        本地密钥凭据
+                      </span>
+                      <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
+                        已配 {totalConfiguredSecrets} / {resolvedSecretSpecs.length}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0" role="tablist" aria-label="密钥范围">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={secretScope === 'backend'}
+                        onClick={() => setSecretScope('backend')}
+                        className="optical-file-tab px-2 py-0.5 text-[11px] whitespace-nowrap cursor-pointer"
                       >
-                        {sec.hint || `运行此后端前需先在下方「密钥保险箱」配置 ${sec.key}。`}
-                      </div>
-                    ))}
+                        当前后端
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={secretScope === 'all'}
+                        onClick={() => setSecretScope('all')}
+                        className="optical-file-tab px-2 py-0.5 text-[11px] whitespace-nowrap cursor-pointer"
+                      >
+                        全部 ({resolvedSecretSpecs.length})
+                      </button>
+                    </div>
                   </div>
-                ) : null}
+
+                  <OpticalScrollArea
+                    meltSurface="surface-2"
+                    className="max-h-56 rounded-opt-md bg-surface-2"
+                    viewportClassName="max-h-56 divide-y divide-divider"
+                  >
+                    {visibleSecretSpecs.map((spec) => {
+                      const status = secrets[spec.key];
+                      const isConfigured = status?.configured === true;
+                      const inVault = isConfigured && status?.source === 'vault';
+                      const isEditing = editingSecretKey === spec.key;
+                      const isBusy = saving || busySecretKey === spec.key;
+
+                      return (
+                        <div key={spec.key} className="px-3 py-2.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    isConfigured
+                                      ? 'bg-status-success'
+                                      : spec.required_for_headless
+                                        ? 'bg-status-warning'
+                                        : 'bg-ink-subtle'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <span className="text-xs font-medium text-ink-primary truncate">
+                                  {spec.label}
+                                </span>
+                                {spec.required_for_headless ? (
+                                  <span className="rounded-opt-sm bg-surface-3 px-1 py-0.5 text-[9px] text-ink-muted shrink-0">
+                                    必需
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="flex items-center gap-2 mt-0.5 text-[10px] text-ink-subtle">
+                                <span className="font-mono truncate">{spec.key}</span>
+                                <span className="shrink-0">· {formatSecretSource(status)}</span>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  if (isEditing) {
+                                    setEditingSecretKey(null);
+                                    setSecretDraft('');
+                                  } else {
+                                    setEditingSecretKey(spec.key);
+                                    setSecretDraft('');
+                                  }
+                                }}
+                                className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                              >
+                                {isEditing ? '收起' : isConfigured ? '更新' : '配置'}
+                              </button>
+                              {inVault ? (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleClearSecret(spec.key)}
+                                  title={`仅清除本机保险箱中的 ${spec.key}`}
+                                  className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] text-status-danger whitespace-nowrap cursor-pointer disabled:opacity-50"
+                                >
+                                  清除
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <OpticalCollapse open={isEditing}>
+                            <div className="pt-1 space-y-2">
+                              <div className="optical-prism prism-focus-within rounded-opt-md">
+                                <input
+                                  type="password"
+                                  value={secretDraft}
+                                  onChange={(event) => setSecretDraft(event.target.value)}
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'Enter' && secretDraft.trim()) {
+                                      event.preventDefault();
+                                      void handleWriteSecret(spec.key);
+                                    }
+                                  }}
+                                  placeholder={`输入 ${spec.key}（仅存本机，不回显）`}
+                                  aria-label={`输入 ${spec.key}`}
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  className="w-full rounded-opt-md bg-surface-1 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none transition-colors duration-150"
+                                />
+                              </div>
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => {
+                                    setEditingSecretKey(null);
+                                    setSecretDraft('');
+                                  }}
+                                  className="optical-btn-ghost rounded-full px-2.5 py-1 text-[11px] whitespace-nowrap cursor-pointer"
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || !secretDraft.trim()}
+                                  onClick={() => void handleWriteSecret(spec.key)}
+                                  className="optical-btn-primary rounded-full px-3 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                                >
+                                  {busySecretKey === spec.key ? '写入中…' : '写入保险箱'}
+                                </button>
+                              </div>
+                            </div>
+                          </OpticalCollapse>
+                        </div>
+                      );
+                    })}
+                  </OpticalScrollArea>
+                </div>
 
                 <div className="flex items-center justify-between gap-3 px-3.5 py-3">
                   <span className="text-[11px] text-ink-subtle truncate">
@@ -644,73 +829,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             ) : null}
           </SectionBlock>
 
-          {/* 03 // Local Secret Vault (Schema-Driven) */}
-          <SectionBlock eyebrow="03 / 密钥保险箱">
-            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-              {resolvedSecretSpecs.length <= 2 ? (
-                <OpticalSegmentedControl
-                  options={resolvedSecretSpecs.map((s) => ({ value: s.key, label: s.label }))}
-                  value={secretKey}
-                  onChange={setSecretKey}
-                  ariaLabel="密钥名"
-                />
-              ) : (
-                <OpticalCombobox
-                  value={secretKey}
-                  onChange={setSecretKey}
-                  options={resolvedSecretSpecs.map((s) => ({ value: s.key, label: s.label }))}
-                  ariaLabel="密钥名"
-                />
-              )}
-              <div className="flex items-center gap-1.5 shrink-0">
-                <span
-                  className={`inline-block h-1.5 w-1.5 rounded-full ${
-                    currentSecret?.configured === true ? 'bg-status-success' : 'bg-ink-subtle'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="text-[11px] text-ink-muted whitespace-nowrap">
-                  {currentSecret?.configured === true ? '已配置' : '未配置'}
-                </span>
-              </div>
-            </div>
-
-            <div className="px-3.5 py-3 space-y-2.5">
-              <div className="optical-prism prism-focus-within rounded-opt-md">
-                <input
-                  type="password"
-                  value={secretValue}
-                  onChange={(event) => setSecretValue(event.target.value)}
-                  placeholder={`输入 ${secretKey}（仅存本机，不回显）`}
-                  className="w-full rounded-opt-md bg-surface-2 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none transition-colors duration-150"
-                  aria-label="密钥值"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </div>
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  className="optical-btn-tonal rounded-full px-3 py-1 text-xs font-medium min-w-[56px] whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  disabled={secretDisabled}
-                  onClick={() => void handleClearSecret()}
-                >
-                  清除
-                </button>
-                <button
-                  type="button"
-                  className="optical-btn-primary rounded-full px-3.5 py-1 text-xs font-medium min-w-[80px] whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  disabled={secretDisabled || !secretValue.trim()}
-                  onClick={() => void handleWriteSecret()}
-                >
-                  写入密钥
-                </button>
-              </div>
-            </div>
-          </SectionBlock>
-
-          {/* 04 // 4D Optical Appearance */}
-          <SectionBlock eyebrow="04 / 光学外观">
+          {/* 03 // 4D Optical Appearance */}
+          <SectionBlock eyebrow="03 / 光学外观">
             <div className="px-3.5 py-3 space-y-2">
               <div className="text-xs font-medium text-ink-primary">主题色板</div>
               <OpticalSegmentedControl

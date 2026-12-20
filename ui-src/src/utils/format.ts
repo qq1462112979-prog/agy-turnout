@@ -51,6 +51,38 @@ export function formatShortId(jobId: string): string {
   return tail && tail.length >= 6 ? tail.slice(0, 8) : jobId.slice(0, 12);
 }
 
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+export function formatTimestamp(epochSec?: number | null): string {
+  if (epochSec === null || epochSec === undefined || !Number.isFinite(epochSec) || epochSec <= 0) {
+    return '';
+  }
+  const d = new Date(epochSec * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const sameYear = d.getFullYear() === now.getFullYear();
+  const sameDay = sameYear && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) {
+    return `${hhmm}:${pad2(d.getSeconds())}`;
+  }
+  if (sameYear) {
+    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hhmm}`;
+  }
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hhmm}`;
+}
+
+export function formatFullTimestamp(epochSec?: number | null): string {
+  if (epochSec === null || epochSec === undefined || !Number.isFinite(epochSec) || epochSec <= 0) {
+    return '';
+  }
+  const d = new Date(epochSec * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
 export function canApplyJob(job: JobRecord): boolean {
   if (typeof job.can_apply === 'boolean') return job.can_apply;
   const hasWorktree = Boolean(job.worktree_path || job.use_worktree);

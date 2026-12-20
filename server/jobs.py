@@ -207,6 +207,16 @@ def parse_ndjson_summary(
     }
 
 
+def _make_prompt_preview(prompt: str, max_chars: int = 120) -> str:
+    """Return a single-line sanitized preview of the delegated prompt for UI cards."""
+    safe = redact_secrets(prompt or "")
+    for line in safe.splitlines():
+        cleaned = " ".join(line.strip().split())
+        if cleaned:
+            return cleaned if len(cleaned) <= max_chars else cleaned[: max_chars - 1] + "…"
+    return ""
+
+
 def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Path | None = None) -> dict[str, Any]:
     lpath = Path(job["log_path"])
     summary = job.get("summary") or ""
@@ -220,8 +230,11 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         "backend": job.get("backend"),
         "model": job.get("model"),
         "mode": job.get("mode"),
+        "prompt_preview": job.get("prompt_preview") or "",
         "worktree_path": job.get("worktree_path"),
         "session_id": job.get("session_id"),
+        "created_at": job.get("created_at"),
+        "finished_at": job.get("finished_at"),
         "exit_code": job.get("exit_code"),
         "duration_ms": job.get("duration_ms"),
         "usage": job.get("usage"),
@@ -299,6 +312,7 @@ def start_job(
         "backend_type": plan.backend_type,
         "model": plan.model,
         "mode": mode,
+        "prompt_preview": _make_prompt_preview(prompt),
         "cwd": str(target_cwd),
         "run_cwd": str(run_cwd),
         "repo_root": str(repo_root) if repo_root else None,

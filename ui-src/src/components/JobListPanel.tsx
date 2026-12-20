@@ -1,18 +1,21 @@
 import type { ReactNode } from 'react';
-import { OpticalScrollArea } from '../optical/react/index';
 import type { JobRecord } from '../types';
 import {
   canApplyJob,
   canDiscardJob,
   canUndoJob,
   formatDuration,
+  formatFullTimestamp,
   formatShortId,
+  formatTimestamp,
   formatTokens,
   getStatusMeta,
 } from '../utils/format';
+import { OpticalCollapse } from './OpticalCollapse';
 
 export interface JobListPanelProps {
   jobs: JobRecord[];
+  totalCount?: number;
   mode: 'accordion' | 'compact';
   selectedJobId: string | null;
   expandedJobId?: string | null;
@@ -24,6 +27,9 @@ export interface JobListPanelProps {
   onApply: (jobId: string) => void;
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
+  onLoadMore?: () => void;
+  onResetLimit?: () => void;
+  stepSize?: number;
 }
 
 function getTotalTokens(job: JobRecord): number | null {
@@ -47,16 +53,29 @@ function formatJobTokens(job: JobRecord): string {
   return total != null ? formatTokens(total) : '—';
 }
 
-function summaryPreview(job: JobRecord): string {
+function jobTimestamp(job: JobRecord): { short: string; full: string; label: string } {
+  const ts = job.finished_at ?? job.created_at;
+  const label = job.finished_at ? '完成于' : '开始于';
+  return {
+    short: formatTimestamp(ts),
+    full: ts ? `${label} ${formatFullTimestamp(ts)}` : '',
+    label,
+  };
+}
+
+function jobHeadline(job: JobRecord): string {
+  const prompt = (job.prompt_preview || job.prompt || '').replace(/\s+/g, ' ').trim();
+  if (prompt) return prompt;
   const raw = (job.summary || '').replace(/\s+/g, ' ').trim();
   if (raw) return raw;
-  if (job.status === 'running') return '正在后台执行…';
+  if (job.status === 'running' || job.status === 'queued') return '正在后台执行…';
   if (job.error?.message) return job.error.message;
   return '无摘要输出';
 }
 
 export function JobListPanel({
   jobs,
+  totalCount,
   mode,
   selectedJobId,
   expandedJobId,
@@ -68,6 +87,9 @@ export function JobListPanel({
   onApply,
   onUndo,
   onDiscard,
+  onLoadMore,
+  onResetLimit,
+  stepSize = 10,
 }: JobListPanelProps) {
   if (jobs.length === 0) {
     return (
@@ -76,6 +98,10 @@ export function JobListPanel({
       </div>
     );
   }
+
+  const total = totalCount ?? jobs.length;
+  const remaining = Math.max(0, total - jobs.length);
+  const nextStep = Math.min(stepSize, remaining);
 
   const renderQuickActions = (job: JobRecord, includeDiscard: boolean) => {
     const isBusy = busyJobId === job.job_id;
@@ -139,20 +165,48 @@ export function JobListPanel({
     );
   };
 
-  /* Accordion mode (Minimal / Side-pane daily mode): compact expandable cards with in-card viewer */
+  const renderPaginationFooter = () => {
+    if (remaining <= 0 && !onResetLimit) return null;
+    return (
+      <div className="flex items-center justify-center gap-2 pt-1">
+        {remaining > 0 && onLoadMore ? (
+          <button
+            type="button"
+            onClick={onLoadMore}
+            className="optical-btn-tonal rounded-full px-3.5 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer"
+          >
+            展开更多任务（+{nextStep}，剩余 {remaining}）
+          </button>
+        ) : null}
+        {onResetLimit ? (
+          <button
+            type="button"
+            onClick={onResetLimit}
+            className="optical-btn-ghost rounded-full px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer"
+          >
+            收起至最近 {stepSize} 条
+          </button>
+        ) : null}
+      </div>
+    );
+  };
+
+  /* Accordion mode (Minimal / Side-pane daily mode): smooth OpticalCollapse expandable cards */
   if (mode === 'accordion') {
     return (
       <div className="space-y-2.5">
         {jobs.map((job) => {
           const meta = getStatusMeta(job.status);
           const isExpanded = expandedJobId === job.job_id;
+          const isActiveRun = job.status === 'running' || job.status === 'queued';
           const changedCount = job.changed_files?.length ?? 0;
+          const ts = jobTimestamp(job);
 
           return (
             <div
               key={job.job_id}
-              className={`optical-prism prism-hover rounded-opt-lg transition-colors ${
-                isExpanded ? 'bg-surface-1 prism-active' : 'bg-surface-1'
+              className={`optical-prism prism-hover rounded-opt-lg transition-colors duration-200 ${
+                isExpanded || isActiveRun ? 'bg-surface-1 prism-active' : 'bg-surface-1'
               }`}
             >
               <div
@@ -178,11 +232,13 @@ export function JobListPanel({
                 }}
                 className="cursor-pointer px-3.5 py-2.5 space-y-1.5"
               >
-                {/* Row 1: Status + Backend + Inline Action + Chevron */}
+                {/* Row 1: Status + Backend + Timestamp + Inline Action + Chevron */}
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
+                      className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
+                        isActiveRun ? 'animate-pulse' : ''
+                      }`}
                       aria-hidden="true"
                     />
                     <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
@@ -191,14 +247,17 @@ export function JobListPanel({
                     <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
                       {job.backend}
                     </span>
-                    <span className="optical-tabular text-[11px] text-ink-subtle whitespace-nowrap">
-                      {formatJobDuration(job)}
-                    </span>
-                    {getTotalTokens(job) != null ? (
-                      <span className="optical-tabular text-[11px] text-ink-subtle whitespace-nowrap hidden xs:inline">
-                        · {formatJobTokens(job)}
+                    {ts.short ? (
+                      <span
+                        className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
+                        title={ts.full}
+                      >
+                        {ts.short}
                       </span>
                     ) : null}
+                    <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
+                      · {formatJobDuration(job)}
+                    </span>
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -209,7 +268,8 @@ export function JobListPanel({
                       viewBox="0 0 12 12"
                       fill="none"
                       aria-hidden="true"
-                      className={`text-ink-muted transition-transform duration-150 ${
+                      style={{ transitionTimingFunction: 'var(--opt-ease)' }}
+                      className={`text-ink-muted transition-transform duration-200 ${
                         isExpanded ? 'rotate-180' : ''
                       }`}
                     >
@@ -224,46 +284,49 @@ export function JobListPanel({
                   </div>
                 </div>
 
-                {/* Row 2: 1-line summary preview + file count badge */}
+                {/* Row 2: 1-line task prompt / summary preview + duration/files badge */}
                 <div className="flex items-center justify-between gap-2">
-                  <p className="text-[11px] text-ink-muted truncate min-w-0">
-                    {summaryPreview(job)}
+                  <p className="text-[11px] text-ink-muted truncate min-w-0" title={jobHeadline(job)}>
+                    {jobHeadline(job)}
                   </p>
-                  {changedCount > 0 ? (
-                    <span className="shrink-0 rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular">
-                      {changedCount} 文件
-                    </span>
-                  ) : (
-                    <span className="shrink-0 font-mono text-[10px] text-ink-subtle optical-tabular">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {changedCount > 0 ? (
+                      <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
+                        {changedCount} 文件
+                      </span>
+                    ) : null}
+                    <span className="font-mono text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
                       #{formatShortId(job.job_id)}
                     </span>
-                  )}
+                  </div>
                 </div>
               </div>
 
-              {/* Expanded in-card detail body */}
-              {isExpanded && renderExpandedBody ? (
-                <div className="px-2.5 pb-2.5">{renderExpandedBody(job)}</div>
+              {/* Smooth OpticalCollapse expanded body */}
+              {renderExpandedBody ? (
+                <OpticalCollapse open={isExpanded}>
+                  <div className="px-2.5 pb-2.5">{renderExpandedBody(job)}</div>
+                </OpticalCollapse>
               ) : null}
             </div>
           );
         })}
+
+        {renderPaginationFooter()}
       </div>
     );
   }
 
-  /* Compact mode (Monitor mode): bounded-height scrollable list so the monitor viewer stays visible */
+  /* Compact mode (Monitor mode): stepped card list rendered BELOW live inspector */
   return (
-    <div className="rounded-opt-lg bg-surface-1 overflow-hidden">
-      <OpticalScrollArea
-        meltSurface="surface-1"
-        className="max-h-52 lg:max-h-[460px]"
-        viewportClassName="max-h-52 lg:max-h-[460px] divide-y divide-divider"
-      >
+    <div className="space-y-2.5">
+      <div className="rounded-opt-lg bg-surface-1 overflow-hidden divide-y divide-divider">
         {jobs.map((job) => {
           const meta = getStatusMeta(job.status);
           const isSelected = selectedJobId === job.job_id;
+          const isActiveRun = job.status === 'running' || job.status === 'queued';
           const changedCount = job.changed_files?.length ?? 0;
+          const ts = jobTimestamp(job);
 
           return (
             <div
@@ -278,24 +341,34 @@ export function JobListPanel({
                   onSelect(job.job_id);
                 }
               }}
-              className={`cursor-pointer px-3 py-2.5 transition-colors space-y-1 ${
+              className={`cursor-pointer px-3.5 py-2.5 transition-colors duration-150 space-y-1.5 ${
                 isSelected ? 'bg-surface-2' : 'hover:bg-surface-hover'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
+                    className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
+                      isActiveRun ? 'animate-pulse' : ''
+                    }`}
                     aria-hidden="true"
                   />
                   <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
                     {meta.label}
                   </span>
-                  <span className="font-mono text-[11px] text-ink-subtle optical-tabular truncate">
-                    #{formatShortId(job.job_id)}
-                  </span>
                   <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
                     {job.backend}
+                  </span>
+                  {ts.short ? (
+                    <span
+                      className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
+                      title={ts.full}
+                    >
+                      {ts.short}
+                    </span>
+                  ) : null}
+                  <span className="font-mono text-[10px] text-ink-subtle optical-tabular truncate">
+                    #{formatShortId(job.job_id)}
                   </span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -304,8 +377,10 @@ export function JobListPanel({
               </div>
 
               <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
-                <span className="truncate min-w-0">{summaryPreview(job)}</span>
-                <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle">
+                <span className="truncate min-w-0" title={jobHeadline(job)}>
+                  {jobHeadline(job)}
+                </span>
+                <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
                   {formatJobDuration(job)} · {formatJobTokens(job)}
                   {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
                 </span>
@@ -313,7 +388,9 @@ export function JobListPanel({
             </div>
           );
         })}
-      </OpticalScrollArea>
+      </div>
+
+      {renderPaginationFooter()}
     </div>
   );
 }

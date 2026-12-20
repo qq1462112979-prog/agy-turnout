@@ -287,7 +287,7 @@ def _err_result(err: TurnoutError) -> dict[str, Any]:
 
 def _ui_state(job_id: str | None = None) -> dict[str, Any]:
     summary = list_summary()
-    jobs = list_jobs(limit=30)
+    jobs = list_jobs(limit=100)
     selected = None
     if job_id:
         selected = get_job_status(job_id)

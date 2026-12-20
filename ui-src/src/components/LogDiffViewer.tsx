@@ -1,12 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { OpticalScrollArea } from '../optical/react/index';
 import type { DiffResponse, JobRecord } from '../types';
+import { parseUnifiedDiff, type FileChangeKind, type ParsedFileDiff } from '../utils/diff';
 import {
   canApplyJob,
   canDiscardJob,
   canUndoJob,
   copyTextSafe,
+  formatFullTimestamp,
   formatShortId,
+  formatTimestamp,
   formatTokens,
   getStatusMeta,
 } from '../utils/format';
@@ -34,7 +37,9 @@ export interface LogDiffViewerProps {
 
 function renderDiffLine(line: string, idx: number) {
   let cls = 'text-ink-secondary';
-  if (line.startsWith('+++') || line.startsWith('---')) {
+  if (line.startsWith('diff --git ') || line.startsWith('index ')) {
+    cls = 'text-ink-subtle';
+  } else if (line.startsWith('+++') || line.startsWith('---')) {
     cls = 'text-ink-muted font-medium';
   } else if (line.startsWith('@@')) {
     cls = 'text-status-info';
@@ -47,6 +52,36 @@ function renderDiffLine(line: string, idx: number) {
     <div key={idx} className={`whitespace-pre-wrap break-all leading-relaxed ${cls}`}>
       {line || ' '}
     </div>
+  );
+}
+
+function kindLabel(kind: FileChangeKind): { tag: string; cls: string } {
+  if (kind === 'added') return { tag: '新增', cls: 'text-status-success' };
+  if (kind === 'deleted') return { tag: '删除', cls: 'text-status-danger' };
+  return { tag: '修改', cls: 'text-status-info' };
+}
+
+function ChangeMagnitudeBar({ added, deleted }: { added: number; deleted: number }) {
+  const total = added + deleted;
+  if (total <= 0) return null;
+  const blocks = 5;
+  const activeCount = Math.min(blocks, Math.max(1, Math.ceil(Math.log2(total + 1))));
+  const addBlocks =
+    added === 0 ? 0 : deleted === 0 ? activeCount : Math.max(1, Math.round((added / total) * activeCount));
+  const delBlocks = Math.max(0, activeCount - addBlocks);
+
+  return (
+    <span className="inline-flex items-center gap-0.5 shrink-0" aria-hidden="true">
+      {Array.from({ length: blocks }).map((_, idx) => {
+        const cls =
+          idx < addBlocks
+            ? 'bg-status-success'
+            : idx < addBlocks + delBlocks
+              ? 'bg-status-danger'
+              : 'bg-surface-3';
+        return <span key={idx} className={`h-1.5 w-1.5 rounded-[1px] ${cls}`} />;
+      })}
+    </span>
   );
 }
 
@@ -69,13 +104,34 @@ export function LogDiffViewer({
   onDiscard,
 }: LogDiffViewerProps) {
   const [copied, setCopied] = useState(false);
+  const [expandedCode, setExpandedCode] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<string>('__all__');
+  const fileRailRef = useRef<HTMLDivElement | null>(null);
+
+  // Reset per-file filter when switching jobs
+  useEffect(() => {
+    setSelectedFile('__all__');
+  }, [job?.job_id]);
+
+  const parsedDiff = useMemo(
+    () => parseUnifiedDiff(diffData?.diff ?? '', diffData?.changed_files ?? job?.changed_files),
+    [diffData?.diff, diffData?.changed_files, job?.changed_files],
+  );
+
+  const visibleDiffFiles = useMemo<ParsedFileDiff[]>(() => {
+    if (selectedFile === '__all__') return parsedDiff.files;
+    const hit = parsedDiff.files.find((f) => f.path === selectedFile);
+    return hit ? [hit] : parsedDiff.files;
+  }, [parsedDiff.files, selectedFile]);
 
   const handleCopy = async () => {
     const payload =
       activeTab === 'logs'
         ? logText
         : activeTab === 'diff'
-          ? diffData?.diff ?? ''
+          ? selectedFile === '__all__'
+            ? (diffData?.diff ?? '')
+            : (visibleDiffFiles.map((f) => f.lines.join('\n')).join('\n') || diffData?.diff || '')
           : job?.summary ?? '';
     if (!payload) return;
     const ok = await copyTextSafe(payload);
@@ -88,16 +144,31 @@ export function LogDiffViewer({
     }
   };
 
+  const handleJumpToFile = (filePath: string) => {
+    setSelectedFile(filePath);
+    onTabChange('diff');
+  };
+
+  const handleFileRailWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    const el = fileRailRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      event.preventDefault();
+      el.scrollLeft += event.deltaY;
+    }
+  };
+
   if (!job) {
     return (
       <div className="rounded-opt-lg bg-surface-1 p-5 text-center space-y-1.5">
         <p className="text-xs font-medium text-ink-secondary">尚未选中任务</p>
-        <p className="text-[11px] text-ink-muted">在上方选择一个后台任务查看摘要、实时日志与代码差异</p>
+        <p className="text-[11px] text-ink-muted">在下方任务队列中选择任意任务，即可在此查看摘要、实时日志与代码差异</p>
       </div>
     );
   }
 
-  const changedCount = diffData?.changed_files?.length ?? job.changed_files?.length ?? 0;
+  const fileList = diffData?.changed_files?.length ? diffData.changed_files : (job.changed_files ?? []);
+  const changedCount = Math.max(fileList.length, parsedDiff.files.length);
   const usage = job.usage;
   const meta = getStatusMeta(job.status);
   const showStop = job.status === 'running' && Boolean(onStop);
@@ -106,9 +177,20 @@ export function LogDiffViewer({
   const showDiscard = canDiscardJob(job) && Boolean(onDiscard);
   const hasFooterActions = showStop || showApply || showUndo || showDiscard;
 
+  const ts = job.finished_at ?? job.created_at;
+  const tsShort = formatTimestamp(ts);
+  const tsFull = ts ? `${job.finished_at ? '完成于' : '开始于'} ${formatFullTimestamp(ts)}` : '';
+
   const chipSurface = embedded ? 'bg-surface-1' : 'bg-surface-2';
-  const scrollHeight = embedded ? 'h-52' : 'h-64 sm:h-80';
+  const fileHeaderSurface = embedded ? 'bg-surface-1' : 'bg-surface-2';
   const meltSurface = embedded ? 'surface-2' : 'surface-1';
+  const codeHeight = embedded
+    ? expandedCode
+      ? 'h-[480px]'
+      : 'h-72'
+    : expandedCode
+      ? 'h-[580px]'
+      : 'h-80 sm:h-96';
 
   return (
     <section
@@ -125,13 +207,23 @@ export function LogDiffViewer({
       {!embedded ? (
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3 pb-1">
           <div className="flex items-center gap-2 min-w-0">
-            <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} aria-hidden="true" />
-            <span className={`text-xs font-medium ${meta.textClass}`}>{meta.label}</span>
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
+                job.status === 'running' || job.status === 'queued' ? 'animate-pulse' : ''
+              }`}
+              aria-hidden="true"
+            />
+            <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>{meta.label}</span>
+            <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
+              {job.backend}
+            </span>
+            {tsShort ? (
+              <span className="optical-tabular text-[11px] text-ink-subtle whitespace-nowrap" title={tsFull}>
+                {tsShort}
+              </span>
+            ) : null}
             <span className="font-mono text-[11px] text-ink-muted optical-tabular truncate">
               #{formatShortId(job.job_id)}
-            </span>
-            <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary">
-              {job.backend}
             </span>
           </div>
 
@@ -182,10 +274,10 @@ export function LogDiffViewer({
         </div>
       ) : null}
 
-      {/* Borderless flat file-tab bar (no bottom divider to avoid colliding with active tab frame) */}
+      {/* Borderless flat file-tab bar */}
       <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1.5">
         <div
-          className="flex items-center gap-1 min-w-0 overflow-x-auto"
+          className="optical-scroll-viewport flex items-center gap-1 min-w-0 overflow-x-auto"
           role="tablist"
           aria-label="任务详情视图"
         >
@@ -229,6 +321,15 @@ export function LogDiffViewer({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {activeTab === 'logs' || activeTab === 'diff' ? (
+            <button
+              type="button"
+              onClick={() => setExpandedCode((prev) => !prev)}
+              className="optical-btn-ghost rounded-full px-2 py-1 text-[11px] min-w-[54px] whitespace-nowrap cursor-pointer"
+            >
+              {expandedCode ? '收起高度' : '展开高度'}
+            </button>
+          ) : null}
           {activeTab === 'logs' ? (
             <button
               type="button"
@@ -262,6 +363,18 @@ export function LogDiffViewer({
       {/* Tab Content */}
       {activeTab === 'summary' ? (
         <div className="px-3.5 pt-1.5 pb-3.5 space-y-3">
+          {job.prompt_preview || tsFull ? (
+            <div className={`rounded-opt-md ${chipSurface} px-3 py-2 space-y-1`}>
+              {job.prompt_preview ? (
+                <div className="text-xs text-ink-primary leading-snug">{job.prompt_preview}</div>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-ink-subtle optical-tabular">
+                {tsFull ? <span>{tsFull}</span> : null}
+                {job.model ? <span className="font-mono truncate">{job.model}</span> : null}
+              </div>
+            </div>
+          ) : null}
+
           {job.error ? (
             <div className={`rounded-opt-md ${chipSurface} p-3 space-y-1`}>
               <div className="text-[11px] font-mono text-status-danger">{job.error.code}</div>
@@ -311,19 +424,61 @@ export function LogDiffViewer({
             </div>
           ) : null}
 
-          {(job.changed_files?.length ?? 0) > 0 ? (
+          {fileList.length > 0 ? (
             <div className="space-y-1.5 pt-0.5">
-              <div className="text-[11px] font-medium text-ink-muted">变更文件</div>
-              <div className="flex flex-wrap gap-1.5">
-                {job.changed_files!.map((f) => (
-                  <span
-                    key={f}
-                    className={`rounded-opt-sm ${chipSurface} px-2 py-0.5 text-[11px] font-mono text-ink-secondary max-w-full truncate`}
-                    title={f}
-                  >
-                    {f}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-ink-muted">
+                  变更文件（点击直达 Diff）
+                </span>
+                {parsedDiff.totalAdded > 0 || parsedDiff.totalDeleted > 0 ? (
+                  <span className="text-[11px] font-mono optical-tabular flex items-center gap-1.5">
+                    <span className="text-status-success">+{parsedDiff.totalAdded}</span>
+                    <span className="text-status-danger">-{parsedDiff.totalDeleted}</span>
                   </span>
-                ))}
+                ) : null}
+              </div>
+
+              <div className={`rounded-opt-md ${chipSurface} divide-y divide-divider overflow-hidden`}>
+                {fileList.map((filePath) => {
+                  const stats = parsedDiff.byPath[filePath];
+                  const kind = stats ? kindLabel(stats.kind) : null;
+                  return (
+                    <button
+                      key={filePath}
+                      type="button"
+                      onClick={() => handleJumpToFile(filePath)}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-surface-hover transition-colors cursor-pointer"
+                      title={`点击查看 ${filePath} 的代码差异`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {kind ? (
+                          <span className={`text-[10px] font-medium shrink-0 ${kind.cls}`}>
+                            {kind.tag}
+                          </span>
+                        ) : null}
+                        <span className="text-[11px] font-mono text-ink-secondary truncate">
+                          {filePath}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {stats ? (
+                          <>
+                            <span className="text-[10px] font-mono optical-tabular whitespace-nowrap">
+                              <span className="text-status-success">+{stats.added}</span>{' '}
+                              <span className="text-status-danger">-{stats.deleted}</span>
+                            </span>
+                            <ChangeMagnitudeBar added={stats.added} deleted={stats.deleted} />
+                          </>
+                        ) : diffLoading ? (
+                          <span className="text-[10px] text-ink-subtle">统计中…</span>
+                        ) : (
+                          <span className="text-[10px] text-ink-subtle">查看 →</span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           ) : null}
@@ -333,8 +488,8 @@ export function LogDiffViewer({
       {activeTab === 'logs' ? (
         <OpticalScrollArea
           meltSurface={meltSurface}
-          className={scrollHeight}
-          viewportClassName={`${scrollHeight} px-3.5 py-2.5 font-mono text-[11px] text-ink-secondary leading-relaxed`}
+          className={`${codeHeight} transition-[height] duration-300`}
+          viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 font-mono text-[11px] text-ink-secondary leading-relaxed`}
         >
           {logText ? (
             <pre className="whitespace-pre-wrap break-all m-0">{logText}</pre>
@@ -347,32 +502,113 @@ export function LogDiffViewer({
       ) : null}
 
       {activeTab === 'diff' ? (
-        <OpticalScrollArea
-          meltSurface={meltSurface}
-          className={scrollHeight}
-          viewportClassName={`${scrollHeight} px-3.5 py-2.5 font-mono text-[11px]`}
-        >
-          {diffLoading && !diffData ? (
-            <div className="space-y-2 py-2">
-              <div className="optical-shimmer h-3.5 w-2/3 rounded-opt-sm" />
-              <div className="optical-shimmer h-3.5 w-full rounded-opt-sm" />
-              <div className="optical-shimmer h-3.5 w-4/5 rounded-opt-sm" />
+        <div className="space-y-2 pb-2">
+          {/* Per-file navigator bar (unifies file list + line delta stats with Diff blocks) */}
+          {parsedDiff.files.length > 0 ? (
+            <div
+              ref={fileRailRef}
+              onWheel={handleFileRailWheel}
+              className="optical-scroll-viewport flex items-center gap-1.5 px-3 overflow-x-auto"
+              aria-label="按文件筛选 Diff"
+            >
+              <button
+                type="button"
+                onClick={() => setSelectedFile('__all__')}
+                className={`rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
+                  selectedFile === '__all__'
+                    ? 'optical-btn-primary'
+                    : 'optical-btn-tonal'
+                }`}
+              >
+                <span>全部 ({parsedDiff.files.length})</span>
+                <span className="font-mono text-[10px] optical-tabular opacity-85">
+                  +{parsedDiff.totalAdded} -{parsedDiff.totalDeleted}
+                </span>
+              </button>
+
+              {parsedDiff.files.map((file) => {
+                const isActive = selectedFile === file.path;
+                return (
+                  <button
+                    key={file.path}
+                    type="button"
+                    onClick={() => setSelectedFile(isActive ? '__all__' : file.path)}
+                    title={file.path}
+                    className={`rounded-full px-2.5 py-1 text-[11px] whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
+                      isActive
+                        ? 'optical-btn-primary font-medium'
+                        : `${chipSurface} text-ink-secondary hover:bg-surface-hover hover:text-ink-primary`
+                    }`}
+                  >
+                    <span className="font-mono">{file.basename}</span>
+                    <span className="font-mono text-[10px] optical-tabular">
+                      <span className={isActive ? '' : 'text-status-success'}>+{file.added}</span>{' '}
+                      <span className={isActive ? '' : 'text-status-danger'}>-{file.deleted}</span>
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-          ) : diffData?.diff ? (
-            <div>
-              {diffData.truncated ? (
-                <div className={`mb-2 rounded-opt-sm ${chipSurface} px-2.5 py-1.5 text-[11px] text-status-warning font-sans`}>
-                  差异内容较长，已截断展示。
-                </div>
-              ) : null}
-              {diffData.diff.split('\n').map(renderDiffLine)}
-            </div>
-          ) : (
-            <div className="text-ink-muted py-6 text-center font-sans text-xs">
-              当前任务无工作树代码变更（只读模式、已撤回或已丢弃）。
-            </div>
-          )}
-        </OpticalScrollArea>
+          ) : null}
+
+          <OpticalScrollArea
+            meltSurface={meltSurface}
+            className={`${codeHeight} transition-[height] duration-300`}
+            viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-1.5 font-mono text-[11px]`}
+          >
+            {diffLoading && !diffData ? (
+              <div className="space-y-2 py-2">
+                <div className="optical-shimmer h-3.5 w-2/3 rounded-opt-sm" />
+                <div className="optical-shimmer h-3.5 w-full rounded-opt-sm" />
+                <div className="optical-shimmer h-3.5 w-4/5 rounded-opt-sm" />
+              </div>
+            ) : visibleDiffFiles.length > 0 ? (
+              <div className="space-y-3 pb-2">
+                {diffData?.truncated ? (
+                  <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 text-[11px] text-status-warning font-sans`}>
+                    差异内容较长，已截断展示。
+                  </div>
+                ) : null}
+
+                {visibleDiffFiles.map((file) => {
+                  const kind = kindLabel(file.kind);
+                  return (
+                    <div key={file.path} className={`rounded-opt-md ${chipSurface} overflow-hidden`}>
+                      {/* Clear per-file header inside diff viewer */}
+                      <div
+                        className={`sticky top-0 z-10 flex items-center justify-between gap-2 px-2.5 py-1.5 ${fileHeaderSurface} border-b border-divider font-sans`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className={`text-[10px] font-medium shrink-0 ${kind.cls}`}>
+                            {kind.tag}
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-primary truncate" title={file.path}>
+                            {file.path}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono text-[10px] optical-tabular whitespace-nowrap">
+                            <span className="text-status-success">+{file.added}</span>{' '}
+                            <span className="text-status-danger">-{file.deleted}</span>
+                          </span>
+                          <ChangeMagnitudeBar added={file.added} deleted={file.deleted} />
+                        </div>
+                      </div>
+
+                      <div className="px-2.5 py-2">
+                        {file.lines.map(renderDiffLine)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-ink-muted py-6 text-center font-sans text-xs">
+                当前任务无工作树代码变更（只读模式、已撤回或已丢弃）。
+              </div>
+            )}
+          </OpticalScrollArea>
+        </div>
       ) : null}
 
       {/* In-card action bar when embedded inside minimal accordion card */}

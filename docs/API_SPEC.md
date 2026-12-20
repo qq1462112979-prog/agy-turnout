@@ -95,7 +95,7 @@
 | `timeout_sec` | integer | 否 | `300` | 超时秒数（`10..1800`）。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..30`）。 |
 
-- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`worktree_path`、`session_id`、`exit_code`、`duration_ms`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`error`。
+- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`error`、`can_apply`、`can_undo`、`can_discard`。
 - **`content`**：仅回传精简状态、`job_id`、改动文件数、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
 - **UI 挂载规则（`待 PoC 验证`）**：
   - 原稿设想按 `view_mode` 在**返回结果**的 `_meta.ui.resourceUri` 动态挂载 `ui://agy-turnout/panel.html`。

@@ -470,6 +470,12 @@
     text-rendering: optimizeLegibility;
   }
 
+  /* Reserve root classic-scrollbar gutter up front to prevent horizontal width jump (Zero-CLS)
+     when disclosures/accordions push page height across 100vh. Kept on html only to avoid double gutters. */
+  html {
+    scrollbar-gutter: stable;
+  }
+
   input::placeholder,
   textarea::placeholder {
     color: var(--opt-text-subtle);

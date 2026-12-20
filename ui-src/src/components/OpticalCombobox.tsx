@@ -187,73 +187,81 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
         </div>
       </div>
 
-      {open ? (
-        <div
-          id={listboxId}
-          role="listbox"
-          aria-label={`${ariaLabel}候选项`}
-          style={{ boxShadow: 'var(--opt-toast-shadow)' }}
-          className="optical-prism prism-hover absolute left-0 right-0 top-[calc(100%+6px)] z-30 rounded-opt-lg bg-surface-2 p-1.5"
-        >
-          {onRefresh ? (
-            <div className="flex items-center justify-between gap-2 px-2 pb-1.5 mb-1 border-b border-divider">
-              <span className="text-[11px] text-ink-subtle optical-tabular">
-                {loading ? '正在获取模型…' : `共 ${options.length} 项`}
-              </span>
-              <button
-                type="button"
-                disabled={loading}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => onRefresh()}
-                className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-              >
-                {loading ? '刷新中…' : refreshLabel}
-              </button>
-            </div>
-          ) : null}
-
-          <div className="max-h-48 overflow-y-auto optical-thin-scroll space-y-0.5">
-            {filtered.length > 0 ? (
-              filtered.map((opt, idx) => {
-                const isSelected = opt.value === value;
-                const isHighlighted = idx === highlightIndex;
-                return (
-                  <button
-                    key={`${opt.value}__${opt.label}`}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onMouseEnter={() => setHighlightIndex(idx)}
-                    onClick={() => handleSelect(opt.value)}
-                    className={`w-full flex items-center justify-between gap-2 rounded-opt-sm px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-accent-bg text-ink-primary font-medium'
-                        : isHighlighted
-                          ? 'bg-surface-3 text-ink-primary'
-                          : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
-                    }`}
-                  >
-                    <span className={`truncate ${mono ? 'font-mono' : ''}`} title={opt.label}>
-                      {opt.label}
-                    </span>
-                    {isSelected ? (
-                      <span
-                        className="shrink-0 h-1.5 w-1.5 rounded-full bg-accent-fg"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                  </button>
-                );
-              })
-            ) : (
-              <div className="px-2.5 py-2 text-[11px] text-ink-subtle">
-                {loading ? '正在加载候选项…' : emptyText}
-              </div>
-            )}
+      <div
+        id={listboxId}
+        role="listbox"
+        aria-label={`${ariaLabel}候选项`}
+        aria-hidden={!open}
+        style={{
+          boxShadow: 'var(--opt-toast-shadow)',
+          transitionTimingFunction: 'var(--opt-ease)',
+        }}
+        className={`optical-prism prism-hover absolute left-0 right-0 top-[calc(100%+6px)] z-30 rounded-opt-lg bg-surface-2 p-1.5 origin-top transition-all duration-200 ${
+          open
+            ? 'opacity-100 translate-y-0 scale-100 pointer-events-auto visible'
+            : 'opacity-0 -translate-y-1 scale-[0.985] pointer-events-none invisible'
+        }`}
+      >
+        {onRefresh ? (
+          <div className="flex items-center justify-between gap-2 px-2 pb-1.5 mb-1 border-b border-divider">
+            <span className="text-[11px] text-ink-subtle optical-tabular">
+              {loading ? '正在获取模型…' : `共 ${options.length} 项`}
+            </span>
+            <button
+              type="button"
+              tabIndex={open ? 0 : -1}
+              disabled={loading}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => onRefresh()}
+              className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {loading ? '刷新中…' : refreshLabel}
+            </button>
           </div>
+        ) : null}
+
+        <div className="max-h-48 overflow-y-auto optical-thin-scroll space-y-0.5">
+          {filtered.length > 0 ? (
+            filtered.map((opt, idx) => {
+              const isSelected = opt.value === value;
+              const isHighlighted = idx === highlightIndex;
+              return (
+                <button
+                  key={`${opt.value}__${opt.label}`}
+                  type="button"
+                  role="option"
+                  tabIndex={open ? 0 : -1}
+                  aria-selected={isSelected}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseEnter={() => setHighlightIndex(idx)}
+                  onClick={() => handleSelect(opt.value)}
+                  className={`w-full flex items-center justify-between gap-2 rounded-opt-sm px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-accent-bg text-ink-primary font-medium'
+                      : isHighlighted
+                        ? 'bg-surface-3 text-ink-primary'
+                        : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
+                  }`}
+                >
+                  <span className={`truncate ${mono ? 'font-mono' : ''}`} title={opt.label}>
+                    {opt.label}
+                  </span>
+                  {isSelected ? (
+                    <span
+                      className="shrink-0 h-1.5 w-1.5 rounded-full bg-accent-fg"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                </button>
+              );
+            })
+          ) : (
+            <div className="px-2.5 py-2 text-[11px] text-ink-subtle">
+              {loading ? '正在加载候选项…' : emptyText}
+            </div>
+          )}
         </div>
-      ) : null}
+      </div>
     </div>
   );
 }

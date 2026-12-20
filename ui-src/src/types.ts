@@ -87,6 +87,7 @@ export interface JobRecord {
   mode?: 'ro' | 'rw' | string;
   cwd?: string;
   prompt?: string;
+  prompt_preview?: string;
   session_id?: string | null;
   created_at?: number;
   started_at?: number;
