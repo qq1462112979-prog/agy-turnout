@@ -60,7 +60,11 @@
 ```json
 {
   "dispatch_mode": "auto",
+  "delegation_level": "balanced",
+  "apply_policy": "review",
   "view_mode": "minimal",
+  "default_backend": "auto",
+  "routing": { "cheap": "auto", "strong": "auto", "ro": "auto" },
   "config_path": "/path/to/plugin-data/config.json",
   "config_exists": true,
   "backends": [
@@ -77,7 +81,7 @@
   "setup_hint": null
 }
 ```
-- **`content`**：精简可读摘要，回传 `default_backend` 与抽象档位标签（`[cheap,strong]` / `[default]`），仅列出当前模式及可用后端名称与档位状态；不向主控 LLM 暴露后端具体模型名。
+- **`content`**：精简可读摘要，回传 `dispatch`、`delegation`、`apply`（`review`/`auto_apply`）、`view`、`default_backend`、非 `auto` 的 `routing:` 分流覆盖以及可用后端抽象档位标签（`[cheap,strong]` / `[default]`）；不向主控 LLM 暴露后端具体模型名。
 
 ### 3.2 `turnout_run`
 发起一次异步外部委派任务。
@@ -95,8 +99,11 @@
 | `timeout_sec` | integer | 否 | `300` | 超时秒数（`10..1800`）。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..30`）。 |
 
-- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`error`、`can_apply`、`can_undo`、`can_discard`。
-- **`content`**：仅回传精简状态、`job_id`、改动文件数、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
+- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`error`、`can_apply`、`can_undo`、`can_discard`。
+- **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
+- **会话续接与嵌套防护（v1.1）**：
+  - 传入 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
+  - 子进程环境自动注入递增的 `AGY_TURNOUT_DEPTH`；当当前深度达到 `limits.max_recursion_depth`（默认 `1`）时，拒绝执行并返回 `RECURSION_LIMIT`。
 - **UI 挂载规则（已验证，ADR-10）**：
   - `ui.resourceUri`（`ui://agy-turnout/panel.html`）声明在工具定义级（`tools/list` metadata），并启用 `com.google.antigravity/ui.entrypoints`（`aux_pane` + `hideFloatingComposer: true`）。
   - 对话流中触发工具卡片时，前端依据 `ontoolresult` / `ontoolinput` 携带的 `job_id` 自动收敛为单任务内嵌卡；侧栏独立打开时呈现完整精简/监控面板。
@@ -115,16 +122,16 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?` | 返回当前模式开关、后端状态、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、任务列表及选中任务元数据；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片。 |
+| `turnout_ui_state` | `job_id?` | 返回当前模式开关（含 `apply_policy` 与 `routing`）、后端状态、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、任务列表及选中任务元数据；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片。 |
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
 | `turnout_ui_apply` | `job_id`, `force?` | 前置冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动（支持 `completed` 及保留工作树的 `reverted` 任务重新应用） -> 标记 `applied`。 |
 | `turnout_ui_undo` | `job_id`, `force?` | 校验合入后 SHA-256 -> 无冲突时恢复快照、删除新增文件并安全递归清理变空的父目录 -> 标记 `reverted`。 |
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
-| `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，随 `turnout_list` 输出策略提示）。 |
+| `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `apply_policy?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，`apply_policy` 支持 `review`/`auto_apply`，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置与按任务分流路由（`routing.{cheap,strong,ro}`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
 
 ---
 
@@ -141,6 +148,7 @@ turnoutctl apply <job_id> [--force]      # 前置冲突检查 + 拍快照 + 合�
 turnoutctl undo <job_id> [--force]       # 基于快照无损撤回（校验人工改动冲突）
 turnoutctl discard <job_id>              # 丢弃临时副本目录（不碰主工作区）
 turnoutctl mode <auto|manual>            # 切换派活模式
+turnoutctl apply-policy <review|auto_apply> # 切换写任务合入策略（审阅合入/自动拍快照合入）
 turnoutctl view <minimal|monitor>        # 切换显示模式
 turnoutctl status <job_id>               # 查看单任务状态 JSON
 turnoutctl models [backend]              # 列出指定后端可用模型
@@ -148,6 +156,7 @@ turnoutctl config show                   # 查看当前配置与密钥就绪布�
 turnoutctl config set-model <backend> <cheap|strong> <model_id>
 turnoutctl config enable <backend> <true|false>
 turnoutctl config set-mode <backend> <key> <value>
+turnoutctl config set-routing <cheap|strong|ro> <backend|auto> # 按档位或只读模式设置路由后端
 turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
 turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
@@ -164,8 +173,15 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
 {
   "version": 1,
   "dispatch_mode": "auto",
+  "delegation_level": "balanced",
+  "apply_policy": "review",
   "view_mode": "minimal",
   "default_backend": "auto",
+  "routing": {
+    "cheap": "auto",
+    "strong": "auto",
+    "ro": "auto"
+  },
   "priority": ["opencode", "dsh"],
   "limits": {
     "max_summary_chars": 1500,
@@ -173,7 +189,8 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
-    "max_snapshot_file_bytes": 10485760
+    "max_snapshot_file_bytes": 10485760,
+    "max_recursion_depth": 1
   },
   "backends": {
     "opencode": {
@@ -265,6 +282,7 @@ running --(stop)--> stopped --(discard)--> discarded
 | `SNAPSHOT_MISSING` | 快照元数据缺失或已过期被清理。 |
 | `SNAPSHOT_LIMIT_EXCEEDED` | 改动文件超出快照单文件大小保护上限（拟新增）。 |
 | `ADAPTER_ERROR` | 适配器参数构造失败或外部 CLI 不兼容。 |
+| `RECURSION_LIMIT` | 检测到 `AGY_TURNOUT_DEPTH` 达到 `limits.max_recursion_depth` 上限，拦截嵌套递归委派。 |
 | `TIMEOUT` | 任务超过 `timeout_sec` 被强杀回收。 |
 
 ## 9. 开源适配器扩展开发指南（Adapter Authoring Guide）

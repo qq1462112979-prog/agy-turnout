@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.0.0 已开源发布 —— 可插拔适配器架构、DSH 实时模型探测与 Optical Lens SSOT 离线面板已上线（36/36 单元测试、`tsc` 与 904.6 KB 单文件构建全通过）。
+> **当前状态**：v1.1.0 已落地 —— 支持后门可选「自动合入 + 快照撤回」、按任务档位/只读模式多后端分流路由、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 防递归守卫与 `session_id` 会话续接闭环（43/43 单元测试、`tsc` 与 907.9 KB 单文件离线面板构建全通过）。
 
 ### 面板预览
 
@@ -13,8 +13,8 @@
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
 - **双模式零 Token 控制面**：通过 MCP App 交互面板（`ui://agy-turnout/panel.html`）或本地命令行 `turnoutctl` 执行停止、实时日志查看、Diff 预览、合入、撤回、丢弃与模式切换，全程不触发主控模型轮次。
-- **隔离执行与快照回滚**：写任务默认在独立 Git Worktree 副本内执行；合入主工作区前拍摄文件级 SHA-256 原子快照，支持无损撤回并检测后续人工修改冲突。
-- **首期聚焦双后端**：v1.0 收窄至 `opencode`（面向 OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）两个方向，其余后端留待后续迭代按需扩展。
+- **隔离执行与可选自动合入**：写任务默认在独立 Git Worktree 副本内执行；支持「审阅合入」与「自动合入」两种后门策略——合入主工作区前一律拍摄文件级 SHA-256 原子快照，随时可一键无损撤回，遇到人工改动冲突时自动回退为待审阅状态并告警。
+- **多后端按任务分流与会话闭环**：支持 `opencode`（OpenCode Go）与 `dsh`（DeepSeek Harness）双后端并按 `cheap` / `strong` / `ro` 独立指定路由后端；透出 `session_id` 支持受控多轮续接（内置跨后端与未合入工作树保护），并注入 `AGY_TURNOUT_DEPTH` 防止嵌套递归委派。
 
 ## 2. 运行环境与前置配置
 - **目标平台**：Google Antigravity（Desktop App 与 CLI；插件规范 v1，兼容 MCP Apps / SEP-1865）
@@ -68,7 +68,9 @@ turnoutctl apply <job_id> [--force]      # 冲突检查 + 拍快照 + 合入主�
 turnoutctl undo <job_id> [--force]       # 校验 SHA-256 后无损撤回
 turnoutctl discard <job_id>              # 丢弃临时 Worktree 副本
 turnoutctl mode <auto|manual>            # 切换派活模式
+turnoutctl apply-policy <review|auto_apply> # 切换写任务合入策略（审阅/自动合入）
 turnoutctl view <minimal|monitor>        # 切换显示模式
+turnoutctl config set-routing <cheap|strong|ro> <backend|auto> # 按任务类型分流后端
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
 turnoutctl doctor                        # 环境自检
 ```
@@ -88,7 +90,7 @@ agy-turnout/
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   └── ...                    # config / secret_vault / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 7 组 unittest 自动化测试（36 用例）
+├── tests/                     # 8 组 unittest 自动化测试（43 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

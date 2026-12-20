@@ -170,6 +170,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_view = sub.add_parser("view", help="切换显示模式")
     p_view.add_argument("value", choices=("minimal", "monitor"))
 
+    p_ap = sub.add_parser("apply-policy", help="切换写任务合入策略")
+    p_ap.add_argument("value", choices=("review", "auto_apply"))
+
     p_status = sub.add_parser("status", help="查看单任务状态 JSON")
     p_status.add_argument("job_id")
 
@@ -194,6 +197,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_c_sec.add_argument("key")
     p_c_clr = cfg_sub.add_parser("clear-secret", help="清空本地 ${PLUGIN_DATA}/.env 中指定的 API Key")
     p_c_clr.add_argument("key")
+    p_c_route = cfg_sub.add_parser("set-routing", help="按任务档位或只读模式设置路由后端")
+    p_c_route.add_argument("slot", choices=("cheap", "strong", "ro"))
+    p_c_route.add_argument("backend", help="后端名称或 auto")
 
     sub.add_parser("cleanup", help="清理过期日志与快照（保护活跃 Worktree）")
     sub.add_parser("doctor", help="环境与配置自检")
@@ -235,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "view":
             _print_json(set_modes(view_mode=args.value))
             return 0
+        if cmd == "apply-policy":
+            _print_json(set_modes(apply_policy=args.value))
+            return 0
         if cmd == "status":
             _print_json(get_job_status(args.job_id))
             return 0
@@ -270,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
             if action == "clear-secret":
                 res = clear_secret(args.key)
                 _print_json({"key": res["key"], "configured": res["configured"], "source": res["source"]})
+                return 0
+            if action == "set-routing":
+                _print_json(save_backend_settings(routing={args.slot: args.backend}))
                 return 0
         if cmd == "cleanup":
             _print_json(cleanup_expired())

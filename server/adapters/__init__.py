@@ -90,7 +90,12 @@ def get_default_backends_config() -> dict[str, dict[str, Any]]:
     return {key: adapter.default_config() for key, adapter in _REGISTRY.items()}
 
 
-def select_backend(cfg: dict[str, Any], requested: str = "auto") -> tuple[str, dict[str, Any]]:
+def select_backend(
+    cfg: dict[str, Any],
+    requested: str = "auto",
+    tier: str = "cheap",
+    mode: str = "ro",
+) -> tuple[str, dict[str, Any]]:
     backends = cfg.get("backends") or {}
     if not isinstance(backends, dict) or not backends:
         raise TurnoutError("NO_BACKEND_AVAILABLE", "配置中未定义任何后端。")
@@ -106,15 +111,26 @@ def select_backend(cfg: dict[str, Any], requested: str = "auto") -> tuple[str, d
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {requested} 不可用：{reason}")
         return requested, bcfg
 
-    priority = list(cfg.get("priority") or list(backends.keys()))
-    default_backend = str(cfg.get("default_backend") or "").strip()
-    if default_backend and default_backend != "auto" and default_backend in backends:
-        priority = [default_backend] + [name for name in priority if name != default_backend]
-    for name in backends:
-        if name not in priority:
-            priority.append(name)
+    routing = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+    candidates: list[str] = []
 
+    def _add_candidate(name: Any) -> None:
+        value = str(name or "").strip()
+        if value and value != "auto" and value in backends and value not in candidates:
+            candidates.append(value)
+
+    if mode == "ro":
+        _add_candidate(routing.get("ro"))
+    _add_candidate(routing.get(tier))
+    _add_candidate(cfg.get("default_backend"))
+
+    priority = list(cfg.get("priority") or list(backends.keys()))
     for name in priority:
+        _add_candidate(name)
+    for name in backends:
+        _add_candidate(name)
+
+    for name in candidates:
         bcfg = backends.get(name)
         if not isinstance(bcfg, dict) or not bcfg.get("enabled", False):
             continue

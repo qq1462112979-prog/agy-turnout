@@ -2,8 +2,14 @@
   "version": 1,
   "dispatch_mode": "auto",
   "delegation_level": "balanced",
+  "apply_policy": "review",
   "view_mode": "minimal",
   "default_backend": "auto",
+  "routing": {
+    "cheap": "auto",
+    "strong": "auto",
+    "ro": "auto"
+  },
   "priority": ["opencode", "dsh"],
   "limits": {
     "max_summary_chars": 1500,
@@ -11,7 +17,8 @@
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
-    "max_snapshot_file_bytes": 10485760
+    "max_snapshot_file_bytes": 10485760,
+    "max_recursion_depth": 1
   },
   "backends": {
     "opencode": {

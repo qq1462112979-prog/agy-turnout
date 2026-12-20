@@ -11,6 +11,7 @@ import type {
   AdapterOptionSpec,
   AdapterUiSchema,
   BackendSummary,
+  RoutingConfig,
   SaveSettingsArgs,
   SecretSlot,
   SecretSpec,
@@ -22,6 +23,7 @@ export interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   defaultBackend: string;
+  routing?: RoutingConfig;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secretSlots?: SecretSlot[];
@@ -187,6 +189,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     open,
     onClose,
     defaultBackend,
+    routing,
     backends,
     secrets,
     secretSlots = [],
@@ -549,6 +552,23 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     ],
     [backends],
   );
+
+  const routingBackendOptions: ComboboxOption[] = useMemo(
+    () => [
+      { value: 'auto', label: '跟随默认 (auto)' },
+      ...backends.map((item) => ({
+        value: item.name,
+        label: item.enabled && item.available ? item.name : `${item.name}（未启用）`,
+      })),
+    ],
+    [backends],
+  );
+
+  const effectiveRouting: RoutingConfig = {
+    cheap: routing?.cheap || 'auto',
+    strong: routing?.strong || 'auto',
+    ro: routing?.ro || 'auto',
+  };
 
   const activeEditingSlot = scopedSlots.find((s) => s.id === editingSlotId) ?? null;
   const lastEditingSlotRef = useRef<SecretSlot | null>(null);
@@ -987,6 +1007,45 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 onChange={(value) => void onSaveSettings({ default_backend: value })}
                 options={defaultBackendOptions}
                 ariaLabel="默认后端"
+              />
+            </div>
+            <div className="flex items-center gap-3 px-3.5 py-2.5">
+              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
+                轻任务
+              </div>
+              <OpticalCombobox
+                value={effectiveRouting.cheap}
+                onChange={(value) =>
+                  void onSaveSettings({ routing: { ...effectiveRouting, cheap: value } })
+                }
+                options={routingBackendOptions}
+                ariaLabel="轻任务路由后端"
+              />
+            </div>
+            <div className="flex items-center gap-3 px-3.5 py-2.5">
+              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
+                重任务
+              </div>
+              <OpticalCombobox
+                value={effectiveRouting.strong}
+                onChange={(value) =>
+                  void onSaveSettings({ routing: { ...effectiveRouting, strong: value } })
+                }
+                options={routingBackendOptions}
+                ariaLabel="重任务路由后端"
+              />
+            </div>
+            <div className="flex items-center gap-3 px-3.5 py-2.5">
+              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
+                只读调研
+              </div>
+              <OpticalCombobox
+                value={effectiveRouting.ro}
+                onChange={(value) =>
+                  void onSaveSettings({ routing: { ...effectiveRouting, ro: value } })
+                }
+                options={routingBackendOptions}
+                ariaLabel="只读调研路由后端"
               />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">

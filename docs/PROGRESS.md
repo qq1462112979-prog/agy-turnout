@@ -4,11 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.0.0 已开源发布并完成首波体验修复：修复 `select_backend(requested="auto")` 忽略 `default_backend` 的路由 Bug（补防回归单测，36/36 全过）；经 Turnout 自举修复面板顶部「当前子代理」仅显示轻任务模型的缺陷（改为双档位 `轻 X · 重 Y` 清晰展示，`ui/panel.html` 904.6 KB）；强化 `rules/AGENTS.md` 硬触发门槛并将 3 张面板实景截图嵌入 `README.md`
+- **当前阶段**：v1.1 核心升级全量落地（全程经 Turnout 并行自举完成 6 个后端/前端子任务，成本 `$0`）：新增后门写任务「审阅合入 / 自动合入（先拍快照、冲突降级审阅）」策略、按 `cheap`/`strong`/`ro` 多后端分流路由、成本感知 4 档委派与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 嵌套递归守卫、`session_id` 显式透出与跨后端/未合入工作树保护；修复 `_monitor()` 提前落盘导致的 `wait_sec` 抢跑竞态（改为 `monitor_thread.join(timeout=wait_sec)`）；43/43 单测全过，`ui/panel.html` 编译为 907.9 KB。
 - **下一步动作**：
-  1. 与用户确认 v1.1 核心升级方案（可选「自动合入 + 快照撤回」后门开关、按档位/任务类型多后端路由与并发策略、以及 Windows Job Object 进程回收增强）。
+  1. 重启/刷新 Antigravity 加载本机已同步的 v1.1 服务端与面板，实测顶卡「写任务合入」切换与设置页多后端分流路由。
+  2. 后续 v1.2 可按需推进 Windows Job Object 进程回收增强及扩展后端适配器（Codex / Claude Code）。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：无。
+- **待用户决策**：是否打标签发布 GitHub `v1.1.0` Release。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -22,7 +23,8 @@
 - [x] 插件清单与入口：`plugin.json` / `mcp_config.json` / `config.example.json` / `rules/AGENTS.md` / `skills/turnout/SKILL.md` / `bin/turnoutctl(.cmd)` / `ui/panel.html` / `LICENSE` / `.github/workflows/ci.yml`
 - [x] Optical Lens SSOT 面板与设置重构：`ui-src/`（绑定下拉 + 实体色阶分组卡片 + 单行化配置项 + 100% 声明式后端选项渲染 + 多槽位自定义密钥管理 + 亮度阶梯聚焦，裁剪无用字体仅留 Geist 双字体）编译为单文件离线 `ui/panel.html`（903.8 KB）
 - [x] 傻瓜式设置后端与可插拔适配器注册表：`server/adapters/`（`base.py` / `opencode.py` / `dsh.py` / `__init__.py`）实现新增 Agent 零核心代码改动扩展
-- [x] 自动化测试矩阵（`tests/` 共 36 个测试全部通过，覆盖可插拔适配器注册、`default_backend` 优先路由、DSH `--patch` 与 JSON 流解析、防标准库遮蔽、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
+- [x] v1.1 核心升级：后门 `apply_policy`（`review`/`auto_apply` + 冲突安全回退）、多后端 `routing.{cheap,strong,ro}` 分流、成本感知 4 档委派与技术总监读码外包、`AGY_TURNOUT_DEPTH` 递归守卫、`session_id` 续接闭环与面板/CLI 全量同步（43/43 单测，`ui/panel.html` 907.9 KB）
+- [x] 自动化测试矩阵（`tests/` 共 43 个测试全部通过，覆盖可插拔适配器注册、多后端路由与自动合入回滚、递归守卫与会话续接保护、DSH `--patch` 与 JSON 流解析、防标准库遮蔽、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -52,8 +54,10 @@
 | `.optical-luma-list` `:has()` 选择器优先级 | 压暗选择器 `.optical-luma-list:has(...) .optical-luma-item:not([data-selected="true"]) > *` 特异性 `(0,5,0)` 覆盖 `.optical-luma-item:hover > *` `(0,2,0)`，悬停未选中行文字仍被压暗 0.36 于亮底之上 | 压暗选择器一律用 `:where(...)` 归零特异性至 `(0,0,0)`，使 `.optical-luma-item:hover > *` 与 `.optical-luma-item[data-selected="true"] > *` 恒胜，悬停行与选中行背景/文字亮度完全一致 |
 | 脚本入口遮蔽标准库 | 以 `python server/turnout_mcp.py` 启动时 `server/` 进入 `sys.path[0]`，导致 `server/secrets.py` 遮蔽标准库 `secrets.token_hex` | 严禁在 `server/` 下使用与 `sys.stdlib_module_names` 重名的文件（已改名为 `server/secret_vault.py` 并加 `test_server_modules_do_not_shadow_stdlib` 守卫） |
 | 卡片操作按钮层级与空间连续性 | 展开后把操作按钮塞入内嵌 `bg-surface-2` 灰框且无动画瞬移位置，破坏层级与视觉连续性 | 内嵌详情灰框仅放内容；底部操作栏回归外层 `bg-surface-1` 原生底色，持久按钮由单一 DOM 节点经 `.optical-spatial-dock` 与 `OpticalCollapse` 同步 `0.34s var(--opt-ease)` 连续位移（已回写模板规范） |
+| `_monitor()` 与 `wait_sec` 竞态 | `_monitor()` 在 `auto_apply` 执行前先落盘 `status="completed"`，导致 `start_job` 50ms 轮询提前返回旧状态 | 移除 `auto_apply` 前的提前落盘（改在 `try/finally` 收口单次原子写入），并将 `wait_sec` 等待改为 `monitor_thread.join(timeout=wait_sec)` 彻底消除竞态与磁盘轮询 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：完成 v1.1 核心升级（全程经 Turnout 并发自举，43/43 单测 + 907.9 KB 单文件面板构建全通过）：落地后门 `apply_policy`（审阅/自动合入 + SHA-256 快照与冲突回退）、多后端 `routing.{cheap,strong,ro}` 分流路由、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 防递归守卫、`session_id` 续接透出与跨后端/未合入工作树保护，并根修 `_monitor()` 与 `wait_sec` 竞态。
 - `2026-12-21`：实测自举修复 `select_backend("auto")` 忽略 `default_backend` 路由 Bug（新增回归单测，36/36 通过）；委派 Turnout 修复顶部「当前子代理」改为双档位显示（`轻 X · 重 Y`），强化 `rules/AGENTS.md` 硬触发门禁，并将 3 张面板实景截图嵌入 `README.md` 与 `v1.0.0` Release。
 - `2026-12-21`：公开推送至 GitHub 并完成 `v1.0.0` 开源收口：裁剪未使用的 `Inter`/`JetBrains Mono` 字体将 `ui/panel.html` 从 1019.9 KB 降至 903.8 KB（同步本机部署），新增 MIT `LICENSE` 与 Windows/Ubuntu 双平台 GitHub CI，结案 ADR-05，全量对齐 4 份核心文档并发布 `v1.0.0` Release。
 - `2026-12-21`：修复 `.optical-luma-list` `:has()` 压暗选择器特异性 Bug（改用 `:where(...)` 归零，悬停行与选中行背景/文字亮度一致）；澄清 `API_SPEC` 3.1 `content` 仅回传 `default_backend` 与抽象档位标签、5 章 `dsh.models` 清零零硬编码。

@@ -197,6 +197,7 @@ TOOLS: list[dict[str, Any]] = [
                 "dispatch_mode": {"type": "string", "enum": ["auto", "manual"]},
                 "delegation_level": {"type": "string", "enum": ["conservative", "balanced", "aggressive", "max"]},
                 "view_mode": {"type": "string", "enum": ["minimal", "monitor"]},
+                "apply_policy": {"type": "string", "enum": ["review", "auto_apply"]},
             },
             "additionalProperties": False,
         },
@@ -224,6 +225,7 @@ TOOLS: list[dict[str, Any]] = [
                 "cheap_model": {"type": "string"},
                 "strong_model": {"type": "string"},
                 "mode_options": {"type": "object"},
+                "routing": {"type": "object"},
                 "secret_action": {"type": "string", "enum": ["add", "update", "activate", "delete"]},
                 "secret_id": {"type": "string"},
                 "secret_backend": {"type": "string"},
@@ -257,10 +259,19 @@ def _compact_list_text(summary: dict[str, Any]) -> str:
         ready.append(f"{name}[{','.join(tiers) if tiers else 'default'}]")
     level = summary.get("delegation_level", "balanced")
     default_backend = summary.get("default_backend", "auto")
+    apply_policy = summary.get("apply_policy", "review")
     lines = [
-        f"modes: dispatch={summary['dispatch_mode']} delegation={level} view={summary['view_mode']} default={default_backend}",
+        f"modes: dispatch={summary['dispatch_mode']} delegation={level} apply={apply_policy} view={summary['view_mode']} default={default_backend}",
         f"ready: {', '.join(ready) if ready else 'none'}",
     ]
+    routing = summary.get("routing") if isinstance(summary.get("routing"), dict) else {}
+    active_routes: list[tuple[str, str]] = []
+    for slot in ("cheap", "strong", "ro"):
+        val = str(routing.get(slot, "auto") or "auto").strip()
+        if val and val != "auto":
+            active_routes.append((slot, val))
+    if active_routes:
+        lines.append(f"routing: {' '.join(f'{k}={v}' for k, v in active_routes)}")
     if summary.get("dispatch_mode") == "auto" and summary.get("delegation_policy"):
         lines.append(f"policy: {summary['delegation_policy']}")
     if off:
@@ -272,10 +283,15 @@ def _compact_list_text(summary: dict[str, Any]) -> str:
 
 def _compact_job_text(result: dict[str, Any]) -> str:
     changed = result.get("changed_files") or []
-    parts = [
-        f"job={result['job_id']} status={result['status']} backend={result.get('backend')} mode={result.get('mode')}",
-        f"changed={len(changed)} exit={result.get('exit_code')} duration_ms={result.get('duration_ms')}",
-    ]
+    line1 = (
+        f"job={result['job_id']} status={result['status']} backend={result.get('backend')} mode={result.get('mode')}"
+    )
+    if result.get("auto_applied"):
+        line1 += " auto_applied=true"
+    line2 = f"changed={len(changed)} exit={result.get('exit_code')} duration_ms={result.get('duration_ms')}"
+    if result.get("session_id"):
+        line2 += f" session={result['session_id']}"
+    parts = [line1, line2]
     usage = result.get("usage")
     if isinstance(usage, dict):
         parts.append(
@@ -323,6 +339,8 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
         "dispatch_mode": summary["dispatch_mode"],
         "delegation_level": summary.get("delegation_level", "balanced"),
         "view_mode": summary["view_mode"],
+        "apply_policy": summary.get("apply_policy", "review"),
+        "routing": summary.get("routing", {"cheap": "auto", "strong": "auto", "ro": "auto"}),
         "default_backend": summary.get("default_backend", "auto"),
         "backends": summary["backends"],
         "secrets": summary.get("secrets", {}),
@@ -403,6 +421,7 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
                 dispatch_mode=params.get("dispatch_mode"),
                 view_mode=params.get("view_mode"),
                 delegation_level=params.get("delegation_level"),
+                apply_policy=params.get("apply_policy"),
             )
             return _ok_result("ok", res)
 
@@ -452,6 +471,7 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
                 cheap_model=params.get("cheap_model"),
                 strong_model=params.get("strong_model"),
                 mode_options=params.get("mode_options"),
+                routing=params.get("routing"),
             )
             if secret_result is not None:
                 res["secret_update"] = secret_result

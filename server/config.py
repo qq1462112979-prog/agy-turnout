@@ -16,11 +16,15 @@ from typing import Any
 VALID_DISPATCH_MODES = ("auto", "manual")
 VALID_VIEW_MODES = ("minimal", "monitor")
 VALID_DELEGATION_LEVELS = ("conservative", "balanced", "aggressive", "max")
+VALID_APPLY_POLICIES = ("review", "auto_apply")
+VALID_ROUTING_SLOTS = ("cheap", "strong", "ro")
+RECURSION_DEPTH_ENV = "AGY_TURNOUT_DEPTH"
+DEFAULT_MAX_RECURSION_DEPTH = 1
 DELEGATION_LEVEL_POLICIES: dict[str, str] = {
-    "conservative": "delegate only simple read-only exploration, docs, or isolated trivial edits (tier='cheap'); keep core/multi-file edits in main session; trust user's cheap/strong tier config without judging model names",
-    "balanced": "delegate routine exploration, scoped edits, test loops, and reviews; route simple tasks to tier='cheap' and complex/multi-file tasks to tier='strong' per user config; keep planning & verification in main session",
-    "aggressive": "proactively split and delegate most coding, exploration, test, and doc tasks via tier='cheap' (routine) or tier='strong' (complex) per user config; do not judge model capability by name; main session coordinates & reviews",
-    "max": "delegate every delegatable read/write/test/review task via tier='cheap' (routine) or tier='strong' (complex) per user config; do not judge model capability by name; reserve main session strictly for planning, high-risk confirmation, fallback on failure, and final verification",
+    "conservative": "skip tiny <40-line edits (~10k CLI base fare); delegate only bounded read-only exploration (4+ files), docs, or isolated medium edits via tier='cheap'; keep core/multi-file edits in main session; trust user cheap/strong config",
+    "balanced": "skip trivial 1-file <40-line edits; delegate 4+ file codebase reading (mode='ro', return file+lines+symbols), scoped 1-3 file edits (40-300 lines), tests, and reviews via tier='cheap'/'strong' per user config; keep planning & verification in main session",
+    "aggressive": "proactively offload broad code reading/exploration/reviews (mode='ro', return file+lines+symbols) and batch scoped 1-3 file coding/test/doc tasks in parallel via tier='cheap' (routine) or tier='strong' (complex) per user config; skip tiny <30-line edits unless batched; main session coordinates & spot-checks",
+    "max": "Tech Lead mode: offload nearly all codebase reading, log triage, dependency tracing (mode='ro', return file+lines+symbols), coding, tests, and reviews via tier='cheap'/'strong' per user config; reserve main session strictly for architecture, task splitting, spot-check verification, and fallback on failure",
 }
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
@@ -41,7 +45,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dispatch_mode": "auto",
     "delegation_level": "balanced",
     "view_mode": "minimal",
+    "apply_policy": "review",
     "default_backend": "auto",
+    "routing": {"cheap": "auto", "strong": "auto", "ro": "auto"},
     "priority": ["opencode", "dsh"],
     "limits": {
         "max_summary_chars": 1500,
@@ -50,6 +56,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "snapshot_retention_days": 14,
         "max_diff_ui_bytes": 262144,
         "max_snapshot_file_bytes": 10485760,
+        "max_recursion_depth": DEFAULT_MAX_RECURSION_DEPTH,
     },
     "backends": {
         "opencode": {
@@ -113,6 +120,15 @@ def get_data_dir() -> Path:
     if xdg:
         return (Path(xdg) / "agy-turnout").resolve()
     return (Path.home() / ".local" / "share" / "agy-turnout").resolve()
+
+
+def get_recursion_depth() -> int:
+    raw = os.environ.get(RECURSION_DEPTH_ENV, "0")
+    try:
+        depth = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+    return depth if depth >= 0 else 0
 
 
 def config_path(data_dir: Path | None = None) -> Path:
@@ -234,6 +250,7 @@ def set_modes(
     dispatch_mode: str | None = None,
     view_mode: str | None = None,
     delegation_level: str | None = None,
+    apply_policy: str | None = None,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
     cfg, _, path = load_config(data_dir)
@@ -249,11 +266,16 @@ def set_modes(
         if delegation_level not in VALID_DELEGATION_LEVELS:
             raise TurnoutError("INVALID_ARGUMENT", f"不支持的 delegation_level：{delegation_level}")
         cfg["delegation_level"] = delegation_level
+    if apply_policy is not None:
+        if apply_policy not in VALID_APPLY_POLICIES:
+            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 apply_policy：{apply_policy}")
+        cfg["apply_policy"] = apply_policy
     save_config(cfg, data_dir)
     return {
         "dispatch_mode": cfg["dispatch_mode"],
         "delegation_level": cfg["delegation_level"],
         "view_mode": cfg["view_mode"],
+        "apply_policy": cfg.get("apply_policy", "review"),
         "config_path": str(path),
         "rules_sync": "skipped_pending_poc",
     }
@@ -290,6 +312,7 @@ def save_backend_settings(
     cheap_model: str | None = None,
     strong_model: str | None = None,
     mode_options: dict[str, Any] | None = None,
+    routing: dict[str, Any] | None = None,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Update non-secret backend settings in config.json."""
@@ -301,6 +324,21 @@ def save_backend_settings(
         if val != "auto" and val not in backends:
             raise TurnoutError("INVALID_ARGUMENT", f"未知默认后端：{val}")
         cfg["default_backend"] = val
+
+    if routing is not None:
+        if not isinstance(routing, dict):
+            raise TurnoutError("INVALID_ARGUMENT", "routing 必须为对象。")
+        cur_routing = cfg.setdefault("routing", {k: "auto" for k in VALID_ROUTING_SLOTS})
+        if not isinstance(cur_routing, dict):
+            cur_routing = {k: "auto" for k in VALID_ROUTING_SLOTS}
+            cfg["routing"] = cur_routing
+        for slot, target in routing.items():
+            if slot not in VALID_ROUTING_SLOTS:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的路由槽位：{slot}")
+            val = str(target or "auto").strip() or "auto"
+            if val != "auto" and val not in backends:
+                raise TurnoutError("INVALID_ARGUMENT", f"未知路由后端：{val}")
+            cur_routing[slot] = val
 
     if backend is not None:
         bcfg = backends.get(backend)
@@ -327,6 +365,7 @@ def save_backend_settings(
     return {
         "config_path": str(path),
         "default_backend": cfg.get("default_backend", "auto"),
+        "routing": {k: str((cfg.get("routing") or {}).get(k, "auto")) for k in VALID_ROUTING_SLOTS},
         "backends": probe_backends(cfg, data_dir=data_dir),
         "secrets": secret_status(data_dir=data_dir),
         "secret_slots": list_secret_slots(data_dir=data_dir),
@@ -442,6 +481,7 @@ def build_child_env(
             continue
         if k in os.environ:
             env[k] = os.environ[k]
+    env[RECURSION_DEPTH_ENV] = str(get_recursion_depth() + 1)
     return env
 
 
@@ -460,6 +500,8 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
         "delegation_level": level,
         "delegation_policy": DELEGATION_LEVEL_POLICIES.get(level, DELEGATION_LEVEL_POLICIES["balanced"]),
         "view_mode": cfg["view_mode"],
+        "apply_policy": cfg.get("apply_policy", "review"),
+        "routing": {k: str((cfg.get("routing") or {}).get(k, "auto")) for k in VALID_ROUTING_SLOTS},
         "default_backend": cfg.get("default_backend", "auto"),
         "config_path": str(path),
         "config_exists": exists,

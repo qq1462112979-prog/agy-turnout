@@ -16,6 +16,7 @@ import {
   useOpticalConfig,
 } from './optical/react/index';
 import type {
+  ApplyPolicy,
   DelegationLevel,
   DiffResponse,
   DispatchMode,
@@ -35,6 +36,11 @@ const VIEW_OPTIONS = [
   { value: 'monitor', label: '监控' },
 ] as const;
 
+const APPLY_POLICY_OPTIONS = [
+  { value: 'review', label: '审阅合入' },
+  { value: 'auto_apply', label: '自动合入' },
+] as const;
+
 interface DelegationTierMeta {
   level: DelegationLevel;
   step: number;
@@ -49,28 +55,28 @@ const DELEGATION_TIERS: readonly DelegationTierMeta[] = [
     step: 1,
     label: '保守',
     short: '保守',
-    desc: '仅外包只读探索、文档或低风险单文件小改动',
+    desc: '跳过微小改动，仅外包宽范围只读探索、文档或中等单任务',
   },
   {
     level: 'balanced',
     step: 2,
     label: '均衡',
     short: '均衡',
-    desc: '常规检索、1–2 文件实现、测试循环与审查交由子代理',
+    desc: '常规 4+ 文件读码调研、中等实现、测试循环与审查交由子代理',
   },
   {
     level: 'aggressive',
     step: 3,
     label: '积极',
     short: '积极',
-    desc: '主动拆分大部分编码、测试与文档任务并行外包',
+    desc: '主动外包读码调研、编码、测试与文档任务并行执行，主控统筹抽检',
   },
   {
     level: 'max',
     step: 4,
     label: '全力外包',
     short: '全力',
-    desc: '除规划、高危确认与终验外，其余任务一律拆分外包',
+    desc: '技术总监模式：读码/排查/编码/测试全面外包，主控仅留规划与终验',
   },
 ];
 
@@ -347,6 +353,7 @@ export function App() {
     async (params: {
       dispatch_mode?: DispatchMode;
       delegation_level?: DelegationLevel;
+      apply_policy?: ApplyPolicy;
       view_mode?: ViewMode;
     }) => {
       try {
@@ -357,11 +364,19 @@ export function App() {
                 ...prev,
                 dispatch_mode: res.dispatch_mode,
                 delegation_level: res.delegation_level ?? prev.delegation_level,
+                apply_policy: res.apply_policy ?? prev.apply_policy,
                 view_mode: res.view_mode,
               }
             : prev,
         );
-        if (params.delegation_level) {
+        if (params.apply_policy) {
+          pushToast(
+            'success',
+            params.apply_policy === 'auto_apply'
+              ? '写任务已设为「自动合入」（先拍快照，可随时撤回）'
+              : '写任务已设为「审阅合入」',
+          );
+        } else if (params.delegation_level) {
           const tier = tierFromLevel(params.delegation_level);
           pushToast('success', `委派意愿已设为「${tier.label}」`);
         } else {
@@ -558,6 +573,22 @@ export function App() {
     return readyBackends.find((b) => b.name === def) ?? readyBackends[0] ?? null;
   }, [readyBackends, state?.default_backend]);
 
+  // Multi-backend routing summary: surface a subtle badge only when at least one
+  // task class is pinned to a backend other than the active one.
+  const routingSummary = useMemo(() => {
+    const routing = state?.routing;
+    if (!routing) return null;
+    const activeName = activeBackendInfo?.name ?? '';
+    const isCustom = (value: string | undefined) => {
+      const v = (value ?? '').trim();
+      return v !== '' && v !== 'auto' && v !== activeName;
+    };
+    if (!isCustom(routing.cheap) && !isCustom(routing.strong) && !isCustom(routing.ro)) {
+      return null;
+    }
+    return { tooltip: `轻 ${routing.cheap} · 重 ${routing.strong} · 读 ${routing.ro}` };
+  }, [state?.routing, activeBackendInfo?.name]);
+
   const cheapModel = (activeBackendInfo?.models.cheap || '').trim();
   const strongModel = (activeBackendInfo?.models.strong || '').trim();
   const hasDistinctModels = Boolean(cheapModel && strongModel && cheapModel !== strongModel);
@@ -690,9 +721,19 @@ export function App() {
                         当前子代理
                       </span>
                       {activeBackendInfo ? (
-                        <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-primary whitespace-nowrap">
-                          {activeBackendInfo.name}
-                        </span>
+                        <>
+                          <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-primary whitespace-nowrap">
+                            {activeBackendInfo.name}
+                          </span>
+                          {routingSummary ? (
+                            <span
+                              className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-accent-fg whitespace-nowrap"
+                              title={routingSummary.tooltip}
+                            >
+                              分流
+                            </span>
+                          ) : null}
+                        </>
                       ) : (
                         <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-status-warning whitespace-nowrap">
                           未就绪
@@ -785,6 +826,31 @@ export function App() {
                     </div>
                   </div>
                 </OpticalCollapse>
+
+                {/* Always-visible write-task apply policy row */}
+                <div className="mt-2.5 pt-2.5 border-t border-divider flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-[11px] font-medium text-ink-secondary whitespace-nowrap shrink-0">
+                      写任务合入
+                    </span>
+                    <span className="text-[11px] text-ink-subtle truncate">
+                      {state.apply_policy === 'auto_apply'
+                        ? '完成即拍快照合入，可撤回'
+                        : '完成后先审阅 Diff 再应用'}
+                    </span>
+                  </div>
+                  <OpticalSegmentedControl
+                    ariaLabel="写任务合入策略"
+                    options={APPLY_POLICY_OPTIONS}
+                    value={state.apply_policy ?? 'review'}
+                    onChange={(v) => {
+                      if (v !== (state.apply_policy ?? 'review')) {
+                        void handleSetModes({ apply_policy: v });
+                      }
+                    }}
+                    tabClassName="px-2.5 py-0.5 text-[11px]"
+                  />
+                </div>
               </section>
 
               {/* Main View Area with smooth Optical view-mode transition (Minimal Accordion vs Monitor Split) */}
@@ -937,6 +1003,7 @@ export function App() {
         secretSlots={state?.secret_slots ?? []}
         supportsSecretSlots={state?.supports_secret_slots === true}
         adapterSchemas={state?.adapter_schemas ?? {}}
+        routing={state?.routing}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}
         saving={savingSettings}

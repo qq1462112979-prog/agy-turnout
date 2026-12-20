@@ -15,10 +15,12 @@ from typing import Any
 
 from server.adapters import build_command, parse_backend_output, select_backend
 from server.config import (
+    DEFAULT_MAX_RECURSION_DEPTH,
     TurnoutError,
     atomic_write_json,
     build_child_env,
     get_data_dir,
+    get_recursion_depth,
     jobs_dir,
     load_config,
     logs_dir,
@@ -56,6 +58,30 @@ def new_job_id() -> str:
     return f"job_{int(time.time())}_{secrets.token_hex(4)}"
 
 
+def _find_latest_job_by_session(session_id: str, data_dir: Path) -> dict[str, Any] | None:
+    jdir = jobs_dir(data_dir)
+    if not jdir.exists():
+        return None
+    latest: dict[str, Any] | None = None
+    latest_created = float("-inf")
+    with _JOB_IO_LOCK:
+        for p in jdir.glob("job_*.json"):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or data.get("session_id") != session_id:
+                continue
+            try:
+                created = float(data.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                created = 0.0
+            if latest is None or created > latest_created:
+                latest = data
+                latest_created = created
+    return latest
+
+
 def load_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     path = _job_path(job_id, data_dir)
     with _JOB_IO_LOCK:
@@ -86,6 +112,7 @@ def list_jobs(limit: int = 30, data_dir: Path | None = None) -> list[dict[str, A
             if isinstance(summary, str) and len(summary) > 1500:
                 job["summary"] = summary[-1500:]
             has_wt = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
+            job["auto_applied"] = bool(job.get("auto_applied", False))
             job["can_apply"] = bool(job.get("status") in ("completed", "reverted") and has_wt)
             job["can_undo"] = bool(job.get("status") == "applied")
             job["can_discard"] = bool(
@@ -247,6 +274,7 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         "log_path": job.get("log_path"),
         "ctl_hint": f"turnoutctl watch {job['job_id']}",
         "warning": job.get("warning"),
+        "auto_applied": bool(job.get("auto_applied", False)),
         "error": job.get("error"),
         "can_apply": bool(
             job["status"] in ("completed", "reverted")
@@ -275,14 +303,51 @@ def start_job(
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     cfg, _, _ = load_config(ddir)
+    depth = get_recursion_depth()
+    max_depth = max(0, int(cfg.get("limits", {}).get("max_recursion_depth", DEFAULT_MAX_RECURSION_DEPTH)))
+    if depth >= max_depth:
+        raise TurnoutError(
+            "RECURSION_LIMIT",
+            f"检测到嵌套委派深度 {depth} 已达到上限 {max_depth}，已拦截以防无限递归。",
+        )
     target_cwd = validate_cwd(cwd)
 
     timeout_sec = max(10, min(int(timeout_sec), 1800))
     wait_sec = max(0, min(int(wait_sec), 30))
     max_summary = int(cfg.get("limits", {}).get("max_summary_chars", 1500))
 
+    prior: dict[str, Any] | None = None
+    if isinstance(session_id, str) and session_id.strip():
+        session_id = session_id.strip()
+        prior = _find_latest_job_by_session(session_id, ddir)
+    effective_backend = backend
+    initial_warning: str | None = None
+    if prior:
+        prior_backend = str(prior.get("backend") or "").strip()
+        if effective_backend and effective_backend != "auto":
+            if prior_backend and effective_backend != prior_backend:
+                raise TurnoutError(
+                    "INVALID_ARGUMENT",
+                    f"会话 {session_id} 属于后端 {prior_backend}，不能跨后端在 {effective_backend} 中续接。",
+                )
+        elif prior_backend:
+            effective_backend = prior_backend
+        if mode == "rw" and use_worktree and prior.get("mode") == "rw":
+            if (
+                prior.get("status") == "completed"
+                and prior.get("worktree_path")
+                and Path(str(prior["worktree_path"])).exists()
+                and prior.get("changed_files")
+            ):
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"会话 {session_id} 的前置写任务 {prior['job_id']} 尚有未合入改动；请先 apply 或 discard 后再续接，或改用新会话。",
+                )
+            elif prior.get("status") == "applied" and prior.get("changed_files"):
+                initial_warning = "注意：续接会话基于最新 Git HEAD 创建隔离 Worktree，未提交的前置改动不会自动带入。"
+
     job_id = new_job_id()
-    bname, bcfg = select_backend(cfg, requested=backend)
+    bname, bcfg = select_backend(cfg, requested=effective_backend, tier=tier, mode=mode)
     plan = build_command(
         bname,
         bcfg,
@@ -338,7 +403,8 @@ def start_job(
         "changed_files": [],
         "summary": "",
         "log_path": str(lpath),
-        "warning": None,
+        "warning": initial_warning,
+        "auto_applied": False,
         "error": None,
         "pid": None,
     }
@@ -463,14 +529,48 @@ def start_job(
             current["session_id"] = parsed["session_id"]
         if parsed.get("usage") is not None:
             current["usage"] = parsed["usage"]
-        save_job(current, ddir)
-        for temp_file in plan.cleanup_files:
-            try:
-                Path(temp_file).unlink(missing_ok=True)
-            except OSError:
-                pass
-        with _LOCK:
-            _MONITOR_THREADS.pop(job_id, None)
+        try:
+            if current.get("status") == "completed":
+                latest_cfg, _, _ = load_config(ddir)
+                if (
+                    latest_cfg.get("apply_policy") == "auto_apply"
+                    and mode == "rw"
+                    and wt_path
+                    and wt_path.exists()
+                    and repo_root
+                    and current.get("changed_files")
+                ):
+                    max_snap = int(latest_cfg.get("limits", {}).get("max_snapshot_file_bytes", 10485760))
+                    try:
+                        apply_res = apply_worktree_changes(
+                            job_id=job_id,
+                            repo_root=repo_root,
+                            worktree_path=wt_path,
+                            base_commit=str(base_commit or ""),
+                            force=False,
+                            max_file_bytes=max_snap,
+                            data_dir=ddir,
+                        )
+                        current["status"] = "applied"
+                        current["applied_at"] = time.time()
+                        current["auto_applied"] = True
+                        current["snapshot_path"] = apply_res.get("snapshot_path")
+                    except TurnoutError as exc:
+                        current["status"] = "completed"
+                        warn_msg = f"自动合入已跳过（{exc.code}：{exc.message}），请在面板审阅后手动应用。"
+                        if current.get("warning"):
+                            current["warning"] = f"{current['warning']}；{warn_msg}"
+                        else:
+                            current["warning"] = warn_msg
+        finally:
+            save_job(current, ddir)
+            for temp_file in plan.cleanup_files:
+                try:
+                    Path(temp_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            with _LOCK:
+                _MONITOR_THREADS.pop(job_id, None)
 
     monitor_thread = threading.Thread(target=_monitor, daemon=True)
     with _LOCK:
@@ -478,12 +578,7 @@ def start_job(
     monitor_thread.start()
 
     if wait_sec > 0:
-        deadline = time.monotonic() + wait_sec
-        while time.monotonic() < deadline:
-            cur = load_job(job_id, ddir)
-            if cur["status"] != "running":
-                return _format_job_result(cur, tail_chars=max_summary, data_dir=ddir)
-            time.sleep(0.05)
+        monitor_thread.join(timeout=wait_sec)
 
     return _format_job_result(load_job(job_id, ddir), tail_chars=max_summary, data_dir=ddir)
 

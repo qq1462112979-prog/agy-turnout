@@ -1,6 +1,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import type {
   ActionConflictError,
+  ApplyPolicy,
   DiffResponse,
   DelegationLevel,
   DispatchMode,
@@ -41,6 +42,8 @@ interface RawToolResult {
 const MOCK_STATE: UiStateResponse = {
   dispatch_mode: 'auto',
   delegation_level: 'balanced',
+  apply_policy: 'review',
+  routing: { cheap: 'auto', strong: 'auto', ro: 'auto' },
   view_mode: 'monitor',
   default_backend: 'opencode',
   backends: [
@@ -291,9 +294,13 @@ class TurnoutBridge {
       ) {
         MOCK_STATE.delegation_level = args.delegation_level;
       }
+      if (args.apply_policy === 'review' || args.apply_policy === 'auto_apply') {
+        MOCK_STATE.apply_policy = args.apply_policy;
+      }
       return {
         dispatch_mode: MOCK_STATE.dispatch_mode,
         delegation_level: MOCK_STATE.delegation_level ?? 'balanced',
+        apply_policy: MOCK_STATE.apply_policy ?? 'review',
         view_mode: MOCK_STATE.view_mode,
       } as T;
     }
@@ -330,6 +337,13 @@ class TurnoutBridge {
       if (typeof args.default_backend === 'string') {
         MOCK_STATE.default_backend = args.default_backend;
       }
+      if (args.routing && typeof args.routing === 'object') {
+        const routing = (MOCK_STATE.routing ??= { cheap: 'auto', strong: 'auto', ro: 'auto' });
+        const incoming = args.routing as Record<string, unknown>;
+        if (typeof incoming.cheap === 'string') routing.cheap = incoming.cheap;
+        if (typeof incoming.strong === 'string') routing.strong = incoming.strong;
+        if (typeof incoming.ro === 'string') routing.ro = incoming.ro;
+      }
       const slots = (MOCK_STATE.secret_slots ??= []);
       if (args.secret_action === 'add' && typeof args.secret_key === 'string') {
         const envKey = args.secret_key.trim().toUpperCase();
@@ -359,7 +373,7 @@ class TurnoutBridge {
         const idx = slots.findIndex((s) => s.id === args.secret_id);
         if (idx >= 0) slots.splice(idx, 1);
       }
-      return { saved: true } as T;
+      return { saved: true, routing: MOCK_STATE.routing } as T;
     }
     return { ok: true } as T;
   }
@@ -402,10 +416,12 @@ class TurnoutBridge {
   setModes(params: {
     dispatch_mode?: DispatchMode;
     delegation_level?: DelegationLevel;
+    apply_policy?: ApplyPolicy;
     view_mode?: ViewMode;
   }): Promise<{
     dispatch_mode: DispatchMode;
     delegation_level?: DelegationLevel;
+    apply_policy?: ApplyPolicy;
     view_mode: ViewMode;
   }> {
     return this.callTool('turnout_ui_set_modes', params);

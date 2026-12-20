@@ -36,13 +36,14 @@
 
 ## 2. 用户体验与核心用例
 
-### 2.1 产品形态：2 个可切换开关 + 1 个零 Token 控制入口
+### 2.1 产品形态：前/后门可切换开关 + 零 Token 控制入口
 
 | 维度 | 选项 | 体验定义 |
 | :--- | :--- | :--- |
-| **派活模式（`dispatch_mode`）** | `auto` / `manual` | `auto`：主控识别到重执行、多文件修改、测试循环或独立审查时主动委派；`manual`：仅在用户显式要求或调用 `/turnout` 时委派。 |
+| **派活模式（`dispatch_mode`）** | `auto` / `manual` | 前门开关。`auto`：结合 4 档委派意愿（含成本感知与 `mode="ro"` 读码外包策略）主动委派；`manual`：仅在用户显式要求或调用 `/turnout` 时委派。 |
+| **写任务合入（`apply_policy`）** | `review` / `auto_apply` | 后门开关。`review`（默认）：写任务完成后在隔离 Worktree 等待审阅；`auto_apply`：完成后自动拍 SHA-256 快照并合入主工作区（仍可一键无损撤回），遇冲突自动回退为 `completed` 告警。 |
 | **显示模式（`view_mode`）** | `minimal` / `monitor` | `minimal`（默认）：静默执行，主窗口仅收精简摘要；`monitor`：挂载旁路实时监控面板或提示 `turnoutctl watch <job_id>`，不向模型注入过程输出。 |
-| **零 Token 控制入口** | MCP App 面板 / `turnoutctl` | 【停止】【预览 Diff】【合入】【撤回】【丢弃】【切换模式】，直接调用本地核心模块，0 模型 Token 消耗。 |
+| **零 Token 控制入口** | MCP App 面板 / `turnoutctl` | 【停止】【预览 Diff】【合入】【撤回】【丢弃】【切换模式与多后端分流路由】，直接调用本地核心模块，0 模型 Token 消耗。 |
 
 > **关键体验说明（本地静默撤回与聊天历史）**：旁路按钮或 CLI 执行【撤回】时，磁盘代码立即恢复且不消耗 Token，但主对话已生成的历史文本不会自动删除；继续在同一会话追问前，用户应回退对应聊天轮次或开启新会话，避免模型依赖过期上下文。
 
@@ -71,7 +72,8 @@
 | **FR-10** | 快照与无损撤回 | `apply` 执行前置冲突检查、原始字节级 SHA-256 快照与回滚保护，不篡改 Git 历史与 `git stash`。 | P0 |
 | **FR-11** | 小改动兼容模式 | 文档与技能指引中保留可选说明：极小单文件修改可由主控直接用原生编辑工具落盘，以保留宿主原生轮次撤回。 | P1 |
 | **FR-12** | 清理与自检 | 按保留天数清理过期日志与已完成记录（保留未清理 Worktree 与有效快照）；提供 `turnoutctl doctor`。 | P1 |
-| **FR-13** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
+| **FR-13** | 后门自动合入、多后端分流与会话闭环（v1.1） | 支持可选 `apply_policy="auto_apply"`（先拍快照再合入，冲突降级审阅）、按 `routing.{cheap,strong,ro}` 多后端分流、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 递归守卫以及 `session_id` 显式透出与跨后端/未合入工作树保护。 | P1 |
+| **FR-14** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
 
 ---
 
@@ -149,5 +151,5 @@ agy-turnout/
 ## 7. 版本路线图
 - **v0.1（PoC 验证）**：确认 ADR-05 / ADR-09 / ADR-10 / ADR-11、`plugin.json` `$schema` 字段校验、Windows `python` 启动方案及 `opencode` / `dsh` 本机 CLI 参数实测。
 - **v1.0（MVP）**：双模式开关、3 个 LLM 工具 + 10 个 App 工具、单文件离线监控面板、`turnoutctl` CLI、可插拔适配器注册表（`opencode` + `dsh`）、多槽位本地密钥库、Git Worktree 隔离与快照级 `apply`/`undo`/`reapply`。
-- **v1.1**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩与配额、更多结构化输出提取器。
-- **v1.2+**：扩展 `codex` / `claude` / `acpx` / `custom` 适配器、多副手受控并行扇出与并排 Diff 对比。
+- **v1.1（已完成）**：后门可选 `auto_apply`（自动快照合入 + 冲突安全回退）、按 `cheap`/`strong`/`ro` 多后端分流路由、成本感知 4 档委派与技术总监读码外包、`AGY_TURNOUT_DEPTH` 防递归守卫与 `session_id` 会话续接闭环。
+- **v1.2+**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩、扩展 `codex` / `claude` / `acpx` / `custom` 适配器与并排 Diff 对比。
