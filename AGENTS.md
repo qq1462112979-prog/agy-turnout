@@ -1,0 +1,52 @@
+# agy-turnout 全局开发约束（AGENTS）
+
+> 本文件由 Antigravity 自动加载，为本项目最高优先级技术护栏。执行任何代码修改前必须先核对本文件。
+
+## 1. 会话启动必读
+- **新对话开工前**：先读取 `docs/PROGRESS.md`，恢复当前进度、待验证 PoC 项与已确立的不可逆避坑铁律。
+- **涉及功能边界或需求调整时**：读取 `docs/PRD.md`。
+- **涉及跨模块联调、MCP 工具、UI 协议、CLI 或快照结构变更时**：读取 `docs/API_SPEC.md`。
+
+## 2. 技术栈与依赖锁定
+- **插件宿主**：Google Antigravity（Desktop App 与 CLI，插件规范 v1，MCP Apps / SEP-1865）。
+- **服务与控制核心**：Python 3.10+ 标准库，运行时零第三方依赖。
+- **UI 交互面板**：单文件 `ui/panel.html`（用户运行时零构建、零外部网络请求）；是否引入开发期预打包 `@modelcontextprotocol/ext-apps` 属于开工前待决项，详见 `docs/PROGRESS.md`。
+- **持久化与运行期状态**：外置于 `${PLUGIN_DATA}`（`config.json`、`jobs/`、`logs/`、`snapshots/`），严禁将用户配置、凭据或任务状态写入代码仓库或插件静态目录（注：动态规则同步机制待 PoC 验证）。
+- **依赖红线**：未经用户确认，严禁擅自引入运行时第三方 Python/Node 包、升级主版本或更换核心框架。
+
+## 3. 目录职责与分层边界
+```text
+agy-turnout/
+├── plugin.json / mcp_config.json   # 插件清单与 MCP 注册（后续创建）
+├── rules/ / skills/                # 极短常驻规则与按需 Skill（后续创建）
+├── ui/                             # 仅负责面板渲染与 App 工具调用，禁止直连存储
+├── bin/                            # turnoutctl 命令行包装入口（后续创建）
+├── server/                         # MCP 服务、CLI 共享核心、配置、适配器、任务与快照
+├── tests/                          # 协议、预算、适配器、任务与快照自动化测试
+└── docs/                           # 仅存放白名单内的生效文档，历史原件归档至 docs/archive/
+```
+
+## 4. 单一事实来源（SSOT）与负向约束
+- **契约唯一性**：所有 MCP 工具名、参数、返回结构（含 `content` 与 `structuredContent` 分层）、`turnoutctl` 子命令、快照清单字段与错误码必须严格对齐 `docs/API_SPEC.md`，严禁在代码中私自改名或绕过。
+- **先 PoC 后定契约**：`docs/API_SPEC.md` 中标记为 `待 PoC 验证` 的平台假设（如动态规则热生效、`resourceUri` 声明位置、`$schema` 校验、适配器真实 CLI 参数）必须先经实测确认后再固化实现，严禁凭猜测编造参数。
+- **安全红线**：所有子进程严禁使用 `shell=True`；严禁硬编码 API Key、Token、密码或本机绝对路径；日志落盘与接口返回必须脱敏。
+- **编码与跨平台**：所有文件读写显式指定 `encoding="utf-8"`；文件级快照哈希严格基于工作区原始字节计算，兼顾 Windows 行尾与路径安全。
+- **禁止顺手重构**：只改与当前任务直接相关的代码，严禁顺带格式化、重命名或重构无关文件。
+- **禁止吞错造假**：严禁用空 `try/except` 吞掉异常，严禁在报错时写死 Mock 数据冒充通过。
+- **禁止回退铁律**：严禁擅自推翻 `docs/PROGRESS.md` 中记录的已确认避坑方案。
+
+## 5. 高危改动先确认机制
+涉及以下变更时，**必须先输出简短方案并经用户确认，再动手改文件**：
+1. 修改 `${PLUGIN_DATA}/config.json` 或快照 `manifest.json` 存储格式。
+2. 修改 `apply` / `undo` 冲突保护、进程组强杀、环境变量透传或文件删除逻辑。
+3. 破坏性修改已有 MCP 工具契约、新增 LLM 可见工具（突破 3 个上限）或删除核心模块。
+
+## 6. 文档白名单与同步触发（强制）
+- **文档白名单**：本项目仅允许维护 `README.md`、`AGENTS.md`、`docs/PRD.md`、`docs/PROGRESS.md`、`docs/API_SPEC.md`（历史废弃原件放 `docs/archive/`）。
+- **禁止扩散**：严禁在项目内新建 `使用说明.md`、`目录结构介绍.md`、`项目总结报告.md`、`DEVLOG.md`、`PROJECT_STATUS.md` 等杂散文档。
+- **改动同步规则**：代码修改命中以下任一条件，**当轮必须同步更新对应文档**，并在回复末尾用一句话汇报更新点：
+  - 新增/删减核心功能、调整后端范围或架构决策 -> 更新 `docs/PRD.md`
+  - 修改 MCP 工具、App 工具、CLI 子命令、配置 Schema、快照结构或错误码 -> 更新 `docs/API_SPEC.md`
+  - 完成阶段模块、验证 PoC 结论或解决易复发环境/依赖坑点 -> 更新 `docs/PROGRESS.md`（总长控制在 150 行内，不写流水账）
+  - 变更安装命令、启动方式、依赖要求或用户操作 -> 更新 `README.md`
+  - 确立新的全局技术限制或目录边界 -> 更新 `AGENTS.md`

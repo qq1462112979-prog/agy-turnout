@@ -1,0 +1,151 @@
+# agy-turnout 产品需求文档（PRD）
+
+> **状态**：草案（建库修订版，已完成初审批判并收窄 v1.0 范围；标注 `待 PoC 验证` 的平台项经实测后定稿）
+> **目标平台**：Google Antigravity（Desktop App 与 CLI，插件规范 v1，兼容 MCP Apps / SEP-1865）
+> **运行环境**：Python 3.10+ 标准库（运行时零第三方依赖）
+> **首期聚焦后端**：`opencode`（OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）
+> **历史原件**：未经删改的原始导出稿归档于 `docs/archive/PRD.raw.md`
+
+---
+
+## 1. 目标与边界
+
+### 1.1 项目定位
+`agy-turnout` 是一个轻量化、后端无关（Backend-Agnostic）的 Antigravity 原生插件。它将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已安装并授权的外部 Agent CLI 执行，同时提供**绕开大模型的零 Token 本地控制面**（实时监控面板、差异预览、紧急叫停、安全合入、一键快照撤回与模式切换）。
+
+### 1.2 核心目标优先级
+1. **最小化主控 Token 消耗**（最高优先级）：压缩前置常驻上下文与工具回包体积；确定性本地控制操作绝不经过主控模型。
+2. **保持主对话上下文整洁**：大段执行过程与测试日志绝不回灌主会话，仅回传精简结构化摘要。
+3. **保留可观测性与可控撤回感**：提供不耗费 Token 的实时旁路监控入口，以及独立于模型对话的确定性合入与撤回机制。
+
+### 1.3 核心设计原则
+- **核心与资源彻底解耦**：插件不含任何凭据、厂商硬绑定或预设账号；外部后端通过 `${PLUGIN_DATA}/config.json` 按需启用与配置。
+- **极小前置上下文税**：仅向主控模型暴露 3 个精简工具（`turnout_list`、`turnout_run`、`turnout_status`）；所有面板专用动作标记为 App 专属可见性，不占用模型工具定义预算。
+- **旁路零 Token 控制面**：停止、实时日志、Diff 预览、合入、撤回、丢弃、模式切换均通过 MCP App 面板或 `turnoutctl` 本地直接执行。
+- **隔离执行与快照双保险**：写操作默认在独立 Git Worktree 中执行；合入主工作区前拍摄文件级 SHA-256 原子快照，支持无损回滚并检测人工修改冲突。
+- **运行时零重型依赖**：后端服务与控制 CLI 仅使用 Python 标准库，最终用户侧无前端构建流水线。
+
+### 1.4 明确不做（Non-Goals）
+- 不托管、代理、提取或转换任何外部平台的 OAuth Token 与 API Key。
+- 不内置 DAG 流程图编排器、分布式调度队列或跨主机集群管理。
+- 不替代主控 Agent 或开发者对关键变更的最终代码审查与测试验证。
+- 不在未经用户配置的情况下自动安装外部 CLI、拉取模型或发起计费请求。
+- v1.0 不同时实现 `codex`、`claude`、`acpx` 等其余后端（留待 v1.1+ 按需扩展）。
+
+---
+
+## 2. 用户体验与核心用例
+
+### 2.1 产品形态：2 个可切换开关 + 1 个零 Token 控制入口
+
+| 维度 | 选项 | 体验定义 |
+| :--- | :--- | :--- |
+| **派活模式（`dispatch_mode`）** | `auto` / `manual` | `auto`：主控识别到重执行、多文件修改、测试循环或独立审查时主动委派；`manual`：仅在用户显式要求或调用 `/turnout` 时委派。 |
+| **显示模式（`view_mode`）** | `minimal` / `monitor` | `minimal`（默认）：静默执行，主窗口仅收精简摘要；`monitor`：挂载旁路实时监控面板或提示 `turnoutctl watch <job_id>`，不向模型注入过程输出。 |
+| **零 Token 控制入口** | MCP App 面板 / `turnoutctl` | 【停止】【预览 Diff】【合入】【撤回】【丢弃】【切换模式】，直接调用本地核心模块，0 模型 Token 消耗。 |
+
+> **关键体验说明（本地静默撤回与聊天历史）**：旁路按钮或 CLI 执行【撤回】时，磁盘代码立即恢复且不消耗 Token，但主对话已生成的历史文本不会自动删除；继续在同一会话追问前，用户应回退对应聊天轮次或开启新会话，避免模型依赖过期上下文。
+
+### 2.2 核心用例（User Stories）
+- **US-01（免绑后端启用）**：未配置任何外部后端时插件仍可正常校验、安装与启用；用户随时增删配置，无需重装插件。
+- **US-02（可控委派）**：零 Token 在 `auto` 与 `manual` 之间切换派活策略。
+- **US-03（安静或可视）**：默认主窗口简洁；需要盯进度时切到 `monitor` 查看实时日志，不增加主控 Token 消耗。
+- **US-04（安全试改与确认合入）**：写任务在独立 Git Worktree 副本内执行；审阅 Diff 后再显式合入主工作区。
+- **US-05（零 Token 叫停与撤回）**：跑偏时立即【停止】；合入后不满意可一键【撤回】至合入前快照，全程不发消息给大模型。
+
+---
+
+## 3. 功能需求与优先级
+
+| 编号 | 模块 | 需求描述 | 优先级 |
+| :--- | :--- | :--- | :---: |
+| **FR-01** | 解耦配置 | 运行期配置外置于 `${PLUGIN_DATA}/config.json`，含模式开关、限制参数与后端列表；所有后端默认 `enabled: false`。 | P0 |
+| **FR-02** | 后端探测 | LLM 工具 `turnout_list` 返回模式、后端启用状态、CLI 可用性与脱敏环境变量存在状态。 | P0 |
+| **FR-03** | 任务派发 | LLM 工具 `turnout_run` 支持 `cwd` 校验、后端选择、`tier`（`cheap`/`strong`）、`mode`（默认 `ro`，写需显式 `rw`）、Worktree 隔离、会话续接与超时控制。 | P0 |
+| **FR-04** | 状态与摘要 | LLM 工具 `turnout_status` 返回状态、精简摘要（默认 <= 1500 字符）、改动文件清单、退出码、路径与提示。 | P0 |
+| **FR-05** | 首期双后端适配器 | v1.0 聚焦 `opencode`（面向 OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）两类适配器；均使用参数数组执行，严禁 `shell=True`。具体参数以本机实测为准。 | P0 |
+| **FR-06** | 派活模式切换 | 支持零 Token 切换 `auto`/`manual`；持久化位置锁定为 `${PLUGIN_DATA}/config.json`（是否同步规则文件待 PoC 验证）。 | P0 |
+| **FR-07** | 零 Token 监控面板 | Desktop App 中提供单文件 HTML 交互面板（`ui://agy-turnout/panel.html`，MIME 须为 `text/html;profile=mcp-app`）；CLI 环境自动降级为纯文本 + `turnoutctl watch <job_id>` 提示。 | P0 |
+| **FR-08** | App 专属工具 | 8 个 `turnout_ui_*` 控制工具设为 `_meta.ui.visibility: ["app"]`，不进入主控模型工具定义列表。 | P0 |
+| **FR-09** | 独立控制 CLI | 提供 `bin/turnoutctl`（及 Windows 包装脚本），与 MCP App 共享同一核心模块，覆盖 `list`/`watch`/`diff`/`apply`/`undo`/`stop`/`discard`/`mode`/`view`/`doctor`。 | P0 |
+| **FR-10** | 快照与无损撤回 | `apply` 执行前置冲突检查、原始字节级 SHA-256 快照与回滚保护，不篡改 Git 历史与 `git stash`。 | P0 |
+| **FR-11** | 小改动兼容模式 | 文档与技能指引中保留可选说明：极小单文件修改可由主控直接用原生编辑工具落盘，以保留宿主原生轮次撤回。 | P1 |
+| **FR-12** | 清理与自检 | 按保留天数清理过期日志与已完成记录（保留未清理 Worktree 与有效快照）；提供 `turnoutctl doctor`。 | P1 |
+| **FR-13** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
+
+---
+
+## 4. 非功能需求（NFR）与验收标准
+
+### 4.1 关键指标
+- **前置 Token 预算**：目标每轮固定注入 <= 600 tokens（待实际工具 Schema 定稿后按真实 tokenizer / 字节估算复核，避免虚标）。App 专属工具与 UI HTML 对主控前置消耗必须为 0。
+- **控制动作消耗**：查看日志、停止、Diff、合入、撤回、丢弃、模式切换的主控模型 Token 消耗为 0。
+- **依赖与体积**：运行时零第三方 Python/Node 依赖，用户端零构建步骤，插件包体积目标 < 300 KB。
+- **响应延迟**：MCP `initialize` <= 250 ms；本地控制动作端到端 <= 1 s（视文件规模而定）。
+- **安全与隔离**：禁止密钥落盘/回显、命令注入与路径穿越；`apply`/`undo` 必须检测与人工改动的冲突；大文件/二进制快照须设保护阈值（细则见 `docs/API_SPEC.md`）。
+- **平台兼容**：优先保障 Windows 原生环境（注意 `python` 命令名、CRLF 行尾与进程树回收），兼顾 macOS/Linux/WSL。
+
+### 4.2 验收标准（AC）
+- [ ] **纯净安装**：无 `config.json`、无外部 CLI 登录态时通过 `agy plugin validate --strict` 与 `agy plugin install`，零报错启用。
+- [ ] **前置预算达标**：LLM 可见工具严格为 3 个，按实际序列化 Schema 核算 `auto`/`manual` 两种模式前置 Token 预算。
+- [ ] **零 Token 控制验证**：不调用任何大模型，通过 `turnoutctl`（及 mock 调用 `turnout_ui_*`）跑通 `watch` -> `diff` -> `apply` -> `undo` -> `discard` 与模式切换全流程。
+- [ ] **快照撤回完整性**：`created`/`modified`/`deleted` 混合变更在 `undo` 后字节级完全一致（原始字节 SHA-256 相等），无关脏文件不受影响；合入后人工改动同一文件时默认拒绝覆盖并列出冲突。
+- [ ] **只读与隔离**：`mode="ro"` 不传写授权标志（同时在文档中明确外部 CLI 沙箱能力边界）；`mode="rw"` + `use_worktree=true` 合入前主工作区干净。
+- [ ] **大输出与超时强杀**：100 KB 输出任务回传 `summary <= 1500` 字符且完整内容落盘；超时任务完整回收子进程树并标记 `timed_out`。
+- [ ] **双后端实测通过**：`opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harness）至少各通过 1 次只读与 1 次隔离写端到端验证。
+
+---
+
+## 5. 规划目录结构（代码实现阶段）
+
+```text
+agy-turnout/
+├── plugin.json                 # 原生插件清单
+├── mcp_config.json             # MCP 注册（${PLUGIN_ROOT} / ${PLUGIN_DATA}）
+├── rules/AGENTS.md             # 极短常驻规则（文件名与热更新策略待 PoC 确认）
+├── skills/turnout/SKILL.md     # 按需加载工作流指南（/turnout）
+├── bin/
+│   ├── turnoutctl              # POSIX 入口
+│   └── turnoutctl.cmd          # Windows 包装脚本
+├── ui/panel.html               # 单文件 MCP App 监控与控制面板
+├── server/
+│   ├── __init__.py
+│   ├── turnout_mcp.py          # MCP stdio 入口（3 LLM + 8 App 工具 + ui:// 资源）
+│   ├── ctl.py                  # turnoutctl 实现（共享核心）
+│   ├── config.py               # config.json 读写与脱敏探测
+│   ├── adapters.py             # opencode / dsh 适配器（v1.0）
+│   ├── jobs.py                 # 异步子进程、进程树强杀、日志落盘与截断
+│   ├── worktree.py             # Git Worktree 创建、Diff 与清理
+│   └── snapshot.py             # 原始字节级原子快照、冲突检测、合入与回滚
+├── config.example.json         # 配置模板（默认全部 disabled）
+├── tests/                      # 协议 / 预算 / 配置 / 适配器 / 任务 / 快照测试
+├── docs/                       # PRD.md / API_SPEC.md / PROGRESS.md / archive/
+├── AGENTS.md
+└── README.md
+```
+
+---
+
+## 6. 关键架构决策记录（ADR）与审查风险
+
+| 编号 | 决策 | 状态 | 说明与审查修正 |
+| :--- | :--- | :--- | :--- |
+| **ADR-01** | LLM 可见工具限定 3 个；8 个控制工具设 `_meta.ui.visibility: ["app"]` | 已采纳 | 防止工具定义膨胀与点击操作触发 LLM 轮次。 |
+| **ADR-02** | 提供与面板等价的 `turnoutctl` 本地 CLI | 已采纳 | 覆盖纯终端、CLI 与 headless 场景。 |
+| **ADR-03** | 不打包 `agents/*.md` 自定义子代理包装外部 CLI | 已采纳 | 避免叠加宿主子代理系统提示词与推理开销。 |
+| **ADR-04** | 外置文件级原始字节快照（SHA-256）而非操作 Git 历史或 Stash | 已采纳 | 需补充二进制/大文件阈值、空目录清理与 `.gitignore` 文件规则。 |
+| **ADR-05** | `dispatch_mode` 是否动态改写插件内规则文件 | `待 PoC 验证` | 原稿方案会改写 `${PLUGIN_ROOT}`，与 ADR-06 冲突且热生效未验证；且 `plugin` 规范推荐 `rules/AGENTS.md`。 |
+| **ADR-06** | 运行期配置与数据外置于 `${PLUGIN_DATA}` | 已采纳 | 升级不覆盖用户配置与快照，`mcp_config.json` 不设必填 `variables`。 |
+| **ADR-07** | `cwd` 作为 `turnout_run` 必填参数传入 | 已采纳 | 规避 `${workspaceFolder}` 缺失风险。 |
+| **ADR-08** | v1.0 后端范围收窄至 `opencode`（OpenCode Go）与 `dsh` | 已采纳 | 避免初期做 5 个半成品适配器；先跑通双后端闭环再扩展。 |
+| **ADR-09** | `ui/panel.html` 采用开发期预打包 SDK 还是纯手写协议桥 | `待决策` | 官方文档强烈建议用 `@modelcontextprotocol/ext-apps`；预打包单文件仍可保持用户端零构建零依赖。 |
+| **ADR-10** | `_meta.ui.resourceUri` 声明位置（工具定义级 vs 结果级） | `待 PoC 验证` | 规范明确写在工具定义级；需验证结果级动态挂载是否有效，并评估 `com.google.antigravity/ui.entrypoints` 侧边栏入口。 |
+| **ADR-11** | “禁止忙轮询”后的异步任务完成推进机制 | `待决策` | `wait_sec` 上限 30s 且无回叫机制；需在“用户看面板通知继续”与“允许有限次退避查询”间定案。 |
+
+---
+
+## 7. 版本路线图
+- **v0.1（PoC 验证）**：确认 ADR-05 / ADR-09 / ADR-10 / ADR-11、`plugin.json` `$schema` 字段校验、Windows `python` 启动方案及 `opencode` / `dsh` 本机 CLI 参数实测。
+- **v1.0（MVP）**：双模式开关、3 个 LLM 工具 + 8 个 App 工具、单文件监控面板、`turnoutctl` CLI、`opencode`（OpenCode Go）+ `dsh` 适配器、Git Worktree 隔离与快照级 `apply`/`undo`。
+- **v1.1**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩与配额、更多结构化输出提取器。
+- **v1.2+**：扩展 `codex` / `claude` / `acpx` / `custom` 适配器、多副手受控并行扇出与并排 Diff 对比。

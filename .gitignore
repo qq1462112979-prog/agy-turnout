@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Node (dev-only UI bundling, if adopted)
+node_modules/
+
+# Runtime / Local state (never commit user config, jobs, logs, or snapshots)
+config.json
+.env
+.env.*
+!.env.example
+jobs/
+logs/
+snapshots/
+worktrees/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
