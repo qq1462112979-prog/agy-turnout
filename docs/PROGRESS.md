@@ -4,9 +4,9 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.0 内嵌单任务卡片、DSH `deepseek-v4-pro` 真实无头跑通（修复 `--patch` 参数顺序）、独立密钥库模块 `server/secrets.py` 重写、精简/监控聚焦去重与模板预览演示全部落地（33/33 Python 单测 + 1016.6 KB 单文件面板 + 0 SSOT 违规 + 模板 11/11 测试与全量构建全过，并已同步上线）
+- **当前阶段**：v1.0 修复 `server/secrets.py` 遮蔽 Python 标准库 `secrets` 导致 MCP `turnout_run` 报错问题（重命名为 `server/secret_vault.py` 并加防遮蔽单测）、双路并行跑通 `dsh` (`deepseek-v4-pro`) 真实 `rw` Worktree 改码、落地单行「主题色板」与卡片外框底色操作栏 + `.optical-spatial-dock` 连续滑移过渡，并同步回写前端模板（34/34 单测 + 单文件面板 + 0 SSOT 违规 + 模板 11/11 测试与构建全过）
 - **下一步动作**：
-  1. 重启 Antigravity 释放旧常驻 MCP 进程后，体验新版 `dsh`（`deepseek-v4-pro`）直连委派、对话流内嵌单任务卡片、重写后的多密钥切换与监控队列遥测聚焦效果。
+  1. 重启 Antigravity 释放缓存了旧 `secrets` 模块的常驻 MCP 进程后，即可直接经 `turnout_run` 调用 `dsh`（`deepseek-v4-pro`），并体验单行主题色板与卡片展开/收起按钮连续滑移动画。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
 - **待用户决策**：无。
 
@@ -22,7 +22,7 @@
 - [x] 插件清单与入口：`plugin.json` / `mcp_config.json` / `config.example.json` / `rules/AGENTS.md` / `skills/turnout/SKILL.md` / `bin/turnoutctl(.cmd)` / `ui/panel.html`
 - [x] Optical Lens SSOT 面板与设置重构：`ui-src/`（`OpticalCombobox` 绑定下拉 + 实体色阶分组卡片 + 单行化配置项 + 100% 声明式后端选项渲染 + 多槽位自定义密钥管理 + 亮度阶梯聚焦，零自定义 CSS）编译为单文件离线 `ui/panel.html`（1011.6 KB）
 - [x] 傻瓜式设置后端与可插拔适配器注册表：`server/adapters/`（`base.py` / `opencode.py` / `dsh.py` / `__init__.py`）实现新增 Agent 零核心代码改动扩展
-- [x] 自动化测试矩阵（`tests/` 共 33 个测试全部通过，覆盖可插拔适配器注册、DSH `--patch` 与 JSON 流解析、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
+- [x] 自动化测试矩阵（`tests/` 共 34 个测试全部通过，覆盖可插拔适配器注册、DSH `--patch` 与 JSON 流解析、防标准库遮蔽、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -49,9 +49,12 @@
 | 卡片展开过冲与标签切高跳变 | 初始 `return null` 致首展无动画、JSX 写死 `data-animate="false"` 致重渲染打断过渡、父级 `space-y` 致收起残余空行跳变 | `OpticalCollapse` 保持外层常驻 + ref 管理 `data-animate` + 同步回流提交起点 + RO 展开防抢跑锁；所有折叠间距一律写在子元素内部 `pt-*`（同步回写模板） |
 | 通知被抽屉遮挡与展开间距不均 | 原模板 `--opt-z-toast: 60` 低于抽屉（`75`）且槽位写死 `height: 64px` 致单行通知空隙过大 | 提至最顶层 `--opt-z-toast: 90` 移出遮罩 `inert`；由 `ResizeObserver` 实测每卡高度按统一 `8px` 间距动态算 `--toast-expanded-y`（同步回写模板） |
 | 同一视图聚焦机制严禁叠加 | 精简卡片同时开流光棱镜与亮度压暗、监控队列叠加多层透明与竖条导致视觉混乱 | 同一视图容器三选一（流光 / 遥测亮底+`0.36` / 景深模糊）；精简仅留流光，监控齐平列表完全复刻模板数据表（常态选中=悬停聚焦，悬停他行=双行聚焦、其余 `0.36`），同步写回模板 |
+| 脚本入口遮蔽标准库 | 以 `python server/turnout_mcp.py` 启动时 `server/` 进入 `sys.path[0]`，导致 `server/secrets.py` 遮蔽标准库 `secrets.token_hex` | 严禁在 `server/` 下使用与 `sys.stdlib_module_names` 重名的文件（已改名为 `server/secret_vault.py` 并加 `test_server_modules_do_not_shadow_stdlib` 守卫） |
+| 卡片操作按钮层级与空间连续性 | 展开后把操作按钮塞入内嵌 `bg-surface-2` 灰框且无动画瞬移位置，破坏层级与视觉连续性 | 内嵌详情灰框仅放内容；底部操作栏回归外层 `bg-surface-1` 原生底色，持久按钮由单一 DOM 节点经 `.optical-spatial-dock` 与 `OpticalCollapse` 同步 `0.34s var(--opt-ease)` 连续位移（已回写模板规范） |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
-- `2026-12-21`：实测定位并修复 DSH `--patch` 参数顺序 Bug，首次跑通真实 `deepseek-v4-pro` 无头任务（13.3s）；落地对话流内嵌单任务卡片 `InlineJobCard`（不展示整页）、重写独立密钥库 `server/secrets.py` + 消除前端重名占位行并补齐旧进程版本提示、精简视图去重仅留流光、监控队列 100% 对齐模板遥测表聚焦逻辑，并在前端模板补充通透毛玻璃确认框交互演示与聚焦去重规范（33/33 单测 + 1016.6 KB 面板 + 模板 11/11 测试与构建全过）。
+- `2026-12-21`：实测定位并修复 `server/secrets.py` 遮蔽 Python 标准库 `secrets` 导致 MCP `turnout_run` 失败的隐患（改名 `server/secret_vault.py` + 隔离测试 + 标准库防遮蔽单测）；并行调度 2 个真实 `dsh`（`deepseek-v4-pro`）`rw` Worktree 子任务（34s 全过并 `apply`）完成配置页「主题色板」单行化与剥离 `LogDiffViewer` 内嵌按钮；落地 `.optical-spatial-dock` 持久按钮滑移与外层 `bg-surface-1` 卡片操作栏，并将「0 意外跳变 + 空间连续性 + 动效预算」准则回写至前端模板。
+- `2026-12-21`：实测定位并修复 DSH `--patch` 参数顺序 Bug，首次跑通真实 `deepseek-v4-pro` 无头任务（13.3s）；落地对话流内嵌单任务卡片 `InlineJobCard`（不展示整页）、重写独立密钥库 `server/secret_vault.py` + 消除前端重名占位行并补齐旧进程版本提示、精简视图去重仅留流光、监控队列 100% 对齐模板遥测表聚焦逻辑，并在前端模板补充通透毛玻璃确认框交互演示与聚焦去重规范（33/33 单测 + 1016.6 KB 面板 + 模板 11/11 测试与构建全过）。
 - `2026-12-21`：完成重启实测 10 项反馈闭环（并行委派 3 个 `opencode` 免费子代理 18s–25s 一次全过）：改用 4 档滑动分段胶囊联动自动/手动委派、升级通透无框毛玻璃冲突框、根修 `OpticalCollapse` 三重动画缺陷并补齐精简↔监控视图切换动画、接入 `.optical-luma-list` 亮度阶梯焦点、落地顶层动态等距 Toast、后端升级多槽位+自定义环境变量密钥保险箱（`secrets_vault.json` 自动迁移并同步 `.env`）并撤回表格改精简行列表、补齐 `undo` 空父目录清理单测；全部核心规范已双向同步至前端模板仓库（33/33 单测 + 1011.6 KB 面板 + 模板 11/11 测试与构建全过）。
 - `2026-12-21`：落地「委派意愿」4 档光学拉条（`conservative`/`balanced`/`aggressive`/`max`，经 `turnout_list` 策略提示生效）、支持 `reverted -> applied` 重新应用（取消撤回，保留 SHA-256 冲突保护）、清除全站重复按钮/控件/提示、将配置页密钥区精简为当前后端无框 `.optical-table`、修复精简卡片展开先过高再回跳根因，并将 `ResizeObserver` 驱动的 `OpticalCollapse` 与动态高度过渡规范回写至前端模板仓库（31/31 单测 + 1004.6 KB 面板 + 模板 11/11 测试与全量构建全过）。
 - `2026-12-20`：完成 12 项交互与排错闭环：顶栏移入「精简/监控」并精简子代理控制卡、监控模式改为「检视在上 + 每 10 条阶梯展开队列在下」、补齐可见性感知零 Token 后台轮询与卡片时间戳/`prompt_preview`、接入 `OpticalCollapse`/下拉动效、合并配置页横向滚轮后端栏与按行靶向密钥列表、升级 Diff 按文件分段与 `+增/-删` 视觉修改量条、在 `agy-turnout` 与 `vercel x optical lens - template` 统一落盘 `html { scrollbar-gutter: stable; }`（30/30 单测 + 1001.1 KB 构建 + 模板 11/11 测试与构建全过）。

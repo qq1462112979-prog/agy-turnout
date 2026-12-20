@@ -124,7 +124,7 @@
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并由独立模块 `server/secrets.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
 
 ---
 

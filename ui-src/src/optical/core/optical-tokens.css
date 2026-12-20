@@ -1152,6 +1152,15 @@
       transform 0.26s var(--opt-ease);
   }
 
+  /* Spatial Continuity Dock: glides persistent action controls cleanly between collapsed & expanded anchors */
+  .optical-spatial-dock {
+    transition: transform 0.34s var(--opt-ease);
+    will-change: transform;
+  }
+  .optical-spatial-dock[data-animate="false"] {
+    transition: none;
+  }
+
   /* --- Zero-Gap Anti-Flicker Stacked Toasts (Topmost Layer Above Drawers/Dialogs, Dynamic Height) --- */
   .optical-toast-stack {
     position: fixed;
@@ -1623,7 +1632,8 @@ html[data-optical-reduced="true"] .optical-flat-nav {
 }
 
 html[data-optical-reduced="true"] .optical-collapse,
-html[data-optical-reduced="true"] .optical-collapse-content {
+html[data-optical-reduced="true"] .optical-collapse-content,
+html[data-optical-reduced="true"] .optical-spatial-dock {
   transition: none !important;
 }
 

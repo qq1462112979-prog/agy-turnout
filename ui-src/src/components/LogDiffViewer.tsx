@@ -608,51 +608,6 @@ export function LogDiffViewer({
         ) : null}
       </OpticalCollapse>
 
-      {/* Unified single action bar when embedded inside minimal accordion card */}
-      {embedded && hasFooterActions ? (
-        <div className="flex items-center justify-end gap-1.5 px-3.5 py-2.5 border-t border-divider">
-          {showDiscard ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onDiscard?.(job.job_id)}
-              className="optical-btn-ghost rounded-full px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              丢弃
-            </button>
-          ) : null}
-          {showStop ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onStop?.(job.job_id)}
-              className="optical-btn-tonal rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              停止
-            </button>
-          ) : null}
-          {showApply ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onApply?.(job.job_id)}
-              className="optical-btn-primary rounded-full px-3.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              {applyLabel}
-            </button>
-          ) : null}
-          {showUndo ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onUndo?.(job.job_id)}
-              className="optical-btn-primary rounded-full px-3.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              撤回
-            </button>
-          ) : null}
-        </div>
-      ) : null}
     </section>
   );
 }

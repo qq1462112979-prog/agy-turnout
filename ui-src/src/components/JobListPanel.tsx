@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { OpticalCollapse } from '../optical/react/index';
 import type { JobRecord } from '../types';
 import {
@@ -71,6 +71,300 @@ function jobHeadline(job: JobRecord): string {
   if (job.status === 'running' || job.status === 'queued') return '正在后台执行…';
   if (job.error?.message) return job.error.message;
   return '无摘要输出';
+}
+
+interface PrimaryActionSpec {
+  label: string;
+  variant: 'primary' | 'tonal';
+  onClick: () => void;
+}
+
+function resolvePrimaryAction(
+  job: JobRecord,
+  handlers: {
+    onStop: (jobId: string) => void;
+    onApply: (jobId: string) => void;
+    onUndo: (jobId: string) => void;
+  },
+): PrimaryActionSpec | null {
+  if (job.status === 'running') {
+    return {
+      label: '停止',
+      variant: 'tonal',
+      onClick: () => handlers.onStop(job.job_id),
+    };
+  }
+  if (canApplyJob(job)) {
+    return {
+      label: isReapplyJob(job) ? '重新应用' : '应用',
+      variant: 'primary',
+      onClick: () => handlers.onApply(job.job_id),
+    };
+  }
+  if (canUndoJob(job)) {
+    return {
+      label: '撤回',
+      variant: 'primary',
+      onClick: () => handlers.onUndo(job.job_id),
+    };
+  }
+  return null;
+}
+
+interface AccordionJobCardProps {
+  job: JobRecord;
+  isExpanded: boolean;
+  isBusy: boolean;
+  onSelect: (jobId: string) => void;
+  onToggleExpand?: (jobId: string) => void;
+  renderExpandedBody?: (job: JobRecord) => ReactNode;
+  onStop: (jobId: string) => void;
+  onApply: (jobId: string) => void;
+  onUndo: (jobId: string) => void;
+  onDiscard: (jobId: string) => void;
+}
+
+function AccordionJobCard({
+  job,
+  isExpanded,
+  isBusy,
+  onSelect,
+  onToggleExpand,
+  renderExpandedBody,
+  onStop,
+  onApply,
+  onUndo,
+  onDiscard,
+}: AccordionJobCardProps) {
+  const headerRef = useRef<HTMLDivElement>(null);
+  const headerSlotRef = useRef<HTMLSpanElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const readyRef = useRef(false);
+
+  const meta = getStatusMeta(job.status);
+  const isActiveRun = job.status === 'running' || job.status === 'queued';
+  const changedCount = job.changed_files?.length ?? 0;
+  const ts = jobTimestamp(job);
+
+  const primaryAction = resolvePrimaryAction(job, { onStop, onApply, onUndo });
+  const showDiscard = canDiscardJob(job);
+  const hasFooterActions = Boolean(primaryAction || showDiscard);
+
+  const primaryBtnClass =
+    primaryAction?.variant === 'tonal'
+      ? 'optical-btn-tonal inline-flex items-center justify-center whitespace-nowrap rounded-full px-3 py-1 text-[11px] leading-tight font-medium'
+      : 'optical-btn-primary inline-flex items-center justify-center whitespace-nowrap rounded-full px-3 py-1 text-[11px] leading-tight font-medium';
+
+  useLayoutEffect(() => {
+    const dockEl = dockRef.current;
+    if (!dockEl) {
+      readyRef.current = false;
+      return;
+    }
+
+    const syncDock = (animate: boolean) => {
+      dockEl.setAttribute('data-animate', animate ? 'true' : 'false');
+      if (isExpanded) {
+        dockEl.style.transform = 'translate3d(0px, 0px, 0px)';
+      } else {
+        const headerEl = headerRef.current;
+        const slotEl = headerSlotRef.current;
+        if (headerEl && slotEl) {
+          const headerRect = headerEl.getBoundingClientRect();
+          const slotRect = slotEl.getBoundingClientRect();
+          const style = window.getComputedStyle(dockEl);
+          const baseRight = parseFloat(style.right) || 14;
+          const baseBottom = parseFloat(style.bottom) || 10;
+          const slotRightFromHeader = headerRect.right - slotRect.right;
+          const slotBottomFromHeader = headerRect.bottom - slotRect.bottom;
+          const dx = Math.round((baseRight - slotRightFromHeader) * 10) / 10;
+          const dy = Math.round((baseBottom - slotBottomFromHeader) * 10) / 10;
+          dockEl.style.transform = `translate3d(${dx}px, ${dy}px, 0px)`;
+        }
+      }
+      if (!animate) {
+        void dockEl.offsetHeight;
+        dockEl.setAttribute('data-animate', 'true');
+      }
+    };
+
+    const shouldAnimate = readyRef.current;
+    syncDock(shouldAnimate);
+    readyRef.current = true;
+
+    const headerEl = headerRef.current;
+    if (!headerEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (!isExpanded) {
+        syncDock(false);
+      }
+    });
+    ro.observe(headerEl);
+    if (headerSlotRef.current) ro.observe(headerSlotRef.current);
+    return () => ro.disconnect();
+  }, [isExpanded, primaryAction?.label]);
+
+  const handleToggle = () => {
+    if (onToggleExpand) {
+      onToggleExpand(job.job_id);
+    } else {
+      onSelect(job.job_id);
+    }
+  };
+
+  return (
+    <div
+      className={`optical-prism prism-hover relative rounded-opt-lg transition-colors duration-200 ${
+        isExpanded || isActiveRun ? 'bg-surface-1 prism-active' : 'bg-surface-1'
+      }`}
+    >
+      <div
+        ref={headerRef}
+        role="button"
+        tabIndex={0}
+        aria-expanded={isExpanded}
+        onClick={handleToggle}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            handleToggle();
+          }
+        }}
+        className="cursor-pointer px-3.5 py-2.5 space-y-1.5"
+      >
+        {/* Row 1: Status + Backend + Timestamp + Spatial Dock Anchor + Chevron */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
+                isActiveRun ? 'animate-pulse' : ''
+              }`}
+              aria-hidden="true"
+            />
+            <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
+              {meta.label}
+            </span>
+            <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
+              {job.backend}
+            </span>
+            {ts.short ? (
+              <span
+                className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
+                title={ts.full}
+              >
+                {ts.short}
+              </span>
+            ) : null}
+            <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
+              · {formatJobDuration(job)}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {primaryAction ? (
+              <span
+                ref={headerSlotRef}
+                aria-hidden="true"
+                className={`${primaryBtnClass} invisible pointer-events-none select-none`}
+              >
+                {primaryAction.label}
+              </span>
+            ) : null}
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 12 12"
+              fill="none"
+              aria-hidden="true"
+              style={{ transitionTimingFunction: 'var(--opt-ease)' }}
+              className={`text-ink-muted transition-transform duration-200 ${
+                isExpanded ? 'rotate-180' : ''
+              }`}
+            >
+              <path
+                d="M3 4.5L6 7.5L9 4.5"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+        </div>
+
+        {/* Row 2: 1-line task prompt / summary preview + file count & short ID */}
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[11px] text-ink-muted truncate min-w-0" title={jobHeadline(job)}>
+            {jobHeadline(job)}
+          </p>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {changedCount > 0 ? (
+              <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
+                {changedCount} 文件
+              </span>
+            ) : null}
+            <span className="font-mono text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
+              #{formatShortId(job.job_id)}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Zero-overshoot OpticalCollapse expanded detail body + outer card footer on native bg-surface-1 */}
+      {renderExpandedBody ? (
+        <OpticalCollapse open={isExpanded}>
+          <div className={hasFooterActions ? 'px-2.5' : 'px-2.5 pb-2.5'}>
+            {renderExpandedBody(job)}
+          </div>
+          {hasFooterActions ? (
+            <div className="flex items-center justify-end gap-1.5 px-3.5 pt-2.5 pb-2.5">
+              {showDiscard ? (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDiscard(job.job_id);
+                  }}
+                  className="optical-btn-ghost inline-flex items-center justify-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] leading-tight font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  丢弃
+                </button>
+              ) : null}
+              {primaryAction ? (
+                <span
+                  aria-hidden="true"
+                  className={`${primaryBtnClass} invisible pointer-events-none select-none`}
+                >
+                  {primaryAction.label}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </OpticalCollapse>
+      ) : null}
+
+      {/* Single persistent primary action button gliding continuously between header-right and footer-right */}
+      {primaryAction ? (
+        <div
+          ref={dockRef}
+          className="optical-spatial-dock absolute bottom-2.5 right-3.5 z-10"
+        >
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              primaryAction.onClick();
+            }}
+            className={`${primaryBtnClass} cursor-pointer disabled:cursor-not-allowed disabled:opacity-50`}
+          >
+            {primaryAction.label}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function JobListPanel({
@@ -196,123 +490,21 @@ export function JobListPanel({
   if (mode === 'accordion') {
     return (
       <div className="space-y-2.5">
-        {jobs.map((job) => {
-          const meta = getStatusMeta(job.status);
-          const isExpanded = expandedJobId === job.job_id;
-          const isActiveRun = job.status === 'running' || job.status === 'queued';
-          const changedCount = job.changed_files?.length ?? 0;
-          const ts = jobTimestamp(job);
-
-          return (
-            <div
-              key={job.job_id}
-              className={`optical-prism prism-hover rounded-opt-lg transition-colors duration-200 ${
-                isExpanded || isActiveRun ? 'bg-surface-1 prism-active' : 'bg-surface-1'
-              }`}
-            >
-              <div
-                role="button"
-                tabIndex={0}
-                aria-expanded={isExpanded}
-                onClick={() => {
-                  if (onToggleExpand) {
-                    onToggleExpand(job.job_id);
-                  } else {
-                    onSelect(job.job_id);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    if (onToggleExpand) {
-                      onToggleExpand(job.job_id);
-                    } else {
-                      onSelect(job.job_id);
-                    }
-                  }
-                }}
-                className="cursor-pointer px-3.5 py-2.5 space-y-1.5"
-              >
-                {/* Row 1: Status + Backend + Timestamp + Collapsed-only Quick Action + Chevron */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
-                        isActiveRun ? 'animate-pulse' : ''
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
-                      {meta.label}
-                    </span>
-                    <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
-                      {job.backend}
-                    </span>
-                    {ts.short ? (
-                      <span
-                        className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
-                        title={ts.full}
-                      >
-                        {ts.short}
-                      </span>
-                    ) : null}
-                    <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
-                      · {formatJobDuration(job)}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {/* Only show header quick actions when collapsed; expanded card shows unified footer bar */}
-                    {!isExpanded ? renderQuickActions(job, false) : null}
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 12 12"
-                      fill="none"
-                      aria-hidden="true"
-                      style={{ transitionTimingFunction: 'var(--opt-ease)' }}
-                      className={`text-ink-muted transition-transform duration-200 ${
-                        isExpanded ? 'rotate-180' : ''
-                      }`}
-                    >
-                      <path
-                        d="M3 4.5L6 7.5L9 4.5"
-                        stroke="currentColor"
-                        strokeWidth="1.4"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  </div>
-                </div>
-
-                {/* Row 2: 1-line task prompt / summary preview + file count & short ID */}
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[11px] text-ink-muted truncate min-w-0" title={jobHeadline(job)}>
-                    {jobHeadline(job)}
-                  </p>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {changedCount > 0 ? (
-                      <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
-                        {changedCount} 文件
-                      </span>
-                    ) : null}
-                    <span className="font-mono text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
-                      #{formatShortId(job.job_id)}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Zero-overshoot OpticalCollapse expanded detail body */}
-              {renderExpandedBody ? (
-                <OpticalCollapse open={isExpanded}>
-                  <div className="px-2.5 pb-2.5">{renderExpandedBody(job)}</div>
-                </OpticalCollapse>
-              ) : null}
-            </div>
-          );
-        })}
+        {jobs.map((job) => (
+          <AccordionJobCard
+            key={job.job_id}
+            job={job}
+            isExpanded={expandedJobId === job.job_id}
+            isBusy={busyJobId === job.job_id}
+            onSelect={onSelect}
+            onToggleExpand={onToggleExpand}
+            renderExpandedBody={renderExpandedBody}
+            onStop={onStop}
+            onApply={onApply}
+            onUndo={onUndo}
+            onDiscard={onDiscard}
+          />
+        ))}
 
         {renderPaginationFooter()}
       </div>

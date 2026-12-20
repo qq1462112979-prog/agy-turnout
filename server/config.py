@@ -470,8 +470,8 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
-# Re-export dedicated secret vault module (single SSOT in server/secrets.py)
-from server.secrets import (  # noqa: E402, F401
+# Re-export dedicated secret vault module (single SSOT in server/secret_vault.py)
+from server.secret_vault import (  # noqa: E402, F401
     ALLOWED_SECRET_KEYS,
     FORBIDDEN_ENV_KEYS,
     activate_secret_slot,

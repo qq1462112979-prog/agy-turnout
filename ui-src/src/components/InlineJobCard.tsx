@@ -1,12 +1,16 @@
 import { LogDiffViewer, type ViewerTab } from './LogDiffViewer';
 import type { DiffResponse, JobRecord } from '../types';
 import {
+  canApplyJob,
+  canDiscardJob,
+  canUndoJob,
   formatDuration,
   formatFullTimestamp,
   formatShortId,
   formatTimestamp,
   formatTokens,
   getStatusMeta,
+  isReapplyJob,
 } from '../utils/format';
 
 export interface InlineJobCardProps {
@@ -100,6 +104,12 @@ export function InlineJobCard({
 
   const meta = getStatusMeta(job.status);
   const isActiveRun = job.status === 'running' || job.status === 'queued';
+  const showStop = job.status === 'running' && Boolean(onStop);
+  const showApply = canApplyJob(job) && Boolean(onApply);
+  const applyLabel = isReapplyJob(job) ? '重新应用' : '应用';
+  const showUndo = canUndoJob(job) && Boolean(onUndo);
+  const showDiscard = canDiscardJob(job) && Boolean(onDiscard);
+  const hasFooterActions = showStop || showApply || showUndo || showDiscard;
   const changedCount = job.changed_files?.length ?? 0;
   const ts = job.finished_at ?? job.created_at;
   const tsShort = formatTimestamp(ts);
@@ -112,7 +122,7 @@ export function InlineJobCard({
         isActiveRun ? 'prism-active' : ''
       }`}
     >
-      <header className="px-3.5 py-2.5 border-b border-divider space-y-1.5">
+      <header className="px-3.5 py-2.5 space-y-1.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <span
@@ -164,24 +174,71 @@ export function InlineJobCard({
         ) : null}
       </header>
 
-      <LogDiffViewer
-        embedded
-        job={job}
-        activeTab={activeTab}
-        onTabChange={onTabChange}
-        logText={logText}
-        logLoading={logLoading}
-        diffData={diffData}
-        diffLoading={diffLoading}
-        onRefreshLogs={onRefreshLogs}
-        onRefreshDiff={onRefreshDiff}
-        onToast={onToast}
-        busy={busy}
-        onStop={onStop}
-        onApply={onApply}
-        onUndo={onUndo}
-        onDiscard={onDiscard}
-      />
+      <div className={hasFooterActions ? 'px-2.5' : 'px-2.5 pb-2.5'}>
+        <LogDiffViewer
+          embedded
+          job={job}
+          activeTab={activeTab}
+          onTabChange={onTabChange}
+          logText={logText}
+          logLoading={logLoading}
+          diffData={diffData}
+          diffLoading={diffLoading}
+          onRefreshLogs={onRefreshLogs}
+          onRefreshDiff={onRefreshDiff}
+          onToast={onToast}
+          busy={busy}
+          onStop={onStop}
+          onApply={onApply}
+          onUndo={onUndo}
+          onDiscard={onDiscard}
+        />
+      </div>
+
+      {hasFooterActions ? (
+        <div className="flex items-center justify-end gap-1.5 px-3.5 pt-2.5 pb-2.5">
+          {showDiscard ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onDiscard(job.job_id)}
+              className="optical-btn-ghost rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              丢弃
+            </button>
+          ) : null}
+          {showStop ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onStop(job.job_id)}
+              className="optical-btn-tonal rounded-full px-3 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              停止
+            </button>
+          ) : null}
+          {showApply ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onApply(job.job_id)}
+              className="optical-btn-primary rounded-full px-3 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {applyLabel}
+            </button>
+          ) : null}
+          {showUndo ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onUndo(job.job_id)}
+              className="optical-btn-primary rounded-full px-3 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              撤回
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }

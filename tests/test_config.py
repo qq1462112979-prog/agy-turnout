@@ -61,7 +61,9 @@ class TestConfig(unittest.TestCase):
                 config.validate_job_id(bad)
 
     def test_probe_env_presence_only_boolean(self) -> None:
-        with mock.patch.dict(os.environ, {"MY_TEST_SECRET_KEY": "top-secret-value"}, clear=False):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"MY_TEST_SECRET_KEY": "top-secret-value"}, clear=False
+        ):
             cfg = {
                 "backends": {
                     "opencode": {
@@ -72,7 +74,7 @@ class TestConfig(unittest.TestCase):
                     }
                 }
             }
-            probed = config.probe_backends(cfg)
+            probed = config.probe_backends(cfg, data_dir=Path(td))
             self.assertEqual(probed[0]["env_present"], {"MY_TEST_SECRET_KEY": True, "MISSING_KEY_XYZ": False})
             self.assertNotIn("top-secret-value", str(probed))
 
@@ -123,6 +125,22 @@ class TestConfig(unittest.TestCase):
             with self.assertRaises(config.TurnoutError) as ctx:
                 config.add_secret_slot("PATH", "/evil", backend="opencode", data_dir=data)
             self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    def test_server_modules_do_not_shadow_stdlib(self) -> None:
+        import sys
+        from pathlib import Path
+
+        server_dir = Path(__file__).resolve().parent.parent / "server"
+        stdlib_names = set(getattr(sys, "stdlib_module_names", ()))
+        for py_file in server_dir.glob("*.py"):
+            stem = py_file.stem
+            if stem == "__init__":
+                continue
+            self.assertNotIn(
+                stem,
+                stdlib_names,
+                f"server/{py_file.name} shadows Python stdlib module '{stem}' when running scripts inside server/",
+            )
 
 
 if __name__ == "__main__":
