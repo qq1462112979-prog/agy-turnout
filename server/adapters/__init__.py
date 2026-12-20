@@ -90,17 +90,95 @@ def get_default_backends_config() -> dict[str, dict[str, Any]]:
     return {key: adapter.default_config() for key, adapter in _REGISTRY.items()}
 
 
-def select_backend(
+def _norm_route_entry(raw: Any, slot: str) -> dict[str, str]:
+    """Normalize one routing slot to a ``{backend, model}`` pair.
+
+    Accepts the legacy string form (``"dsh"`` / ``"auto"`` / ``"follow_cheap"``)
+    and the structured dict form (``{"backend": "...", "model": "..."}``).
+    A missing/empty ``ro`` slot defaults to ``follow_cheap``.
+    """
+    if isinstance(raw, dict):
+        backend = str(raw.get("backend", "") or "").strip()
+        model = str(raw.get("model", "") or "").strip()
+        if not backend:
+            backend = "auto"
+        return {"backend": backend, "model": model}
+    value = "" if raw is None else str(raw).strip()
+    if not value:
+        if slot == "ro":
+            return {"backend": "follow_cheap", "model": ""}
+        return {"backend": "auto", "model": ""}
+    if value == "follow_cheap":
+        return {"backend": "follow_cheap", "model": ""}
+    if value == "auto":
+        return {"backend": "auto", "model": ""}
+    return {"backend": value, "model": ""}
+
+
+def _pick_model(bcfg: dict[str, Any], tier: str) -> str:
+    models = bcfg.get("models") if isinstance(bcfg.get("models"), dict) else {}
+    value = str(models.get(tier, "") or "").strip()
+    if value:
+        return value
+    default = str(bcfg.get("default_model", "") or "").strip()
+    if default:
+        return default
+    fallback_tier = "cheap" if tier == "strong" else "strong"
+    return str(models.get(fallback_tier, "") or "").strip()
+
+
+def _pick_fallback_model(bcfg: dict[str, Any], tier: str) -> str:
+    models = bcfg.get("models") if isinstance(bcfg.get("models"), dict) else {}
+    default = str(bcfg.get("default_model", "") or "").strip()
+    if default:
+        return default
+    value = str(models.get(tier, "") or "").strip()
+    if value:
+        return value
+    fallback_tier = "cheap" if tier == "strong" else "strong"
+    return str(models.get(fallback_tier, "") or "").strip()
+
+
+def resolve_route(
     cfg: dict[str, Any],
     requested: str = "auto",
     tier: str = "cheap",
     mode: str = "ro",
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[str, dict[str, Any], str, str | None]:
+    """Resolve the ``(backend, model)`` for one delegation.
+
+    Returns ``(backend_name, bcfg, resolved_model, fallback_warning)`` where
+    ``fallback_warning`` is ``None`` unless the pinned route had to degrade.
+    """
     backends = cfg.get("backends") or {}
     if not isinstance(backends, dict) or not backends:
         raise TurnoutError("NO_BACKEND_AVAILABLE", "配置中未定义任何后端。")
 
-    if requested and requested != "auto":
+    requested = str(requested or "auto").strip() or "auto"
+
+    routing_raw = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+    routing: dict[str, dict[str, str]] = {
+        slot: _norm_route_entry(routing_raw.get(slot), slot)
+        for slot in ("cheap", "strong", "ro")
+    }
+    cheap_entry = routing["cheap"]
+    ro_entry = routing["ro"]
+
+    if mode == "ro":
+        if ro_entry["backend"] == "follow_cheap":
+            active_entry = cheap_entry
+            effective_tier = "cheap"
+        elif ro_entry["backend"] != "auto" or ro_entry["model"]:
+            active_entry = ro_entry
+            effective_tier = tier
+        else:
+            active_entry = routing[tier]
+            effective_tier = tier
+    else:  # mode == "rw"
+        active_entry = routing[tier]
+        effective_tier = tier
+
+    if requested != "auto":
         bcfg = backends.get(requested)
         if not isinstance(bcfg, dict):
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"未找到后端配置：{requested}")
@@ -109,46 +187,87 @@ def select_backend(
         exe, reason = resolve_executable(str(bcfg.get("command", "")))
         if not exe:
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {requested} 不可用：{reason}")
-        return requested, bcfg
+        if active_entry["backend"] == requested and active_entry["model"]:
+            model = active_entry["model"]
+        else:
+            model = _pick_model(bcfg, effective_tier)
+        return requested, bcfg, model, None
 
-    routing = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
-    candidates: list[str] = []
+    pinned_backend = active_entry["backend"]
+    pinned_model = active_entry["model"]
 
-    def _add_candidate(name: Any) -> None:
-        value = str(name or "").strip()
-        if value and value != "auto" and value in backends and value not in candidates:
-            candidates.append(value)
-
-    if mode == "ro":
-        _add_candidate(routing.get("ro"))
-    _add_candidate(routing.get(tier))
-    _add_candidate(cfg.get("default_backend"))
-
-    priority = list(cfg.get("priority") or list(backends.keys()))
-    for name in priority:
-        _add_candidate(name)
-    for name in backends:
-        _add_candidate(name)
-
-    for name in candidates:
+    def _is_ready(name: str) -> tuple[bool, str]:
         bcfg = backends.get(name)
-        if not isinstance(bcfg, dict) or not bcfg.get("enabled", False):
+        if not isinstance(bcfg, dict):
+            return False, "未配置"
+        if not bcfg.get("enabled", False):
+            return False, "未启用"
+        exe, _reason = resolve_executable(str(bcfg.get("command", "")))
+        if not exe:
+            return False, "CLI 不可用"
+        return True, ""
+
+    def _candidate_names(skip_name: str | None = None) -> list[str]:
+        priority = cfg.get("priority")
+        priority_items = list(priority) if isinstance(priority, (list, tuple)) else []
+        names: list[str] = []
+        seen: set[str] = set()
+        for raw in [cfg.get("default_backend"), *priority_items, *backends.keys()]:
+            name = str(raw or "").strip()
+            if not name or name in ("auto", "follow_cheap") or name == skip_name:
+                continue
+            if name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+        return names
+
+    if pinned_backend != "auto":
+        fail_reason: str
+        if pinned_backend in backends:
+            ok, fail_reason = _is_ready(pinned_backend)
+            if ok:
+                bcfg = backends[pinned_backend]
+                model = pinned_model or _pick_model(bcfg, effective_tier)
+                return pinned_backend, bcfg, model, None
+        else:
+            fail_reason = "未配置"
+
+        for fb_name in _candidate_names(skip_name=pinned_backend):
+            ok, _reason = _is_ready(fb_name)
+            if not ok:
+                continue
+            fb_cfg = backends[fb_name]
+            fb_model = _pick_fallback_model(fb_cfg, effective_tier)
+            warn = f"路由目标 {pinned_backend}（{fail_reason}），已降级至 {fb_name}"
+            if fb_model:
+                warn += f"（模型：{fb_model}）"
+            warn += "。"
+            return fb_name, fb_cfg, fb_model, warn
+
+        supported = " / ".join(registered_adapter_types())
+        raise TurnoutError("NO_BACKEND_AVAILABLE", f"没有已启用且本机可用的后端 CLI（已注册：{supported}）。")
+
+    for name in _candidate_names():
+        ok, _reason = _is_ready(name)
+        if not ok:
             continue
-        exe, _ = resolve_executable(str(bcfg.get("command", "")))
-        if exe:
-            return name, bcfg
+        bcfg = backends[name]
+        model = pinned_model or _pick_model(bcfg, effective_tier)
+        return name, bcfg, model, None
 
     supported = " / ".join(registered_adapter_types())
     raise TurnoutError("NO_BACKEND_AVAILABLE", f"没有已启用且本机可用的后端 CLI（已注册：{supported}）。")
 
 
-def _pick_model(bcfg: dict[str, Any], tier: str) -> str:
-    models = bcfg.get("models") if isinstance(bcfg.get("models"), dict) else {}
-    value = str(models.get(tier, "")).strip()
-    if value:
-        return value
-    fallback_tier = "cheap" if tier == "strong" else "strong"
-    return str(models.get(fallback_tier, "")).strip()
+def select_backend(
+    cfg: dict[str, Any],
+    requested: str = "auto",
+    tier: str = "cheap",
+    mode: str = "ro",
+) -> tuple[str, dict[str, Any]]:
+    bname, bcfg, _model, _warn = resolve_route(cfg, requested=requested, tier=tier, mode=mode)
+    return bname, bcfg
 
 
 def _filter_extra_args(extra_args: Any, mode: str) -> list[str]:
@@ -172,6 +291,7 @@ def build_command(
     session_id: str | None = None,
     data_dir: Path | None = None,
     job_id: str | None = None,
+    model_override: str | None = None,
 ) -> CommandPlan:
     if mode not in ("ro", "rw"):
         raise TurnoutError("INVALID_ARGUMENT", f"不支持的 mode：{mode}")
@@ -191,7 +311,7 @@ def build_command(
         supported = " / ".join(registered_adapter_types())
         raise TurnoutError("ADAPTER_ERROR", f"暂不支持适配器类型：{btype}（当前已注册：{supported}）")
 
-    model = _pick_model(bcfg, tier)
+    model = str(model_override).strip() if model_override else _pick_model(bcfg, tier)
     extra = _filter_extra_args(bcfg.get("extra_args"), mode)
     return adapter.build_command(
         name=name,
@@ -261,6 +381,7 @@ __all__ = [
     "register_adapter",
     "registered_adapter_types",
     "resolve_executable",
+    "resolve_route",
     "select_backend",
     "unregister_adapter",
 ]

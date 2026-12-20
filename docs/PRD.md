@@ -73,7 +73,8 @@
 | **FR-11** | 小改动兼容模式 | 文档与技能指引中保留可选说明：极小单文件修改可由主控直接用原生编辑工具落盘，以保留宿主原生轮次撤回。 | P1 |
 | **FR-12** | 清理与自检 | 按保留天数清理过期日志与已完成记录（保留未清理 Worktree 与有效快照）；提供 `turnoutctl doctor`。 | P1 |
 | **FR-13** | 后门自动合入、多后端分流与会话闭环（v1.1） | 支持可选 `apply_policy="auto_apply"`（先拍快照再合入，冲突降级审阅）、按 `routing.{cheap,strong,ro}` 多后端分流、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 递归守卫以及 `session_id` 显式透出与跨后端/未合入工作树保护。 | P1 |
-| **FR-14** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
+| **FR-14** | 统一任务路由表与双时钟活动看门狗（v1.2） | 将设置解耦为「连接层（启停/选项/密钥/单一兜底模型）」与「任务路由表（`cheap`/`strong`/`ro` 原子绑定 `(backend, model)`，`ro` 默认 `follow_cheap`，目标不可用时自动降级并附带 `warning`）」；新增双时钟活动看门狗（`idle_timeout_sec=90s` 静音防卡死 + `default_timeout_sec=300s` 总时长上限 + 实时步数遥测）及超时/停止工作树改动的人工审阅抢救（严禁自动合入）。 | P1 |
+| **FR-15** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
 
 ---
 
@@ -152,4 +153,5 @@ agy-turnout/
 - **v0.1（PoC 验证）**：确认 ADR-05 / ADR-09 / ADR-10 / ADR-11、`plugin.json` `$schema` 字段校验、Windows `python` 启动方案及 `opencode` / `dsh` 本机 CLI 参数实测。
 - **v1.0（MVP）**：双模式开关、3 个 LLM 工具 + 10 个 App 工具、单文件离线监控面板、`turnoutctl` CLI、可插拔适配器注册表（`opencode` + `dsh`）、多槽位本地密钥库、Git Worktree 隔离与快照级 `apply`/`undo`/`reapply`。
 - **v1.1（已完成）**：后门可选 `auto_apply`（自动快照合入 + 冲突安全回退）、按 `cheap`/`strong`/`ro` 多后端分流路由、成本感知 4 档委派与技术总监读码外包、`AGY_TURNOUT_DEPTH` 防递归守卫与 `session_id` 会话续接闭环。
-- **v1.2+**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩、扩展 `codex` / `claude` / `acpx` / `custom` 适配器与并排 Diff 对比。
+- **v1.2（已完成）**：统一 `(backend, model)` 任务路由表（连接层与路由层彻底解耦，`ro` 默认 `follow_cheap`，不可用自动降级并附明确 `warning`）、双时钟活动看门狗（`idle_timeout_sec=90s` + `default_timeout_sec=300s` + 实时步数遥测）、超时/停止部分改动人工抢救（`can_apply=True` 严禁自动合入），并清零 6 项代码审计缺陷。
+- **v1.3+**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩、扩展 `codex` / `claude` / `acpx` / `custom` 适配器与并排 Diff 对比。

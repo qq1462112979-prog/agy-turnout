@@ -217,7 +217,7 @@ class DshAdapter(BackendAdapter):
     def default_config(self) -> dict[str, Any]:
         cfg = super().default_config()
         cfg["profile"] = "headless"
-        cfg["models"] = {"cheap": "deepseek-flash", "strong": "deepseek-v4-pro"}
+        cfg["models"] = {"cheap": "", "strong": ""}
         return cfg
 
     def allowed_option_keys(self) -> set[str]:

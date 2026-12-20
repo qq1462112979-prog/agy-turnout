@@ -6,11 +6,47 @@ import type {
   DelegationLevel,
   DispatchMode,
   ModelsResponse,
+  RouteTarget,
+  RoutingConfig,
   SaveSettingsArgs,
   TailChunkResponse,
   UiStateResponse,
   ViewMode,
 } from './types';
+
+export function normalizeRouting(raw: unknown): RoutingConfig {
+  const src =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const defaults: RoutingConfig = {
+    cheap: { backend: 'auto', model: '' },
+    strong: { backend: 'auto', model: '' },
+    ro: { backend: 'follow_cheap', model: '' },
+  };
+  const normalizeTarget = (value: unknown, fallback: RouteTarget): RouteTarget => {
+    if (typeof value === 'string') {
+      const backend = value.trim();
+      return backend ? { backend, model: '' } : { ...fallback };
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const obj = value as Record<string, unknown>;
+      const backend =
+        typeof obj.backend === 'string' && obj.backend.trim()
+          ? obj.backend.trim()
+          : fallback.backend;
+      const model =
+        typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : fallback.model;
+      return { backend, model };
+    }
+    return { ...fallback };
+  };
+  return {
+    cheap: normalizeTarget(src.cheap, defaults.cheap),
+    strong: normalizeTarget(src.strong, defaults.strong),
+    ro: normalizeTarget(src.ro, defaults.ro),
+  };
+}
 
 export interface HostBridgeEvents {
   onHostTheme?: (theme: 'light' | 'dark') => void;
@@ -43,7 +79,12 @@ const MOCK_STATE: UiStateResponse = {
   dispatch_mode: 'auto',
   delegation_level: 'balanced',
   apply_policy: 'review',
-  routing: { cheap: 'auto', strong: 'auto', ro: 'auto' },
+  routing: {
+    cheap: { backend: 'auto', model: '' },
+    strong: { backend: 'auto', model: '' },
+    ro: { backend: 'follow_cheap', model: '' },
+  },
+  limits: { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0 },
   view_mode: 'monitor',
   default_backend: 'opencode',
   backends: [
@@ -57,6 +98,7 @@ const MOCK_STATE: UiStateResponse = {
         cheap: 'opencode/deepseek-v4.1-flash-free',
         strong: 'opencode/deepseek-v4.1-flash-free',
       },
+      default_model: '',
       mode_options: { standalone: true, thinking: false },
       env_present: {},
       reason: null,
@@ -68,6 +110,7 @@ const MOCK_STATE: UiStateResponse = {
       available: true,
       resolved_command: 'dsh.cmd',
       models: { cheap: 'deepseek-flash', strong: 'deepseek-v4-pro' },
+      default_model: '',
       mode_options: {
         profile: 'headless',
         permission_mode: 'workspace-write',
@@ -337,12 +380,37 @@ class TurnoutBridge {
       if (typeof args.default_backend === 'string') {
         MOCK_STATE.default_backend = args.default_backend;
       }
+      if (typeof args.default_model === 'string') {
+        const backendName =
+          typeof args.backend === 'string' && args.backend ? args.backend : MOCK_STATE.default_backend;
+        const backend = MOCK_STATE.backends.find((b) => b.name === backendName);
+        if (backend) backend.default_model = args.default_model;
+      }
       if (args.routing && typeof args.routing === 'object') {
-        const routing = (MOCK_STATE.routing ??= { cheap: 'auto', strong: 'auto', ro: 'auto' });
+        const current = MOCK_STATE.routing ?? normalizeRouting(undefined);
         const incoming = args.routing as Record<string, unknown>;
-        if (typeof incoming.cheap === 'string') routing.cheap = incoming.cheap;
-        if (typeof incoming.strong === 'string') routing.strong = incoming.strong;
-        if (typeof incoming.ro === 'string') routing.ro = incoming.ro;
+        MOCK_STATE.routing = normalizeRouting({
+          cheap: incoming.cheap ?? current.cheap,
+          strong: incoming.strong ?? current.strong,
+          ro: incoming.ro ?? current.ro,
+        });
+      }
+      if (args.limits && typeof args.limits === 'object') {
+        const limits = (MOCK_STATE.limits ??= {
+          idle_timeout_sec: 90,
+          default_timeout_sec: 300,
+          max_steps: 0,
+        });
+        const incoming = args.limits as Record<string, unknown>;
+        if (typeof incoming.idle_timeout_sec === 'number') {
+          limits.idle_timeout_sec = incoming.idle_timeout_sec;
+        }
+        if (typeof incoming.default_timeout_sec === 'number') {
+          limits.default_timeout_sec = incoming.default_timeout_sec;
+        }
+        if (typeof incoming.max_steps === 'number') {
+          limits.max_steps = incoming.max_steps;
+        }
       }
       const slots = (MOCK_STATE.secret_slots ??= []);
       if (args.secret_action === 'add' && typeof args.secret_key === 'string') {
@@ -378,11 +446,16 @@ class TurnoutBridge {
     return { ok: true } as T;
   }
 
-  getState(jobId?: string): Promise<UiStateResponse> {
-    return this.callTool<UiStateResponse>(
+  async getState(jobId?: string): Promise<UiStateResponse> {
+    const res = await this.callTool<UiStateResponse>(
       'turnout_ui_state',
       jobId ? { job_id: jobId } : {}
     );
+    res.routing = normalizeRouting(res.routing);
+    if (!res.limits) {
+      res.limits = { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0 };
+    }
+    return res;
   }
 
   tailLog(jobId: string, offset = 0, limitBytes = 65536): Promise<TailChunkResponse> {

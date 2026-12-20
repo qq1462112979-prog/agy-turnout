@@ -11,6 +11,7 @@ import {
   formatTimestamp,
   formatTokens,
   getStatusMeta,
+  isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
 
@@ -96,7 +97,7 @@ function resolvePrimaryAction(
   }
   if (canApplyJob(job)) {
     return {
-      label: isReapplyJob(job) ? '重新应用' : '应用',
+      label: isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用',
       variant: 'primary',
       onClick: () => handlers.onApply(job.job_id),
     };
@@ -258,6 +259,11 @@ function AccordionJobCard({
             <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
               · {formatJobDuration(job)}
             </span>
+            {job.status === 'running' && job.steps_count && job.steps_count > 0 ? (
+              <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
+                · 第 {job.steps_count} 步
+              </span>
+            ) : null}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -582,6 +588,11 @@ export function JobListPanel({
                   {formatJobDuration(job)} · {formatJobTokens(job)}
                   {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
                 </span>
+                {job.status === 'running' && job.steps_count && job.steps_count > 0 ? (
+                  <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
+                    · 第 {job.steps_count} 步
+                  </span>
+                ) : null}
               </div>
             </div>
           );

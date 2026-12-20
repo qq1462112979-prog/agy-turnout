@@ -2,10 +2,19 @@ export type DispatchMode = 'auto' | 'manual';
 export type DelegationLevel = 'conservative' | 'balanced' | 'aggressive' | 'max';
 export type ViewMode = 'minimal' | 'monitor';
 export type ApplyPolicy = 'review' | 'auto_apply';
+export interface RouteTarget {
+  backend: string;
+  model: string;
+}
 export interface RoutingConfig {
-  cheap: string;
-  strong: string;
-  ro: string;
+  cheap: RouteTarget;
+  strong: RouteTarget;
+  ro: RouteTarget;
+}
+export interface LimitsConfig {
+  idle_timeout_sec: number;
+  default_timeout_sec: number;
+  max_steps?: number;
 }
 export type JobStatus =
   | 'queued'
@@ -30,6 +39,7 @@ export interface BackendSummary {
   available: boolean;
   resolved_command: string | null;
   models: BackendModels;
+  default_model?: string;
   mode_options: Record<string, unknown>;
   env_present: Record<string, boolean>;
   reason: string | null;
@@ -116,6 +126,10 @@ export interface JobRecord {
   can_undo?: boolean;
   can_discard?: boolean;
   auto_applied?: boolean;
+  partial_changes?: boolean;
+  steps_count?: number;
+  last_activity_at?: number | null;
+  timeout_reason?: string | null;
 }
 
 export interface SecretSlot {
@@ -134,6 +148,7 @@ export interface UiStateResponse {
   delegation_level?: DelegationLevel;
   apply_policy?: ApplyPolicy;
   routing?: RoutingConfig;
+  limits?: LimitsConfig;
   view_mode: ViewMode;
   default_backend: string;
   backends: BackendSummary[];
@@ -175,12 +190,14 @@ export interface ModelsResponse {
 
 export interface SaveSettingsArgs {
   default_backend?: string;
+  default_model?: string;
   backend?: string;
   enabled?: boolean;
   cheap_model?: string;
   strong_model?: string;
   mode_options?: Record<string, unknown>;
-  routing?: Partial<RoutingConfig>;
+  routing?: Partial<Record<'cheap' | 'strong' | 'ro', RouteTarget | string>>;
+  limits?: Partial<LimitsConfig>;
   secret_action?: 'add' | 'update' | 'activate' | 'delete';
   secret_id?: string;
   secret_backend?: string;

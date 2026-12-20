@@ -60,7 +60,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         return 0
     for j in jobs:
         flags = []
-        if j.get("status") == "completed" and j.get("worktree_path"):
+        if j.get("can_apply") or (j.get("status") == "completed" and j.get("worktree_path")):
             flags.append("apply")
         if j.get("status") == "applied":
             flags.append("undo")
@@ -199,7 +199,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_c_clr.add_argument("key")
     p_c_route = cfg_sub.add_parser("set-routing", help="按任务档位或只读模式设置路由后端")
     p_c_route.add_argument("slot", choices=("cheap", "strong", "ro"))
-    p_c_route.add_argument("backend", help="后端名称或 auto")
+    p_c_route.add_argument("backend", help="后端名称、auto 或 follow_cheap（仅 ro）")
+    p_c_route.add_argument("model", nargs="?", default="", help="可选固定模型 ID")
+    p_c_to = cfg_sub.add_parser("set-timeouts", help="设置静音超时、总时长上限与最大步数")
+    p_c_to.add_argument("--idle", type=int, default=None, help="静音无输出超时秒数（0 或 15-600）")
+    p_c_to.add_argument("--hard", type=int, default=None, help="单任务总时长上限秒数（30-1800）")
+    p_c_to.add_argument("--max-steps", type=int, default=None, help="单任务最大步数上限（0 表示不限，0-500）")
 
     sub.add_parser("cleanup", help="清理过期日志与快照（保护活跃 Worktree）")
     sub.add_parser("doctor", help="环境与配置自检")
@@ -281,7 +286,23 @@ def main(argv: list[str] | None = None) -> int:
                 _print_json({"key": res["key"], "configured": res["configured"], "source": res["source"]})
                 return 0
             if action == "set-routing":
-                _print_json(save_backend_settings(routing={args.slot: args.backend}))
+                _print_json(
+                    save_backend_settings(
+                        routing={args.slot: {"backend": args.backend, "model": args.model or ""}}
+                    )
+                )
+                return 0
+            if action == "set-timeouts":
+                lim: dict[str, Any] = {}
+                if args.idle is not None:
+                    lim["idle_timeout_sec"] = args.idle
+                if args.hard is not None:
+                    lim["default_timeout_sec"] = args.hard
+                if args.max_steps is not None:
+                    lim["max_steps"] = args.max_steps
+                if not lim:
+                    raise TurnoutError("INVALID_ARGUMENT", "请至少指定 --idle、--hard 或 --max-steps 中的一项。")
+                _print_json(save_backend_settings(limits=lim))
                 return 0
         if cmd == "cleanup":
             _print_json(cleanup_expired())

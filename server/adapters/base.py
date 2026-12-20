@@ -110,6 +110,7 @@ class BackendAdapter(ABC):
             "enabled": False,
             "type": self.adapter_type,
             "command": self.default_command,
+            "default_model": "",
             "models": {"cheap": "", "strong": ""},
             "env_passthrough": [s.key for s in self.secret_keys if s.required_for_headless],
             "extra_args": [],

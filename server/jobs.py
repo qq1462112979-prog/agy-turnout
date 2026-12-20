@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from server.adapters import build_command, parse_backend_output, select_backend
+from server.adapters import build_command, parse_backend_output, resolve_route, select_backend
 from server.config import (
     DEFAULT_MAX_RECURSION_DEPTH,
     TurnoutError,
@@ -38,6 +38,8 @@ from server.worktree import (
     has_uncommitted_changes,
     remove_worktree,
 )
+
+_ORIG_SELECT_BACKEND = select_backend
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _MONITOR_THREADS: dict[str, threading.Thread] = {}
@@ -111,9 +113,16 @@ def list_jobs(limit: int = 30, data_dir: Path | None = None) -> list[dict[str, A
             summary = job.get("summary")
             if isinstance(summary, str) and len(summary) > 1500:
                 job["summary"] = summary[-1500:]
-            has_wt = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
+            wt_exists = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
+            has_changes = bool(job.get("changed_files"))
+            partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
+            can_apply = bool(wt_exists and (job["status"] in ("completed", "reverted") or partial_changes))
             job["auto_applied"] = bool(job.get("auto_applied", False))
-            job["can_apply"] = bool(job.get("status") in ("completed", "reverted") and has_wt)
+            job["partial_changes"] = partial_changes
+            job["steps_count"] = int(job.get("steps_count") or 0)
+            job["last_activity_at"] = job.get("last_activity_at")
+            job["timeout_reason"] = job.get("timeout_reason")
+            job["can_apply"] = can_apply
             job["can_undo"] = bool(job.get("status") == "applied")
             job["can_discard"] = bool(
                 job.get("status") in ("completed", "reverted", "stopped", "failed", "timed_out")
@@ -255,6 +264,10 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         summary = read_log_tail(lpath, tail_chars=tail_chars)
     elif len(summary) > tail_chars:
         summary = summary[-tail_chars:]
+    wt_exists = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
+    has_changes = bool(job.get("changed_files"))
+    partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
+    can_apply = bool(wt_exists and (job["status"] in ("completed", "reverted") or partial_changes))
     return {
         "job_id": job["job_id"],
         "status": job["status"],
@@ -276,11 +289,11 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         "warning": job.get("warning"),
         "auto_applied": bool(job.get("auto_applied", False)),
         "error": job.get("error"),
-        "can_apply": bool(
-            job["status"] in ("completed", "reverted")
-            and job.get("worktree_path")
-            and Path(str(job["worktree_path"])).exists()
-        ),
+        "partial_changes": partial_changes,
+        "steps_count": int(job.get("steps_count") or 0),
+        "last_activity_at": job.get("last_activity_at"),
+        "timeout_reason": job.get("timeout_reason"),
+        "can_apply": can_apply,
         "can_undo": bool(job["status"] == "applied"),
         "can_discard": bool(
             job["status"] in ("completed", "reverted", "stopped", "failed", "timed_out")
@@ -297,14 +310,16 @@ def start_job(
     mode: str = "ro",
     use_worktree: bool = True,
     session_id: str | None = None,
-    timeout_sec: int = 300,
+    timeout_sec: int | None = None,
+    idle_timeout_sec: int | None = None,
     wait_sec: int = 10,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     cfg, _, _ = load_config(ddir)
     depth = get_recursion_depth()
-    max_depth = max(0, int(cfg.get("limits", {}).get("max_recursion_depth", DEFAULT_MAX_RECURSION_DEPTH)))
+    limits = cfg.get("limits", {}) if isinstance(cfg.get("limits"), dict) else {}
+    max_depth = max(0, int(limits.get("max_recursion_depth", DEFAULT_MAX_RECURSION_DEPTH)))
     if depth >= max_depth:
         raise TurnoutError(
             "RECURSION_LIMIT",
@@ -312,9 +327,18 @@ def start_job(
         )
     target_cwd = validate_cwd(cwd)
 
-    timeout_sec = max(10, min(int(timeout_sec), 1800))
+    if timeout_sec is None:
+        timeout_sec = int(limits.get("default_timeout_sec", 300))
+    timeout_sec = max(1, min(int(timeout_sec), 1800))
+    if idle_timeout_sec is None:
+        idle_timeout_sec = int(limits.get("idle_timeout_sec", 90))
+    if int(idle_timeout_sec) <= 0:
+        idle_timeout_sec = 0
+    else:
+        idle_timeout_sec = max(1, min(int(idle_timeout_sec), 600))
+    max_steps = max(0, int(limits.get("max_steps", 0)))
     wait_sec = max(0, min(int(wait_sec), 30))
-    max_summary = int(cfg.get("limits", {}).get("max_summary_chars", 1500))
+    max_summary = int(limits.get("max_summary_chars", 1500))
 
     prior: dict[str, Any] | None = None
     if isinstance(session_id, str) and session_id.strip():
@@ -347,17 +371,39 @@ def start_job(
                 initial_warning = "注意：续接会话基于最新 Git HEAD 创建隔离 Worktree，未提交的前置改动不会自动带入。"
 
     job_id = new_job_id()
-    bname, bcfg = select_backend(cfg, requested=effective_backend, tier=tier, mode=mode)
-    plan = build_command(
-        bname,
-        bcfg,
-        prompt=prompt,
-        tier=tier,
-        mode=mode,
-        session_id=session_id,
-        data_dir=ddir,
-        job_id=job_id,
-    )
+    resolved_model: str | None = None
+    route_warning: str | None = None
+    if select_backend is _ORIG_SELECT_BACKEND:
+        bname, bcfg, resolved_model, route_warning = resolve_route(
+            cfg, requested=effective_backend, tier=tier, mode=mode
+        )
+    else:
+        bname, bcfg = select_backend(cfg, requested=effective_backend, tier=tier, mode=mode)
+    if route_warning:
+        initial_warning = f"{initial_warning}；{route_warning}" if initial_warning else route_warning
+    if resolved_model:
+        plan = build_command(
+            bname,
+            bcfg,
+            prompt=prompt,
+            tier=tier,
+            mode=mode,
+            session_id=session_id,
+            data_dir=ddir,
+            job_id=job_id,
+            model_override=resolved_model,
+        )
+    else:
+        plan = build_command(
+            bname,
+            bcfg,
+            prompt=prompt,
+            tier=tier,
+            mode=mode,
+            session_id=session_id,
+            data_dir=ddir,
+            job_id=job_id,
+        )
     wt_path: Path | None = None
     repo_root: Path | None = None
     base_commit: str | None = None
@@ -396,6 +442,10 @@ def start_job(
         "worktree_path": str(wt_path) if wt_path else None,
         "session_id": session_id,
         "timeout_sec": timeout_sec,
+        "idle_timeout_sec": idle_timeout_sec,
+        "steps_count": 0,
+        "last_activity_at": started,
+        "timeout_reason": None,
         "created_at": started,
         "finished_at": None,
         "duration_ms": None,
@@ -450,6 +500,23 @@ def start_job(
     with _LOCK:
         _ACTIVE_PROCS[job_id] = proc
 
+    last_activity_mono = [time.monotonic()]
+    last_activity_wall = [started]
+    steps_count = [0]
+    last_flush_mono = [time.monotonic()]
+
+    def _inspect_stream_line(text: str) -> bool:
+        line = text.strip()
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                return False
+            if isinstance(obj, dict):
+                ev_type = str(obj.get("type") or "")
+                return ev_type in ("step_finish", "step_end", "turn_end")
+        return False
+
     def _pump_stdout() -> None:
         assert proc.stdout is not None
         try:
@@ -458,6 +525,21 @@ def start_job(
                     text = redact_secrets(raw_line.decode("utf-8", errors="replace"))
                     log_fh.write(text)
                     log_fh.flush()
+                    now_mono = time.monotonic()
+                    last_activity_mono[0] = now_mono
+                    last_activity_wall[0] = time.time()
+                    if _inspect_stream_line(text):
+                        steps_count[0] += 1
+                    if now_mono - last_flush_mono[0] >= 1.5:
+                        last_flush_mono[0] = now_mono
+                        try:
+                            cur = load_job(job_id, ddir)
+                        except TurnoutError:
+                            cur = None
+                        if cur is not None and cur.get("status") == "running":
+                            cur["steps_count"] = steps_count[0]
+                            cur["last_activity_at"] = last_activity_wall[0]
+                            save_job(cur, ddir)
         finally:
             try:
                 proc.stdout.close()
@@ -467,13 +549,35 @@ def start_job(
     def _monitor() -> None:
         reader = threading.Thread(target=_pump_stdout, daemon=True)
         reader.start()
+        start_mono = time.monotonic()
         timed_out = False
-        try:
-            exit_code = proc.wait(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            terminate_process_tree(proc)
-            exit_code = proc.poll()
+        timeout_reason: str | None = None
+        exit_code: int | None = None
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                exit_code = rc
+                break
+            now_mono = time.monotonic()
+            if (now_mono - start_mono) >= timeout_sec:
+                timed_out = True
+                timeout_reason = "hard"
+                terminate_process_tree(proc)
+                exit_code = proc.poll()
+                break
+            if idle_timeout_sec > 0 and (now_mono - last_activity_mono[0]) >= idle_timeout_sec:
+                timed_out = True
+                timeout_reason = "idle"
+                terminate_process_tree(proc)
+                exit_code = proc.poll()
+                break
+            if max_steps > 0 and steps_count[0] >= max_steps:
+                timed_out = True
+                timeout_reason = "max_steps"
+                terminate_process_tree(proc)
+                exit_code = proc.poll()
+                break
+            time.sleep(0.15)
         reader.join(timeout=2.0)
 
         with _LOCK:
@@ -486,6 +590,9 @@ def start_job(
         current["exit_code"] = exit_code
         current["finished_at"] = finished
         current["duration_ms"] = int((finished - started) * 1000)
+        current["steps_count"] = steps_count[0]
+        current["last_activity_at"] = last_activity_wall[0]
+        current["timeout_reason"] = timeout_reason
 
         parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=max_summary)
 
@@ -493,7 +600,12 @@ def start_job(
             current["status"] = "stopped"
         elif timed_out:
             current["status"] = "timed_out"
-            current["error"] = {"code": "TIMEOUT", "message": f"任务超过 {timeout_sec}s 已强杀回收。"}
+            if timeout_reason == "idle":
+                current["error"] = {"code": "TIMEOUT", "message": f"子代理连续 {idle_timeout_sec}s 无任何输出（疑似卡死），已自动终止回收。"}
+            elif timeout_reason == "max_steps":
+                current["error"] = {"code": "TIMEOUT", "message": f"子代理执行步数达到上限 {max_steps} 步（疑似陷入循环），已自动终止回收。"}
+            else:
+                current["error"] = {"code": "TIMEOUT", "message": f"任务超过总时长上限 {timeout_sec}s，已自动终止回收。"}
         elif exit_code == 0:
             current["status"] = "completed"
         else:
@@ -631,7 +743,11 @@ def diff_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
 def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> dict[str, Any]:
     cfg, _, _ = load_config(data_dir)
     job = load_job(job_id, data_dir)
-    if job["status"] not in ("completed", "reverted") or not job.get("worktree_path") or not job.get("repo_root"):
+    if job["status"] not in ("completed", "reverted", "timed_out", "stopped"):
+        raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+    if job["status"] in ("timed_out", "stopped") and not bool(job.get("changed_files")):
+        raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+    if not job.get("worktree_path") or not job.get("repo_root"):
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
     if not Path(str(job["worktree_path"])).exists():
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 关联的隔离工作树已不存在，无法重新应用。")

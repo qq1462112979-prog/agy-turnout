@@ -224,8 +224,10 @@ TOOLS: list[dict[str, Any]] = [
                 "enabled": {"type": "boolean"},
                 "cheap_model": {"type": "string"},
                 "strong_model": {"type": "string"},
+                "default_model": {"type": "string"},
                 "mode_options": {"type": "object"},
                 "routing": {"type": "object"},
+                "limits": {"type": "object"},
                 "secret_action": {"type": "string", "enum": ["add", "update", "activate", "delete"]},
                 "secret_id": {"type": "string"},
                 "secret_backend": {"type": "string"},
@@ -267,9 +269,16 @@ def _compact_list_text(summary: dict[str, Any]) -> str:
     routing = summary.get("routing") if isinstance(summary.get("routing"), dict) else {}
     active_routes: list[tuple[str, str]] = []
     for slot in ("cheap", "strong", "ro"):
-        val = str(routing.get(slot, "auto") or "auto").strip()
-        if val and val != "auto":
-            active_routes.append((slot, val))
+        val = routing.get(slot, "auto")
+        b = str(val.get("backend", "auto") if isinstance(val, dict) else (val or "auto")).strip()
+        model = str(val.get("model", "") if isinstance(val, dict) else "").strip()
+        if slot == "ro":
+            if b in ("", "auto", "follow_cheap") and not model:
+                continue
+        else:
+            if b in ("", "auto") and not model:
+                continue
+        active_routes.append((slot, b))
     if active_routes:
         lines.append(f"routing: {' '.join(f'{k}={v}' for k, v in active_routes)}")
     if summary.get("dispatch_mode") == "auto" and summary.get("delegation_policy"):
@@ -340,7 +349,15 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
         "delegation_level": summary.get("delegation_level", "balanced"),
         "view_mode": summary["view_mode"],
         "apply_policy": summary.get("apply_policy", "review"),
-        "routing": summary.get("routing", {"cheap": "auto", "strong": "auto", "ro": "auto"}),
+        "routing": summary.get(
+            "routing",
+            {
+                "cheap": {"backend": "auto", "model": ""},
+                "strong": {"backend": "auto", "model": ""},
+                "ro": {"backend": "follow_cheap", "model": ""},
+            },
+        ),
+        "limits": summary.get("limits", {"idle_timeout_sec": 90, "default_timeout_sec": 300, "max_steps": 0}),
         "default_backend": summary.get("default_backend", "auto"),
         "backends": summary["backends"],
         "secrets": summary.get("secrets", {}),
@@ -369,7 +386,7 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
                 mode=str(params.get("mode", "ro")),
                 use_worktree=bool(params.get("use_worktree", True)),
                 session_id=params.get("session_id"),
-                timeout_sec=int(params.get("timeout_sec", 300)),
+                timeout_sec=int(params["timeout_sec"]) if params.get("timeout_sec") is not None else None,
                 wait_sec=int(params.get("wait_sec", 10)),
             )
             return _ok_result(_compact_job_text(res), res)
@@ -470,8 +487,10 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
                 default_backend=params.get("default_backend"),
                 cheap_model=params.get("cheap_model"),
                 strong_model=params.get("strong_model"),
+                default_model=params.get("default_model"),
                 mode_options=params.get("mode_options"),
                 routing=params.get("routing"),
+                limits=params.get("limits"),
             )
             if secret_result is not None:
                 res["secret_update"] = secret_result

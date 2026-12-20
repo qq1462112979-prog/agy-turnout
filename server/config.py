@@ -28,6 +28,15 @@ DELEGATION_LEVEL_POLICIES: dict[str, str] = {
 }
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
+DEFAULT_IDLE_TIMEOUT_SEC = 90
+DEFAULT_HARD_TIMEOUT_SEC = 300
+DEFAULT_MAX_STEPS = 0
+DEFAULT_ROUTING: dict[str, dict[str, str]] = {
+    "cheap": {"backend": "auto", "model": ""},
+    "strong": {"backend": "auto", "model": ""},
+    "ro": {"backend": "follow_cheap", "model": ""},
+}
+
 SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}"), "sk-[REDACTED]"),
@@ -47,11 +56,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "view_mode": "minimal",
     "apply_policy": "review",
     "default_backend": "auto",
-    "routing": {"cheap": "auto", "strong": "auto", "ro": "auto"},
+    "routing": copy.deepcopy(DEFAULT_ROUTING),
     "priority": ["opencode", "dsh"],
     "limits": {
         "max_summary_chars": 1500,
-        "default_timeout_sec": 300,
+        "idle_timeout_sec": DEFAULT_IDLE_TIMEOUT_SEC,
+        "default_timeout_sec": DEFAULT_HARD_TIMEOUT_SEC,
+        "max_steps": DEFAULT_MAX_STEPS,
         "log_retention_days": 7,
         "snapshot_retention_days": 14,
         "max_diff_ui_bytes": 262144,
@@ -64,6 +75,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "type": "opencode",
             "command": "opencode",
             "standalone": True,
+            "default_model": "",
             "models": {"cheap": "", "strong": ""},
             "env_passthrough": [],
             "extra_args": [],
@@ -76,6 +88,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "permission_mode": "workspace-write",
             "approval_policy": "never",
             "provider": "deepseek-official",
+            "default_model": "",
             "models": {"cheap": "", "strong": ""},
             "env_passthrough": ["DEEPSEEK_API_KEY"],
             "extra_args": [],
@@ -219,6 +232,49 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def _coerce_int(value: Any) -> int | None:
+    """Return value as an int, or None when it is not a clean integer value."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def normalize_route_entry(raw: Any, slot: str) -> dict[str, str]:
+    """Normalize one routing slot to {backend, model}."""
+    default_b = "follow_cheap" if slot == "ro" else "auto"
+    if isinstance(raw, str):
+        backend = raw.strip() or default_b
+        model = ""
+    elif isinstance(raw, dict):
+        backend = str(raw.get("backend") or default_b).strip() or default_b
+        model = str(raw.get("model") or "").strip()
+    else:
+        backend = default_b
+        model = ""
+    if slot != "ro" and backend == "follow_cheap":
+        backend = "auto"
+    if slot == "ro" and backend == "follow_cheap":
+        model = ""
+    return {"backend": backend, "model": model}
+
+
+def normalize_routing(raw: Any) -> dict[str, dict[str, str]]:
+    """Normalize routing to {slot: {backend, model}} across all valid slots."""
+    return {
+        slot: normalize_route_entry(raw.get(slot) if isinstance(raw, dict) else None, slot)
+        for slot in VALID_ROUTING_SLOTS
+    }
+
+
 def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Path]:
     """Return (config, exists, path). Falls back safely to defaults if missing."""
     path = config_path(data_dir)
@@ -231,6 +287,27 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     if not isinstance(raw, dict):
         raise TurnoutError("CONFIG_INVALID", "config.json 顶层必须是 JSON 对象。", {"path": str(path)})
     cfg = _deep_merge(DEFAULT_CONFIG, raw)
+    cfg["routing"] = normalize_routing(raw.get("routing")) if "routing" in raw else copy.deepcopy(DEFAULT_ROUTING)
+    limits = cfg.get("limits")
+    if not isinstance(limits, dict):
+        limits = {}
+        cfg["limits"] = limits
+
+    idle = _coerce_int(limits.get("idle_timeout_sec"))
+    if idle is None or (idle != 0 and not (15 <= idle <= 600)):
+        idle = DEFAULT_IDLE_TIMEOUT_SEC
+    limits["idle_timeout_sec"] = idle
+
+    hard = _coerce_int(limits.get("default_timeout_sec"))
+    if hard is None or not (30 <= hard <= 1800):
+        hard = DEFAULT_HARD_TIMEOUT_SEC
+    limits["default_timeout_sec"] = hard
+
+    steps = _coerce_int(limits.get("max_steps"))
+    if steps is None or not (0 <= steps <= 500):
+        steps = DEFAULT_MAX_STEPS
+    limits["max_steps"] = steps
+
     if cfg.get("dispatch_mode") not in VALID_DISPATCH_MODES:
         cfg["dispatch_mode"] = DEFAULT_CONFIG["dispatch_mode"]
     if cfg.get("delegation_level") not in VALID_DELEGATION_LEVELS:
@@ -314,6 +391,8 @@ def save_backend_settings(
     mode_options: dict[str, Any] | None = None,
     routing: dict[str, Any] | None = None,
     data_dir: Path | None = None,
+    default_model: str | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update non-secret backend settings in config.json."""
     cfg, _, path = load_config(data_dir)
@@ -328,17 +407,61 @@ def save_backend_settings(
     if routing is not None:
         if not isinstance(routing, dict):
             raise TurnoutError("INVALID_ARGUMENT", "routing 必须为对象。")
-        cur_routing = cfg.setdefault("routing", {k: "auto" for k in VALID_ROUTING_SLOTS})
+        cur_routing = cfg.setdefault("routing", copy.deepcopy(DEFAULT_ROUTING))
         if not isinstance(cur_routing, dict):
-            cur_routing = {k: "auto" for k in VALID_ROUTING_SLOTS}
+            cur_routing = copy.deepcopy(DEFAULT_ROUTING)
             cfg["routing"] = cur_routing
         for slot, target in routing.items():
             if slot not in VALID_ROUTING_SLOTS:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的路由槽位：{slot}")
-            val = str(target or "auto").strip() or "auto"
-            if val != "auto" and val not in backends:
-                raise TurnoutError("INVALID_ARGUMENT", f"未知路由后端：{val}")
-            cur_routing[slot] = val
+            default_b = "follow_cheap" if slot == "ro" else "auto"
+            if isinstance(target, dict):
+                bval = str(target.get("backend") or default_b).strip() or default_b
+                mval = str(target.get("model") or "").strip()
+            elif isinstance(target, str):
+                bval = target.strip() or default_b
+                mval = ""
+            else:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的路由值：{slot}={target!r}")
+            valid_specials = ("auto", "follow_cheap") if slot == "ro" else ("auto",)
+            if bval not in valid_specials and bval not in backends:
+                raise TurnoutError("INVALID_ARGUMENT", f"未知路由后端：{bval}")
+            if slot == "ro" and bval == "follow_cheap":
+                mval = ""
+            cur_routing[slot] = {"backend": bval, "model": mval}
+
+    if limits is not None:
+        if not isinstance(limits, dict):
+            raise TurnoutError("INVALID_ARGUMENT", "limits 必须为对象。")
+        allowed = {"idle_timeout_sec", "default_timeout_sec", "max_steps"}
+        for key in limits:
+            if key not in allowed:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 limits 项：{key}")
+        cur_limits = cfg.setdefault("limits", {})
+        if not isinstance(cur_limits, dict):
+            cur_limits = {}
+            cfg["limits"] = cur_limits
+        if "idle_timeout_sec" in limits:
+            val = limits["idle_timeout_sec"]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TurnoutError("INVALID_ARGUMENT", "idle_timeout_sec 必须为整数。")
+            if val != 0 and not (15 <= val <= 600):
+                raise TurnoutError("INVALID_ARGUMENT", "idle_timeout_sec 必须为 0 或 15..600。")
+            cur_limits["idle_timeout_sec"] = val
+        if "default_timeout_sec" in limits:
+            val = limits["default_timeout_sec"]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TurnoutError("INVALID_ARGUMENT", "default_timeout_sec 必须为整数。")
+            if not (30 <= val <= 1800):
+                raise TurnoutError("INVALID_ARGUMENT", "default_timeout_sec 必须为 30..1800。")
+            cur_limits["default_timeout_sec"] = val
+        if "max_steps" in limits:
+            val = limits["max_steps"]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TurnoutError("INVALID_ARGUMENT", "max_steps 必须为整数。")
+            if not (0 <= val <= 500):
+                raise TurnoutError("INVALID_ARGUMENT", "max_steps 必须为 0..500。")
+            cur_limits["max_steps"] = val
 
     if backend is not None:
         bcfg = backends.get(backend)
@@ -346,6 +469,8 @@ def save_backend_settings(
             raise TurnoutError("INVALID_ARGUMENT", f"未找到后端配置：{backend}")
         if enabled is not None:
             bcfg["enabled"] = bool(enabled)
+        if default_model is not None:
+            bcfg["default_model"] = str(default_model).strip()
         models = bcfg.setdefault("models", {"cheap": "", "strong": ""})
         if cheap_model is not None:
             models["cheap"] = str(cheap_model).strip()
@@ -365,7 +490,12 @@ def save_backend_settings(
     return {
         "config_path": str(path),
         "default_backend": cfg.get("default_backend", "auto"),
-        "routing": {k: str((cfg.get("routing") or {}).get(k, "auto")) for k in VALID_ROUTING_SLOTS},
+        "routing": normalize_routing(cfg.get("routing")),
+        "limits": {
+            "idle_timeout_sec": int(cfg.get("limits", {}).get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
+            "default_timeout_sec": int(cfg.get("limits", {}).get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
+            "max_steps": int(cfg.get("limits", {}).get("max_steps", DEFAULT_MAX_STEPS)),
+        },
         "backends": probe_backends(cfg, data_dir=data_dir),
         "secrets": secret_status(data_dir=data_dir),
         "secret_slots": list_secret_slots(data_dir=data_dir),
@@ -422,6 +552,7 @@ def probe_backends(cfg: dict[str, Any], data_dir: Path | None = None) -> list[di
                     "cheap": str(models.get("cheap", "")),
                     "strong": str(models.get("strong", "")),
                 },
+                "default_model": str(bcfg.get("default_model") or models.get("cheap") or models.get("strong") or "").strip(),
                 "mode_options": {k: bcfg[k] for k in option_keys if k in bcfg},
                 "env_present": env_present,
                 "reason": reason,
@@ -495,13 +626,19 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
     elif not any_ready:
         setup_hint = "当前没有已启用且可用的后端；请编辑 config.json 或运行 turnoutctl doctor 检查。"
     level = cfg.get("delegation_level", "balanced")
+    lim = cfg.get("limits") or {}
     return {
         "dispatch_mode": cfg["dispatch_mode"],
         "delegation_level": level,
         "delegation_policy": DELEGATION_LEVEL_POLICIES.get(level, DELEGATION_LEVEL_POLICIES["balanced"]),
         "view_mode": cfg["view_mode"],
         "apply_policy": cfg.get("apply_policy", "review"),
-        "routing": {k: str((cfg.get("routing") or {}).get(k, "auto")) for k in VALID_ROUTING_SLOTS},
+        "routing": normalize_routing(cfg.get("routing")),
+        "limits": {
+            "idle_timeout_sec": int(lim.get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
+            "default_timeout_sec": int(lim.get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
+            "max_steps": int(lim.get("max_steps", DEFAULT_MAX_STEPS)),
+        },
         "default_backend": cfg.get("default_backend", "auto"),
         "config_path": str(path),
         "config_exists": exists,

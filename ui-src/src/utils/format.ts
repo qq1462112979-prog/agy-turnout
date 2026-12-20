@@ -86,7 +86,17 @@ export function formatFullTimestamp(epochSec?: number | null): string {
 export function canApplyJob(job: JobRecord): boolean {
   if (typeof job.can_apply === 'boolean') return job.can_apply;
   const hasWorktree = Boolean(job.worktree_path || job.use_worktree);
-  return hasWorktree && (job.status === 'completed' || job.status === 'reverted');
+  return (
+    hasWorktree &&
+    (job.status === 'completed' ||
+      job.status === 'reverted' ||
+      ((job.status === 'timed_out' || job.status === 'stopped') &&
+        Boolean(job.partial_changes || (job.changed_files && job.changed_files.length > 0))))
+  );
+}
+
+export function isPartialSalvageJob(job: JobRecord): boolean {
+  return (job.status === 'timed_out' || job.status === 'stopped') && canApplyJob(job);
 }
 
 export function isReapplyJob(job: JobRecord): boolean {

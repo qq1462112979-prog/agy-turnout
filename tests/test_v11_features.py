@@ -83,7 +83,14 @@ class TestV11Features(unittest.TestCase):
 
             summary = config.list_summary(data_dir=data)
             self.assertEqual(summary["apply_policy"], "review")
-            self.assertEqual(summary["routing"], {"cheap": "auto", "strong": "auto", "ro": "auto"})
+            self.assertEqual(
+                summary["routing"],
+                {
+                    "cheap": {"backend": "auto", "model": ""},
+                    "strong": {"backend": "auto", "model": ""},
+                    "ro": {"backend": "follow_cheap", "model": ""},
+                },
+            )
 
             modes = config.set_modes(apply_policy="auto_apply", data_dir=data)
             self.assertEqual(modes["apply_policy"], "auto_apply")
@@ -101,7 +108,11 @@ class TestV11Features(unittest.TestCase):
                 routing={"cheap": "dsh", "strong": "opencode", "ro": "dsh"},
                 data_dir=data,
             )
-            expected_routing = {"cheap": "dsh", "strong": "opencode", "ro": "dsh"}
+            expected_routing = {
+                "cheap": {"backend": "dsh", "model": ""},
+                "strong": {"backend": "opencode", "model": ""},
+                "ro": {"backend": "dsh", "model": ""},
+            }
             self.assertEqual(saved["routing"], expected_routing)
             self.assertEqual(config.load_config(data)[0]["routing"], expected_routing)
             self.assertEqual(config.list_summary(data_dir=data)["routing"], expected_routing)

@@ -17,6 +17,7 @@ import {
 } from './optical/react/index';
 import type {
   ApplyPolicy,
+  BackendSummary,
   DelegationLevel,
   DiffResponse,
   DispatchMode,
@@ -87,6 +88,35 @@ const DELEGATION_OPTIONS = DELEGATION_TIERS.map((tier) => ({
 
 function tierFromLevel(level?: DelegationLevel): DelegationTierMeta {
   return DELEGATION_TIERS.find((t) => t.level === level) ?? DELEGATION_TIERS[1]!;
+}
+
+function resolveEffectiveSlot(
+  slot: 'cheap' | 'strong' | 'ro',
+  state: UiStateResponse,
+  readyBackends: BackendSummary[],
+  activeFallback: BackendSummary | null,
+): { backend: string; model: string } | null {
+  if (!activeFallback) return null;
+  const routing = state.routing;
+  if (slot === 'ro' && (!routing?.ro || routing.ro.backend === 'follow_cheap')) {
+    return resolveEffectiveSlot('cheap', state, readyBackends, activeFallback);
+  }
+  const entry = routing?.[slot];
+  const rawBackend = entry?.backend;
+  const targetName =
+    rawBackend && rawBackend !== '' && rawBackend !== 'auto' && rawBackend !== 'follow_cheap'
+      ? rawBackend
+      : activeFallback.name;
+  const b = readyBackends.find((x) => x.name === targetName) ?? activeFallback;
+  const model =
+    entry && entry.backend === b.name && entry.model
+      ? entry.model
+      : b.default_model ||
+        (slot === 'strong' ? b.models.strong : b.models.cheap) ||
+        b.models.cheap ||
+        b.models.strong ||
+        '';
+  return { backend: b.name, model: model.trim() };
 }
 
 const PAGE_STEP = 10;
@@ -573,29 +603,30 @@ export function App() {
     return readyBackends.find((b) => b.name === def) ?? readyBackends[0] ?? null;
   }, [readyBackends, state?.default_backend]);
 
-  // Multi-backend routing summary: surface a subtle badge only when at least one
-  // task class is pinned to a backend other than the active one.
-  const routingSummary = useMemo(() => {
-    const routing = state?.routing;
-    if (!routing) return null;
-    const activeName = activeBackendInfo?.name ?? '';
-    const isCustom = (value: string | undefined) => {
-      const v = (value ?? '').trim();
-      return v !== '' && v !== 'auto' && v !== activeName;
-    };
-    if (!isCustom(routing.cheap) && !isCustom(routing.strong) && !isCustom(routing.ro)) {
-      return null;
-    }
-    return { tooltip: `轻 ${routing.cheap} · 重 ${routing.strong} · 读 ${routing.ro}` };
-  }, [state?.routing, activeBackendInfo?.name]);
+  const cheapTarget = state
+    ? resolveEffectiveSlot('cheap', state, readyBackends, activeBackendInfo)
+    : null;
+  const strongTarget = state
+    ? resolveEffectiveSlot('strong', state, readyBackends, activeBackendInfo)
+    : null;
+  const roTarget = state
+    ? resolveEffectiveSlot('ro', state, readyBackends, activeBackendInfo)
+    : null;
 
-  const cheapModel = (activeBackendInfo?.models.cheap || '').trim();
-  const strongModel = (activeBackendInfo?.models.strong || '').trim();
-  const hasDistinctModels = Boolean(cheapModel && strongModel && cheapModel !== strongModel);
-  const singleModel = cheapModel || strongModel;
-  const modelSummary = hasDistinctModels
-    ? `轻 ${cheapModel} · 重 ${strongModel}`
-    : singleModel || '未配置模型';
+  const isSplitBackends = Boolean(
+    cheapTarget && strongTarget && cheapTarget.backend !== strongTarget.backend,
+  );
+  const roIsDistinct = Boolean(
+    roTarget &&
+      cheapTarget &&
+      (roTarget.backend !== cheapTarget.backend || roTarget.model !== cheapTarget.model),
+  );
+
+  const modelSummary = isSplitBackends
+    ? `轻 ${cheapTarget!.backend}${cheapTarget!.model ? `/${cheapTarget!.model}` : ''} · 重 ${strongTarget!.backend}${strongTarget!.model ? `/${strongTarget!.model}` : ''}`
+    : cheapTarget?.model && strongTarget?.model && cheapTarget.model !== strongTarget.model
+      ? `轻 ${cheapTarget.model} · 重 ${strongTarget.model}`
+      : (cheapTarget?.model || strongTarget?.model || '未配置模型');
   const visibleJobs = useMemo(
     () => (state?.jobs ?? []).slice(0, visibleJobCount),
     [state?.jobs, visibleJobCount],
@@ -721,19 +752,25 @@ export function App() {
                         当前子代理
                       </span>
                       {activeBackendInfo ? (
-                        <>
-                          <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-primary whitespace-nowrap">
-                            {activeBackendInfo.name}
+                        isSplitBackends ? (
+                          <span
+                            className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-accent-fg whitespace-nowrap"
+                            title="轻 / 重 / 读"
+                          >
+                            分流
                           </span>
-                          {routingSummary ? (
-                            <span
-                              className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-accent-fg whitespace-nowrap"
-                              title={routingSummary.tooltip}
-                            >
-                              分流
+                        ) : (
+                          <>
+                            <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-primary whitespace-nowrap">
+                              {cheapTarget?.backend ?? activeBackendInfo.name}
                             </span>
-                          ) : null}
-                        </>
+                            {roIsDistinct ? (
+                              <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary whitespace-nowrap">
+                                读 {roTarget!.backend}
+                              </span>
+                            ) : null}
+                          </>
+                        )
                       ) : (
                         <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-status-warning whitespace-nowrap">
                           未就绪
@@ -755,20 +792,40 @@ export function App() {
                       }
                     >
                       {activeBackendInfo ? (
-                        hasDistinctModels ? (
+                        isSplitBackends ? (
                           <>
                             <span className="inline-flex min-w-0 max-w-full items-center gap-1">
                               <span className="text-ink-subtle shrink-0">轻</span>
-                              <span className="truncate">{cheapModel}</span>
+                              <span className="truncate">
+                                {cheapTarget!.backend}
+                                {cheapTarget!.model ? `/${cheapTarget!.model}` : ''}
+                              </span>
                             </span>
                             <span className="text-ink-subtle">·</span>
                             <span className="inline-flex min-w-0 max-w-full items-center gap-1">
                               <span className="text-ink-subtle shrink-0">重</span>
-                              <span className="truncate">{strongModel}</span>
+                              <span className="truncate">
+                                {strongTarget!.backend}
+                                {strongTarget!.model ? `/${strongTarget!.model}` : ''}
+                              </span>
+                            </span>
+                          </>
+                        ) : cheapTarget?.model && strongTarget?.model && cheapTarget.model !== strongTarget.model ? (
+                          <>
+                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                              <span className="text-ink-subtle shrink-0">轻</span>
+                              <span className="truncate">{cheapTarget.model}</span>
+                            </span>
+                            <span className="text-ink-subtle">·</span>
+                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                              <span className="text-ink-subtle shrink-0">重</span>
+                              <span className="truncate">{strongTarget.model}</span>
                             </span>
                           </>
                         ) : (
-                          <span className="min-w-0 truncate">{singleModel || '未配置模型'}</span>
+                          <span className="min-w-0 truncate">
+                            {cheapTarget?.model || strongTarget?.model || '未配置模型'}
+                          </span>
                         )
                       ) : (
                         '请在「配置」中启用至少一个子代理'
@@ -1004,6 +1061,7 @@ export function App() {
         supportsSecretSlots={state?.supports_secret_slots === true}
         adapterSchemas={state?.adapter_schemas ?? {}}
         routing={state?.routing}
+        limits={state?.limits}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}
         saving={savingSettings}

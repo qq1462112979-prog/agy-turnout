@@ -122,16 +122,16 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?` | 返回当前模式开关（含 `apply_policy` 与 `routing`）、后端状态、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、任务列表及选中任务元数据；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片。 |
+| `turnout_ui_state` | `job_id?` | 返回当前模式开关（含 `apply_policy`、`routing` 与 `limits`）、后端状态（含 `default_model`）、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、任务列表（含 `partial_changes` / `steps_count` / `last_activity_at` / `timeout_reason`）及选中任务元数据；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片。 |
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
-| `turnout_ui_apply` | `job_id`, `force?` | 前置冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动（支持 `completed` 及保留工作树的 `reverted` 任务重新应用） -> 标记 `applied`。 |
+| `turnout_ui_apply` | `job_id`, `force?` | 前置冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动（支持 `completed`、`reverted`，以及保留非空工作树改动的 `timed_out`/`stopped` 任务人工审阅抢救） -> 标记 `applied`。 |
 | `turnout_ui_undo` | `job_id`, `force?` | 校验合入后 SHA-256 -> 无冲突时恢复快照、删除新增文件并安全递归清理变空的父目录 -> 标记 `reverted`。 |
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `apply_policy?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，`apply_policy` 支持 `review`/`auto_apply`，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置与按任务分流路由（`routing.{cheap,strong,ro}`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `limits?`, `backend?`, `enabled?`, `default_model?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置（含兜底模型 `default_model`）、统一任务路由表（`routing.{cheap,strong,ro}` 支持 `{backend, model}` 原子绑定与旧字符串兼容）及双时钟看门狗上限（`limits.{idle_timeout_sec,default_timeout_sec,max_steps}`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（零回显）。 |
 
 ---
 
@@ -156,7 +156,8 @@ turnoutctl config show                   # 查看当前配置与密钥就绪布�
 turnoutctl config set-model <backend> <cheap|strong> <model_id>
 turnoutctl config enable <backend> <true|false>
 turnoutctl config set-mode <backend> <key> <value>
-turnoutctl config set-routing <cheap|strong|ro> <backend|auto> # 按档位或只读模式设置路由后端
+turnoutctl config set-routing <cheap|strong|ro> <backend|auto|follow_cheap> [model] # 设置任务路由后端与可选模型
+turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>]      # 设置静音/总时长超时与步数上限
 turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
 turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
@@ -178,14 +179,16 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
   "view_mode": "minimal",
   "default_backend": "auto",
   "routing": {
-    "cheap": "auto",
-    "strong": "auto",
-    "ro": "auto"
+    "cheap": { "backend": "auto", "model": "" },
+    "strong": { "backend": "auto", "model": "" },
+    "ro": { "backend": "follow_cheap", "model": "" }
   },
   "priority": ["opencode", "dsh"],
   "limits": {
     "max_summary_chars": 1500,
+    "idle_timeout_sec": 90,
     "default_timeout_sec": 300,
+    "max_steps": 0,
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
@@ -198,6 +201,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
       "type": "opencode",
       "command": "opencode",
       "standalone": false,
+      "default_model": "",
       "models": { "cheap": "", "strong": "" },
       "env_passthrough": [],
       "extra_args": []
@@ -210,6 +214,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
       "permission_mode": "workspace-write",
       "approval_policy": "never",
       "provider": "deepseek-official",
+      "default_model": "",
       "models": { "cheap": "", "strong": "" },
       "env_passthrough": ["DEEPSEEK_API_KEY"],
       "extra_args": []

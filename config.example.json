@@ -6,14 +6,25 @@
   "view_mode": "minimal",
   "default_backend": "auto",
   "routing": {
-    "cheap": "auto",
-    "strong": "auto",
-    "ro": "auto"
+    "cheap": {
+      "backend": "auto",
+      "model": ""
+    },
+    "strong": {
+      "backend": "auto",
+      "model": ""
+    },
+    "ro": {
+      "backend": "follow_cheap",
+      "model": ""
+    }
   },
   "priority": ["opencode", "dsh"],
   "limits": {
     "max_summary_chars": 1500,
+    "idle_timeout_sec": 90,
     "default_timeout_sec": 300,
+    "max_steps": 0,
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
@@ -26,6 +37,7 @@
       "type": "opencode",
       "command": "opencode",
       "standalone": true,
+      "default_model": "",
       "models": {
         "cheap": "",
         "strong": ""
@@ -41,6 +53,7 @@
       "permission_mode": "workspace-write",
       "approval_policy": "never",
       "provider": "deepseek-official",
+      "default_model": "",
       "models": {
         "cheap": "",
         "strong": ""

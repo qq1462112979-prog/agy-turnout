@@ -11,6 +11,8 @@ import type {
   AdapterOptionSpec,
   AdapterUiSchema,
   BackendSummary,
+  LimitsConfig,
+  RouteTarget,
   RoutingConfig,
   SaveSettingsArgs,
   SecretSlot,
@@ -24,6 +26,7 @@ export interface SettingsDrawerProps {
   onClose: () => void;
   defaultBackend: string;
   routing?: RoutingConfig;
+  limits?: LimitsConfig;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secretSlots?: SecretSlot[];
@@ -34,6 +37,23 @@ export interface SettingsDrawerProps {
   saving: boolean;
   onRefreshModels: (backend: string) => void;
   onSaveSettings: (args: SaveSettingsArgs) => Promise<void>;
+}
+
+const IDLE_TIMEOUT_PRESETS: readonly number[] = [60, 90, 180];
+const HARD_TIMEOUT_PRESETS: readonly number[] = [300, 600, 900];
+
+function normalizeRouteTarget(raw: unknown, fallbackBackend: string): RouteTarget {
+  if (raw && typeof raw === 'object') {
+    const rec = raw as { backend?: unknown; model?: unknown };
+    const b = typeof rec.backend === 'string' && rec.backend.trim() ? rec.backend.trim() : fallbackBackend;
+    const m = typeof rec.model === 'string' ? rec.model.trim() : '';
+    return { backend: b, model: b === 'follow_cheap' ? '' : m };
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const b = raw.trim();
+    return { backend: b, model: '' };
+  }
+  return { backend: fallbackBackend, model: '' };
 }
 
 const COMMON_SECRET_PRESETS: readonly ComboboxOption[] = [
@@ -190,6 +210,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     onClose,
     defaultBackend,
     routing,
+    limits,
     backends,
     secrets,
     secretSlots = [],
@@ -209,9 +230,13 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     defaultBackend === 'auto' ? (backends[0]?.name ?? '') : defaultBackend,
   );
   const [enabled, setEnabled] = useState<boolean>(false);
-  const [cheapModel, setCheapModel] = useState<string>('');
-  const [strongModel, setStrongModel] = useState<string>('');
+  const [defaultModel, setDefaultModel] = useState<string>('');
   const [optionDraft, setOptionDraft] = useState<Record<string, unknown>>({});
+
+  const persistedIdleTimeout = limits?.idle_timeout_sec ?? 90;
+  const persistedHardTimeout = limits?.default_timeout_sec ?? 300;
+  const [idleTimeoutDraft, setIdleTimeoutDraft] = useState<string>(String(persistedIdleTimeout));
+  const [hardTimeoutDraft, setHardTimeoutDraft] = useState<string>(String(persistedHardTimeout));
 
   // Multi-slot + custom env secret management (clean minimal row list)
   const [addingSecret, setAddingSecret] = useState<boolean>(false);
@@ -284,11 +309,29 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     ? [
         backend.name,
         backend.enabled ? '1' : '0',
+        backend.default_model ?? '',
         backend.models.cheap,
         backend.models.strong,
         JSON.stringify(backend.mode_options ?? {}),
       ].join('|')
     : '';
+
+  const effectiveRouting: RoutingConfig = useMemo(
+    () => ({
+      cheap: normalizeRouteTarget(routing?.cheap, 'auto'),
+      strong: normalizeRouteTarget(routing?.strong, 'auto'),
+      ro: normalizeRouteTarget(routing?.ro, 'follow_cheap'),
+    }),
+    [routing],
+  );
+
+  useEffect(() => {
+    setIdleTimeoutDraft(String(persistedIdleTimeout));
+  }, [persistedIdleTimeout]);
+
+  useEffect(() => {
+    setHardTimeoutDraft(String(persistedHardTimeout));
+  }, [persistedHardTimeout]);
 
   useEffect(() => {
     optical?.setOverlayOpen(open, 'optical-viewport');
@@ -309,8 +352,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   useEffect(() => {
     if (!backend) return;
     setEnabled(backend.enabled);
-    setCheapModel(backend.models.cheap);
-    setStrongModel(backend.models.strong);
+    setDefaultModel(
+      (backend.default_model || backend.models.cheap || backend.models.strong || '').trim(),
+    );
     const nextDraft: Record<string, unknown> = { ...(backend.mode_options ?? {}) };
     if (activeSchema) {
       for (const spec of activeSchema.options) {
@@ -335,16 +379,39 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   }, [activeBackend, backends]);
 
   useEffect(() => {
-    if (!open || !activeBackend) return;
-    if (modelChoices[activeBackend] !== undefined) return;
-    if (modelsLoading) return;
-    if (autoRequestedBackends.current.has(activeBackend)) return;
-    autoRequestedBackends.current.add(activeBackend);
-    onRefreshModels(activeBackend);
-  }, [open, activeBackend, modelChoices, modelsLoading, onRefreshModels]);
+    if (!open || modelsLoading) return;
+    const needed = new Set<string>();
+    if (activeBackend) needed.add(activeBackend);
+    if (defaultBackend && defaultBackend !== 'auto') needed.add(defaultBackend);
+    for (const entry of [effectiveRouting.cheap, effectiveRouting.strong, effectiveRouting.ro]) {
+      if (entry.backend && entry.backend !== 'auto' && entry.backend !== 'follow_cheap') {
+        needed.add(entry.backend);
+      }
+    }
+    for (const target of needed) {
+      if (
+        backends.some((b) => b.name === target) &&
+        modelChoices[target] === undefined &&
+        !autoRequestedBackends.current.has(target)
+      ) {
+        autoRequestedBackends.current.add(target);
+        onRefreshModels(target);
+        break;
+      }
+    }
+  }, [
+    open,
+    activeBackend,
+    defaultBackend,
+    effectiveRouting,
+    backends,
+    modelChoices,
+    modelsLoading,
+    onRefreshModels,
+  ]);
 
-  const modelComboboxOptions: ComboboxOption[] = useMemo(() => {
-    const raw = modelChoices[activeBackend] ?? [];
+  const buildModelOptions = (backendName: string): ComboboxOption[] => {
+    const raw = modelChoices[backendName] ?? [];
     const seen = new Set<string>();
     const out: ComboboxOption[] = [];
     for (const item of raw) {
@@ -354,7 +421,22 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       }
     }
     return out;
-  }, [activeBackend, modelChoices]);
+  };
+
+  const modelComboboxOptions: ComboboxOption[] = useMemo(
+    () => buildModelOptions(activeBackend),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeBackend, modelChoices],
+  );
+
+  const fallbackBackendName = useMemo(() => {
+    const ready = backends.filter((b) => b.enabled && b.available);
+    if (defaultBackend && defaultBackend !== 'auto') {
+      const match = ready.find((b) => b.name === defaultBackend) ?? backends.find((b) => b.name === defaultBackend);
+      if (match) return match.name;
+    }
+    return ready[0]?.name ?? backends[0]?.name ?? '';
+  }, [backends, defaultBackend]);
 
   const handleOptionChange = (key: string, value: unknown) => {
     setOptionDraft((prev) => ({ ...prev, [key]: value }));
@@ -385,10 +467,63 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     void onSaveSettings({
       backend: backend.name,
       enabled,
-      cheap_model: cheapModel.trim(),
-      strong_model: strongModel.trim(),
+      default_model: defaultModel.trim(),
       ...(Object.keys(modeOptions).length > 0 ? { mode_options: modeOptions } : {}),
     });
+  };
+
+  const handleRouteBackendChange = (slot: 'cheap' | 'strong' | 'ro', nextBackend: string) => {
+    const target = nextBackend.trim() || (slot === 'ro' ? 'follow_cheap' : 'auto');
+    if (
+      target !== 'auto' &&
+      target !== 'follow_cheap' &&
+      modelChoices[target] === undefined &&
+      !autoRequestedBackends.current.has(target)
+    ) {
+      autoRequestedBackends.current.add(target);
+      onRefreshModels(target);
+    }
+    void onSaveSettings({
+      routing: {
+        [slot]: { backend: target, model: '' },
+      },
+    });
+  };
+
+  const handleRouteModelChange = (slot: 'cheap' | 'strong' | 'ro', nextModel: string) => {
+    const cur = effectiveRouting[slot];
+    if (slot === 'ro' && cur.backend === 'follow_cheap') return;
+    void onSaveSettings({
+      routing: {
+        [slot]: { backend: cur.backend, model: nextModel.trim() },
+      },
+    });
+  };
+
+  const commitIdleTimeout = (raw: string) => {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isFinite(parsed)) {
+      setIdleTimeoutDraft(String(persistedIdleTimeout));
+      return;
+    }
+    const clamped = parsed <= 0 ? 0 : Math.max(15, Math.min(600, parsed));
+    setIdleTimeoutDraft(String(clamped));
+    if (clamped !== persistedIdleTimeout) {
+      void onSaveSettings({ limits: { idle_timeout_sec: clamped } });
+    }
+  };
+
+  const commitHardTimeout = (raw: string) => {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isFinite(parsed)) {
+      setHardTimeoutDraft(String(persistedHardTimeout));
+      return;
+    }
+    const clamped = Math.max(30, Math.min(1800, parsed));
+    setHardTimeoutDraft(String(clamped));
+    if (clamped !== persistedHardTimeout) {
+      void onSaveSettings({ limits: { default_timeout_sec: clamped } });
+    }
   };
 
   const handleAddSecretSlot = async () => {
@@ -544,7 +679,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   const defaultBackendOptions: ComboboxOption[] = useMemo(
     () => [
-      { value: 'auto', label: 'auto（自动路由）' },
+      { value: 'auto', label: '自动按优先级' },
       ...backends.map((item) => ({
         value: item.name,
         label: item.enabled && item.available ? item.name : `${item.name}（未启用）`,
@@ -555,7 +690,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   const routingBackendOptions: ComboboxOption[] = useMemo(
     () => [
-      { value: 'auto', label: '跟随默认 (auto)' },
+      { value: 'auto', label: '自动' },
       ...backends.map((item) => ({
         value: item.name,
         label: item.enabled && item.available ? item.name : `${item.name}（未启用）`,
@@ -564,11 +699,13 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     [backends],
   );
 
-  const effectiveRouting: RoutingConfig = {
-    cheap: routing?.cheap || 'auto',
-    strong: routing?.strong || 'auto',
-    ro: routing?.ro || 'auto',
-  };
+  const roRoutingBackendOptions: ComboboxOption[] = useMemo(
+    () => [
+      { value: 'follow_cheap', label: '跟随轻任务' },
+      ...routingBackendOptions,
+    ],
+    [routingBackendOptions],
+  );
 
   const activeEditingSlot = scopedSlots.find((s) => s.id === editingSlotId) ?? null;
   const lastEditingSlotRef = useRef<SecretSlot | null>(null);
@@ -677,32 +814,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
                   <div className="flex items-center gap-3 px-3.5 py-2.5">
                     <div className="w-[72px] shrink-0">
-                      <div className="text-xs font-medium text-ink-primary">Cheap</div>
-                      <div className="text-[10px] text-ink-subtle">轻量任务</div>
+                      <div className="text-xs font-medium text-ink-primary">兜底模型</div>
+                      <div className="text-[10px] text-ink-subtle">留空/降级</div>
                     </div>
                     <OpticalCombobox
-                      value={cheapModel}
-                      onChange={setCheapModel}
+                      value={defaultModel}
+                      onChange={setDefaultModel}
                       options={modelComboboxOptions}
-                      placeholder="选择或输入轻量模型"
-                      ariaLabel="Cheap 模型"
-                      mono
-                      loading={modelsLoading}
-                      onRefresh={() => onRefreshModels(backend.name)}
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-3 px-3.5 py-2.5">
-                    <div className="w-[72px] shrink-0">
-                      <div className="text-xs font-medium text-ink-primary">Strong</div>
-                      <div className="text-[10px] text-ink-subtle">复杂任务</div>
-                    </div>
-                    <OpticalCombobox
-                      value={strongModel}
-                      onChange={setStrongModel}
-                      options={modelComboboxOptions}
-                      placeholder="选择或输入强力模型"
-                      ariaLabel="Strong 模型"
+                      placeholder="可选，路由未指定模型或降级时使用"
+                      ariaLabel="后端兜底模型"
                       mono
                       loading={modelsLoading}
                       onRefresh={() => onRefreshModels(backend.name)}
@@ -996,58 +1116,171 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             ) : null}
           </SectionBlock>
 
-          {/* 02 // Default Routing & 4D Optical Appearance */}
-          <SectionBlock eyebrow="02 / 默认路由与外观">
+          {/* 02 // Task Routing Table & Dual-Clock Watchdog */}
+          <SectionBlock eyebrow="02 / 任务路由与超时">
+            {(
+              [
+                { slot: 'cheap', label: '轻任务', sub: '日常/批量' },
+                { slot: 'strong', label: '重任务', sub: '复杂架构' },
+                { slot: 'ro', label: '只读调研', sub: '读码检索' },
+              ] as const
+            ).map(({ slot, label, sub }) => {
+              const entry = effectiveRouting[slot];
+              const isFollowCheap = slot === 'ro' && entry.backend === 'follow_cheap';
+              const modelTargetBackend =
+                entry.backend !== 'auto' && entry.backend !== 'follow_cheap'
+                  ? entry.backend
+                  : fallbackBackendName;
+              const slotModelOptions = modelTargetBackend ? buildModelOptions(modelTargetBackend) : [];
+              return (
+                <div key={slot} className="px-3.5 py-2.5 space-y-2">
+                  <div className="flex items-center gap-3">
+                    <div className="w-[72px] shrink-0">
+                      <div className="text-xs font-medium text-ink-primary">{label}</div>
+                      <div className="text-[10px] text-ink-subtle">{sub}</div>
+                    </div>
+                    <OpticalCombobox
+                      value={entry.backend}
+                      onChange={(value) => handleRouteBackendChange(slot, value)}
+                      options={slot === 'ro' ? roRoutingBackendOptions : routingBackendOptions}
+                      ariaLabel={`${label}路由后端`}
+                    />
+                  </div>
+                  <OpticalCollapse open={!isFollowCheap} allowOverflowWhenSettled>
+                    <div className="flex items-center gap-3 pt-0.5">
+                      <div className="w-[72px] shrink-0 text-[10px] text-ink-subtle pl-0.5">
+                        指定模型
+                      </div>
+                      <OpticalCombobox
+                        value={entry.model}
+                        onChange={(value) => handleRouteModelChange(slot, value)}
+                        options={slotModelOptions}
+                        placeholder={
+                          modelTargetBackend
+                            ? `跟随 ${modelTargetBackend} 兜底模型`
+                            : '选择或输入模型（留空走兜底）'
+                        }
+                        ariaLabel={`${label}路由模型`}
+                        mono
+                        loading={modelsLoading}
+                        onRefresh={
+                          modelTargetBackend ? () => onRefreshModels(modelTargetBackend) : undefined
+                        }
+                      />
+                    </div>
+                  </OpticalCollapse>
+                </div>
+              );
+            })}
+
             <div className="flex items-center gap-3 px-3.5 py-2.5">
-              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
-                默认后端
+              <div className="w-[72px] shrink-0">
+                <div className="text-xs font-medium text-ink-primary">默认兜底</div>
+                <div className="text-[10px] text-ink-subtle">自动/降级</div>
               </div>
               <OpticalCombobox
                 value={defaultBackend}
                 onChange={(value) => void onSaveSettings({ default_backend: value })}
                 options={defaultBackendOptions}
-                ariaLabel="默认后端"
+                ariaLabel="默认兜底后端"
               />
             </div>
-            <div className="flex items-center gap-3 px-3.5 py-2.5">
-              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
-                轻任务
+
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-ink-primary">静音超时</div>
+                <div className="text-[10px] text-ink-subtle truncate">无输出卡死自动回收</div>
               </div>
-              <OpticalCombobox
-                value={effectiveRouting.cheap}
-                onChange={(value) =>
-                  void onSaveSettings({ routing: { ...effectiveRouting, cheap: value } })
-                }
-                options={routingBackendOptions}
-                ariaLabel="轻任务路由后端"
-              />
-            </div>
-            <div className="flex items-center gap-3 px-3.5 py-2.5">
-              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
-                重任务
+              <div className="flex items-center gap-1 shrink-0">
+                {IDLE_TIMEOUT_PRESETS.map((sec) => {
+                  const active = persistedIdleTimeout === sec;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setIdleTimeoutDraft(String(sec));
+                        if (!active) void onSaveSettings({ limits: { idle_timeout_sec: sec } });
+                      }}
+                      className={`${
+                        active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
+                      } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
+                    >
+                      {sec}s
+                    </button>
+                  );
+                })}
+                <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
+                  <input
+                    type="number"
+                    min={0}
+                    max={600}
+                    value={idleTimeoutDraft}
+                    onChange={(e) => setIdleTimeoutDraft(e.target.value)}
+                    onBlur={() => commitIdleTimeout(idleTimeoutDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    aria-label="静音超时秒数"
+                    className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
+                  />
+                </div>
+                <span className="text-[10px] font-mono text-ink-subtle">s</span>
               </div>
-              <OpticalCombobox
-                value={effectiveRouting.strong}
-                onChange={(value) =>
-                  void onSaveSettings({ routing: { ...effectiveRouting, strong: value } })
-                }
-                options={routingBackendOptions}
-                ariaLabel="重任务路由后端"
-              />
             </div>
-            <div className="flex items-center gap-3 px-3.5 py-2.5">
-              <div className="w-[72px] shrink-0 text-xs font-medium text-ink-primary">
-                只读调研
+
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-ink-primary">总时长上限</div>
+                <div className="text-[10px] text-ink-subtle truncate">单任务最长运行上限</div>
               </div>
-              <OpticalCombobox
-                value={effectiveRouting.ro}
-                onChange={(value) =>
-                  void onSaveSettings({ routing: { ...effectiveRouting, ro: value } })
-                }
-                options={routingBackendOptions}
-                ariaLabel="只读调研路由后端"
-              />
+              <div className="flex items-center gap-1 shrink-0">
+                {HARD_TIMEOUT_PRESETS.map((sec) => {
+                  const active = persistedHardTimeout === sec;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setHardTimeoutDraft(String(sec));
+                        if (!active) void onSaveSettings({ limits: { default_timeout_sec: sec } });
+                      }}
+                      className={`${
+                        active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
+                      } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
+                    >
+                      {sec}s
+                    </button>
+                  );
+                })}
+                <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
+                  <input
+                    type="number"
+                    min={30}
+                    max={1800}
+                    value={hardTimeoutDraft}
+                    onChange={(e) => setHardTimeoutDraft(e.target.value)}
+                    onBlur={() => commitHardTimeout(hardTimeoutDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    aria-label="总时长上限秒数"
+                    className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
+                  />
+                </div>
+                <span className="text-[10px] font-mono text-ink-subtle">s</span>
+              </div>
             </div>
+          </SectionBlock>
+
+          {/* 03 // 4D Optical Appearance */}
+          <SectionBlock eyebrow="03 / 外观">
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
               <div className="shrink-0 text-xs font-medium text-ink-primary whitespace-nowrap">主题色板</div>
               <OpticalSegmentedControl
