@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.0 核心模块、MCP 服务、CLI 与单文件 UI 面板已实现（21/21 单元测试通过）；待 Antigravity 宿主联调与 `dsh` CLI 实测。
+> **当前状态**：v1.0 端到端闭环与 Optical Lens SSOT 面板样板已上线（25/25 单元测试与 `tsc`/Vite 单文件构建全通过）。
 
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
@@ -19,9 +19,10 @@
 
 ## 3. 快速开始
 
-### 本地自检与自动化测试
+### 本地自检与前端单文件构建（仅开发期）
 ```powershell
-# Windows
+# Windows：重新编译单文件 ui/panel.html（用户运行时零构建）
+Set-Location ui-src; npm run build; Set-Location ..
 .\bin\turnoutctl.cmd doctor
 python -m unittest discover -s tests -v
 ```
@@ -64,9 +65,10 @@ agy-turnout/
 ├── bin/
 │   ├── turnoutctl             # POSIX 入口
 │   └── turnoutctl.cmd         # Windows 包装脚本
-├── ui/panel.html              # 单文件 SEP-1865 MCP App 监控与控制面板
+├── ui/panel.html              # 单文件离线 SEP-1865 MCP App 监控与控制面板
+├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码
 ├── server/                    # config / adapters / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 6 组 unittest 自动化测试（21 用例）
+├── tests/                     # 7 组 unittest 自动化测试（25 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── README.md
 └── AGENTS.md

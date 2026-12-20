@@ -10,7 +10,7 @@
 ## 2. 技术栈与依赖锁定
 - **插件宿主**：Google Antigravity（Desktop App 与 CLI，插件规范 v1，MCP Apps / SEP-1865）。
 - **服务与控制核心**：Python 3.10+ 标准库，运行时零第三方依赖。
-- **UI 交互面板**：单文件 `ui/panel.html`（用户运行时零构建、零外部网络请求）；是否引入开发期预打包 `@modelcontextprotocol/ext-apps` 属于开工前待决项，详见 `docs/PROGRESS.md`。
+- **UI 交互面板**：单文件 `ui/panel.html`（用户运行时零构建、零外部网络请求）；开发期源码位于 `ui-src/`（React 19 + Tailwind v4 + `@modelcontextprotocol/ext-apps` + `vite-plugin-singlefile`，100% 收敛 Vercel × Optical Lens SSOT 核心，编译产物直接输出到 `ui/panel.html`）。
 - **持久化与运行期状态**：外置于 `${PLUGIN_DATA}`（`config.json`、`jobs/`、`logs/`、`snapshots/`），严禁将用户配置、凭据或任务状态写入代码仓库或插件静态目录（注：动态规则同步机制待 PoC 验证）。
 - **依赖红线**：未经用户确认，严禁擅自引入运行时第三方 Python/Node 包、升级主版本或更换核心框架。
 
@@ -19,7 +19,8 @@
 agy-turnout/
 ├── plugin.json / mcp_config.json   # 插件清单与 MCP 注册（后续创建）
 ├── rules/ / skills/                # 极短常驻规则与按需 Skill（后续创建）
-├── ui/                             # 仅负责面板渲染与 App 工具调用，禁止直连存储
+├── ui/                             # 编译产出的单文件离线面板 panel.html（运行时零依赖）
+├── ui-src/                         # 开发期 React + Optical Lens SSOT 源码（node_modules 忽略）
 ├── bin/                            # turnoutctl 命令行包装入口（后续创建）
 ├── server/                         # MCP 服务、CLI 共享核心、配置、适配器、任务与快照
 ├── tests/                          # 协议、预算、适配器、任务与快照自动化测试
