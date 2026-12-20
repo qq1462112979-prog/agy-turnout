@@ -1099,46 +1099,21 @@
   .optical-table tbody td { transition: opacity 0.2s ease; }
   .optical-table tbody tr { transition: background-color 0.2s ease; }
 
-  /* Luminance-Step List & Card Focus (Zero Text Blur — preserves crisp scannability) */
+  /* Uniform Single-Step Telemetry Focus List (mirrors 05 // HIGH-DENSITY TELEMETRY TABLE)
+     - Resting: selected row gets hover tonal lift (`--opt-surface-hover`) & opacity 1; others dim to 0.36.
+     - Hovering any non-selected row: BOTH selected row AND hovered row stay focused; all other rows dim to 0.36.
+     - Zero text blur, zero left bar, never stacked with `.optical-prism` in the same list container. */
   .optical-luma-item {
-    position: relative;
-    opacity: 1;
-    transition:
-      background-color 0.2s var(--opt-ease),
-      opacity 0.22s var(--opt-ease);
+    transition: background-color 0.2s ease;
   }
-  .optical-luma-item::before {
-    content: "";
-    position: absolute;
-    left: 4px;
-    top: 10px;
-    bottom: 10px;
-    width: 2px;
-    border-radius: 9999px;
-    background: var(--opt-text-primary);
-    opacity: 0;
-    transform: scaleY(0.4);
-    pointer-events: none;
-    transition:
-      opacity 0.22s var(--opt-ease),
-      transform 0.22s var(--opt-ease);
+  .optical-luma-item > * {
+    transition: opacity 0.2s ease;
   }
   .optical-luma-item[data-selected="true"] {
-    background-color: var(--opt-surface-2);
-    opacity: 1;
+    background-color: var(--opt-surface-hover);
   }
-  .optical-luma-item[data-selected="true"]::before {
-    opacity: 0.92;
-    transform: scaleY(1);
-  }
-  .optical-luma-list:has(.optical-luma-item[data-selected="true"]) .optical-luma-item[data-selected="false"] {
-    opacity: 0.62;
-  }
-  .optical-luma-cards > [data-focused] {
-    transition: opacity 0.24s var(--opt-ease), background-color 0.2s var(--opt-ease);
-  }
-  .optical-luma-cards[data-has-expanded="true"] > [data-focused="false"] {
-    opacity: 0.64;
+  .optical-luma-list:has(.optical-luma-item[data-selected="true"]) .optical-luma-item:not([data-selected="true"]) > * {
+    opacity: 0.36;
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -1147,17 +1122,14 @@
     }
     .optical-table:has(tbody tr:hover) tbody tr:not(:hover) td { opacity: 0.36; }
     .optical-table tbody tr:hover { background-color: var(--opt-surface-hover); }
-    .optical-luma-list:has(.optical-luma-item:hover) .optical-luma-item:not(:hover):not([data-selected="true"]) {
-      opacity: 0.42;
+    .optical-luma-list:has(.optical-luma-item:hover) .optical-luma-item:not(:hover):not([data-selected="true"]) > * {
+      opacity: 0.36;
     }
     .optical-luma-item:hover {
-      opacity: 1;
       background-color: var(--opt-surface-hover);
     }
-    .optical-luma-item[data-selected="true"]:hover {
-      background-color: var(--opt-surface-2);
-    }
-    .optical-luma-cards[data-has-expanded="true"] > [data-focused="false"]:hover {
+    .optical-luma-item:hover > *,
+    .optical-luma-item[data-selected="true"] > * {
       opacity: 1;
     }
   }

@@ -195,10 +195,7 @@ export function JobListPanel({
   /* Accordion mode (Minimal / Side-pane daily mode) */
   if (mode === 'accordion') {
     return (
-      <div
-        className="optical-luma-cards space-y-2.5"
-        data-has-expanded={expandedJobId ? 'true' : 'false'}
-      >
+      <div className="space-y-2.5">
         {jobs.map((job) => {
           const meta = getStatusMeta(job.status);
           const isExpanded = expandedJobId === job.job_id;
@@ -209,7 +206,6 @@ export function JobListPanel({
           return (
             <div
               key={job.job_id}
-              data-focused={isExpanded || isActiveRun ? 'true' : 'false'}
               className={`optical-prism prism-hover rounded-opt-lg transition-colors duration-200 ${
                 isExpanded || isActiveRun ? 'bg-surface-1 prism-active' : 'bg-surface-1'
               }`}
@@ -326,7 +322,7 @@ export function JobListPanel({
   /* Compact mode (Monitor mode): stepped card list rendered BELOW live inspector */
   return (
     <div className="space-y-2.5">
-      <div className="optical-luma-list rounded-opt-lg bg-surface-1 overflow-hidden divide-y divide-divider">
+      <div className="optical-luma-list border-t border-b border-divider divide-y divide-divider">
         {jobs.map((job) => {
           const meta = getStatusMeta(job.status);
           const isSelected = selectedJobId === job.job_id;
@@ -348,7 +344,7 @@ export function JobListPanel({
                   onSelect(job.job_id);
                 }
               }}
-              className="optical-luma-item relative cursor-pointer pl-4 pr-3.5 py-2.5 space-y-1.5"
+              className="optical-luma-item cursor-pointer px-3 py-2.5 space-y-1.5"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">

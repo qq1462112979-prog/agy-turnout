@@ -314,6 +314,7 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
         "backends": summary["backends"],
         "secrets": summary.get("secrets", {}),
         "secret_slots": summary.get("secret_slots", []),
+        "supports_secret_slots": True,
         "adapter_schemas": get_adapter_ui_schemas(),
         "secret_specs": get_secret_specs(),
         "jobs": jobs,

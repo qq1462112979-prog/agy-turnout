@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { turnoutApi, TurnoutApiError } from './api';
 import { ConflictDialog, type ConflictDialogState } from './components/ConflictDialog';
+import { InlineJobCard } from './components/InlineJobCard';
 import { JobListPanel } from './components/JobListPanel';
 import { LogDiffViewer, type ViewerTab } from './components/LogDiffViewer';
 import { SettingsDrawer } from './components/SettingsDrawer';
@@ -91,6 +92,8 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
+  const [inlineJobId, setInlineJobId] = useState<string | null>(null);
+  const [inlineExpandedToFull, setInlineExpandedToFull] = useState(false);
   const [visibleJobCount, setVisibleJobCount] = useState(PAGE_STEP);
   const [viewerTab, setViewerTab] = useState<ViewerTab>('summary');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -112,11 +115,13 @@ export function App() {
   const toastHostRef = useRef<HTMLDivElement | null>(null);
   const toastCtrlRef = useRef<OpticalToastController | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  const inlineJobIdRef = useRef<string | null>(null);
   const userTouchedThemeRef = useRef(false);
   const knownJobIdsRef = useRef<Set<string>>(new Set());
   const logsByJobRef = useRef(logsByJob);
 
   selectedIdRef.current = selectedJobId;
+  inlineJobIdRef.current = inlineJobId;
   logsByJobRef.current = logsByJob;
 
   useEffect(() => {
@@ -158,8 +163,11 @@ export function App() {
             : undefined;
         knownJobIdsRef.current = new Set(next.jobs.map((j) => j.job_id));
 
+        const lockedInlineId = inlineJobIdRef.current;
         setState(next);
-        if (freshRunning) {
+        if (lockedInlineId) {
+          setSelectedJobId(lockedInlineId);
+        } else if (freshRunning) {
           setSelectedJobId(freshRunning.job_id);
           setExpandedJobId(freshRunning.job_id);
         } else if (!targetId && next.selected?.job_id) {
@@ -191,7 +199,22 @@ export function App() {
             updateConfig({ theme: theme === 'light' ? 'white' : 'oled' });
           }
         },
-        onToolResult: () => {
+        onToolInput: (args) => {
+          if (typeof args.job_id === 'string' && args.job_id.trim()) {
+            const jid = args.job_id.trim();
+            setInlineJobId(jid);
+            setSelectedJobId(jid);
+            void refreshState(jid, true);
+          }
+        },
+        onToolResult: (structured) => {
+          if (typeof structured.job_id === 'string' && structured.job_id.trim()) {
+            const jid = structured.job_id.trim();
+            setInlineJobId(jid);
+            setSelectedJobId(jid);
+            void refreshState(jid, true);
+            return;
+          }
           void refreshState(undefined, true);
         },
       });
@@ -541,6 +564,55 @@ export function App() {
     [state?.jobs, visibleJobCount],
   );
 
+  const inlineJob = useMemo(() => {
+    if (!inlineJobId || !state) return null;
+    if (state.selected && state.selected.job_id === inlineJobId) {
+      return state.selected;
+    }
+    return state.jobs.find((j) => j.job_id === inlineJobId) ?? null;
+  }, [inlineJobId, state]);
+
+  if (inlineJobId && !inlineExpandedToFull) {
+    return (
+      <div className="bg-canvas text-ink-primary">
+        <div id="optical-viewport" className="p-2">
+          <InlineJobCard
+            job={inlineJob}
+            loading={loading}
+            activeTab={viewerTab}
+            onTabChange={handleTabChange}
+            logText={inlineJob ? (logsByJob[inlineJob.job_id]?.text ?? '') : ''}
+            logLoading={Boolean(inlineJob && logLoadingId === inlineJob.job_id)}
+            diffData={inlineJob ? (diffsByJob[inlineJob.job_id] ?? null) : null}
+            diffLoading={Boolean(inlineJob && diffLoadingId === inlineJob.job_id)}
+            onRefreshLogs={() => {
+              if (inlineJob) void loadLogs(inlineJob.job_id, false);
+            }}
+            onRefreshDiff={() => {
+              if (inlineJob) void loadDiff(inlineJob.job_id);
+            }}
+            onToast={pushToast}
+            busy={Boolean(inlineJob && busyJobId === inlineJob.job_id)}
+            onStop={(id) => void handleStopJob(id)}
+            onApply={(id) => void handleApplyJob(id, false)}
+            onUndo={(id) => void handleUndoJob(id, false)}
+            onDiscard={(id) => void handleDiscardJob(id)}
+            onOpenFullPanel={() => setInlineExpandedToFull(true)}
+          />
+        </div>
+
+        <ConflictDialog
+          dialog={conflictDialog}
+          busy={conflictBusy}
+          onCancel={() => setConflictDialog(null)}
+          onConfirmForce={() => void handleConfirmForce()}
+        />
+
+        <div ref={toastHostRef} className="optical-toast-stack" />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-canvas text-ink-primary">
       <div id="optical-viewport" className="min-h-screen flex flex-col">
@@ -839,6 +911,7 @@ export function App() {
         backends={state?.backends ?? []}
         secrets={state?.secrets ?? {}}
         secretSlots={state?.secret_slots ?? []}
+        supportsSecretSlots={state?.supports_secret_slots === true}
         adapterSchemas={state?.adapter_schemas ?? {}}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}

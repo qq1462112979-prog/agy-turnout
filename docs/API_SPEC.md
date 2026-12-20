@@ -115,7 +115,7 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?` | 返回当前模式开关、后端状态、声明式 `adapter_schemas` / `secret_specs` / `secret_slots`（零回显多槽位元数据）、任务列表及选中任务元数据。 |
+| `turnout_ui_state` | `job_id?` | 返回当前模式开关、后端状态、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、任务列表及选中任务元数据；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片。 |
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
@@ -124,7 +124,7 @@
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并由独立模块 `server/secrets.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
 
 ---
 

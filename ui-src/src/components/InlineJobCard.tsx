@@ -1,0 +1,187 @@
+import { LogDiffViewer, type ViewerTab } from './LogDiffViewer';
+import type { DiffResponse, JobRecord } from '../types';
+import {
+  formatDuration,
+  formatFullTimestamp,
+  formatShortId,
+  formatTimestamp,
+  formatTokens,
+  getStatusMeta,
+} from '../utils/format';
+
+export interface InlineJobCardProps {
+  job: JobRecord | null;
+  loading: boolean;
+  activeTab: ViewerTab;
+  onTabChange: (tab: ViewerTab) => void;
+  logText: string;
+  logLoading: boolean;
+  diffData: DiffResponse | null;
+  diffLoading: boolean;
+  onRefreshLogs: () => void;
+  onRefreshDiff: () => void;
+  onToast: (type: 'info' | 'success' | 'warning' | 'error', title: string, desc?: string) => void;
+  busy: boolean;
+  onStop: (jobId: string) => void;
+  onApply: (jobId: string) => void;
+  onUndo: (jobId: string) => void;
+  onDiscard: (jobId: string) => void;
+  onOpenFullPanel?: () => void;
+}
+
+function getTotalTokens(job: JobRecord): number | null {
+  const usage = job.usage;
+  if (!usage) return null;
+  if (typeof usage.total_tokens === 'number') return usage.total_tokens;
+  return (
+    (usage.input_tokens ?? 0) +
+    (usage.output_tokens ?? 0) +
+    (usage.reasoning_tokens ?? 0) +
+    (usage.cache_read_tokens ?? 0)
+  );
+}
+
+function formatJobDuration(job: JobRecord): string {
+  return job.duration_ms != null ? formatDuration(job.duration_ms) : '—';
+}
+
+function formatJobTokens(job: JobRecord): string {
+  const total = getTotalTokens(job);
+  return total != null ? formatTokens(total) : '—';
+}
+
+export function InlineJobCard({
+  job,
+  loading,
+  activeTab,
+  onTabChange,
+  logText,
+  logLoading,
+  diffData,
+  diffLoading,
+  onRefreshLogs,
+  onRefreshDiff,
+  onToast,
+  busy,
+  onStop,
+  onApply,
+  onUndo,
+  onDiscard,
+  onOpenFullPanel,
+}: InlineJobCardProps) {
+  if (!job) {
+    if (loading) {
+      return (
+        <div
+          className="rounded-opt-lg bg-surface-1 p-3.5 space-y-2"
+          aria-busy="true"
+          aria-label="正在加载委派任务详情"
+        >
+          <div className="optical-shimmer h-3.5 w-1/2 rounded-opt-sm" />
+          <div className="optical-shimmer h-3 w-3/4 rounded-opt-sm" />
+        </div>
+      );
+    }
+    return (
+      <div className="rounded-opt-lg bg-surface-1 p-3.5 flex items-center justify-between gap-2 text-xs text-ink-muted">
+        <span className="min-w-0 truncate">未找到该委派任务记录</span>
+        {onOpenFullPanel ? (
+          <button
+            type="button"
+            onClick={onOpenFullPanel}
+            className="optical-btn-tonal rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+          >
+            打开总览
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+
+  const meta = getStatusMeta(job.status);
+  const isActiveRun = job.status === 'running' || job.status === 'queued';
+  const changedCount = job.changed_files?.length ?? 0;
+  const ts = job.finished_at ?? job.created_at;
+  const tsShort = formatTimestamp(ts);
+  const tsFull = formatFullTimestamp(ts);
+  const headline = (job.prompt_preview || job.prompt || '').replace(/\s+/g, ' ').trim();
+
+  return (
+    <section
+      className={`optical-prism prism-hover rounded-opt-lg bg-surface-1 overflow-hidden ${
+        isActiveRun ? 'prism-active' : ''
+      }`}
+    >
+      <header className="px-3.5 py-2.5 border-b border-divider space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
+                isActiveRun ? 'animate-pulse' : ''
+              }`}
+              aria-hidden="true"
+            />
+            <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
+              {meta.label}
+            </span>
+            <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary whitespace-nowrap">
+              {job.backend}
+            </span>
+            {tsShort ? (
+              <span
+                className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
+                title={tsFull}
+              >
+                {tsShort}
+              </span>
+            ) : null}
+            <span className="font-mono text-[10px] text-ink-subtle optical-tabular truncate">
+              #{formatShortId(job.job_id)}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
+              {formatJobDuration(job)} · {formatJobTokens(job)}
+              {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
+            </span>
+            {onOpenFullPanel ? (
+              <button
+                type="button"
+                onClick={onOpenFullPanel}
+                className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] text-ink-muted whitespace-nowrap cursor-pointer"
+              >
+                全部任务
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {headline ? (
+          <div className="text-[11px] text-ink-secondary truncate" title={headline}>
+            {headline}
+          </div>
+        ) : null}
+      </header>
+
+      <LogDiffViewer
+        embedded
+        job={job}
+        activeTab={activeTab}
+        onTabChange={onTabChange}
+        logText={logText}
+        logLoading={logLoading}
+        diffData={diffData}
+        diffLoading={diffLoading}
+        onRefreshLogs={onRefreshLogs}
+        onRefreshDiff={onRefreshDiff}
+        onToast={onToast}
+        busy={busy}
+        onStop={onStop}
+        onApply={onApply}
+        onUndo={onUndo}
+        onDiscard={onDiscard}
+      />
+    </section>
+  );
+}

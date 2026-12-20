@@ -236,20 +236,12 @@ class DshAdapter(BackendAdapter):
         data_dir: Path | None = None,
         job_id: str | None = None,
     ) -> CommandPlan:
-        # Verified against `@deepseek-ai/dsh@0.3.0-rc.4 --profile headless --help`.
+        # Verified against `@deepseek-ai/dsh@0.3.0-rc.4 --help`:
+        # Launcher flags (`--profile`, `--patch`) MUST precede app flags (`--json`, `--permission-mode`, ...),
+        # otherwise dsh forwards `--patch` into the headless app which rejects it as unknown option.
         profile = str(bcfg.get("profile", "headless")).strip() or "headless"
-        argv = [exe, "--profile", profile, "--json"]
+        argv = [exe, "--profile", profile]
         cleanup_files: list[str] = []
-
-        if profile == "headless":
-            perm_mode = "read-only" if mode == "ro" else str(bcfg.get("permission_mode", "workspace-write")).strip()
-            if perm_mode:
-                argv.extend(["--permission-mode", perm_mode])
-            approval = str(bcfg.get("approval_policy", "")).strip()
-            if approval in ("ask", "never"):
-                argv.extend(["--approval-policy", approval])
-            if session_id:
-                argv.extend(["--session-id", session_id])
 
         if model:
             configured_provider = str(bcfg.get("provider", _DEFAULT_DSH_PROVIDER)).strip() or _DEFAULT_DSH_PROVIDER
@@ -262,6 +254,18 @@ class DshAdapter(BackendAdapter):
         patch_path = str(bcfg.get("patch_path", "")).strip()
         if patch_path:
             argv.extend(["--patch", patch_path])
+
+        argv.append("--json")
+
+        if profile == "headless":
+            perm_mode = "read-only" if mode == "ro" else str(bcfg.get("permission_mode", "workspace-write")).strip()
+            if perm_mode:
+                argv.extend(["--permission-mode", perm_mode])
+            approval = str(bcfg.get("approval_policy", "")).strip()
+            if approval in ("ask", "never"):
+                argv.extend(["--approval-policy", approval])
+            if session_id:
+                argv.extend(["--session-id", session_id])
 
         argv.extend(extra_args)
         # Pass prompt via stdin (`-`) to avoid Windows `.cmd` escaping issues and argv length limits.

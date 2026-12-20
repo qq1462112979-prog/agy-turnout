@@ -25,6 +25,7 @@ export interface SettingsDrawerProps {
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secretSlots?: SecretSlot[];
+  supportsSecretSlots?: boolean;
   adapterSchemas?: Record<string, AdapterUiSchema>;
   modelChoices: Record<string, string[]>;
   modelsLoading: boolean;
@@ -33,13 +34,13 @@ export interface SettingsDrawerProps {
   onSaveSettings: (args: SaveSettingsArgs) => Promise<void>;
 }
 
-const COMMON_SECRET_KEYS: readonly string[] = [
-  'DEEPSEEK_API_KEY',
-  'OPENCODE_API_KEY',
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'OPENROUTER_API_KEY',
-  'GEMINI_API_KEY',
+const COMMON_SECRET_PRESETS: readonly ComboboxOption[] = [
+  { value: 'DEEPSEEK_API_KEY', label: 'DeepSeek · DEEPSEEK_API_KEY' },
+  { value: 'OPENCODE_API_KEY', label: 'OpenCode · OPENCODE_API_KEY' },
+  { value: 'OPENAI_API_KEY', label: 'OpenAI · OPENAI_API_KEY' },
+  { value: 'ANTHROPIC_API_KEY', label: 'Anthropic · ANTHROPIC_API_KEY' },
+  { value: 'OPENROUTER_API_KEY', label: 'OpenRouter · OPENROUTER_API_KEY' },
+  { value: 'GEMINI_API_KEY', label: 'Gemini · GEMINI_API_KEY' },
 ];
 
 const THEME_OPTIONS: readonly { value: OpticalTheme; label: string }[] = [
@@ -189,6 +190,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     backends,
     secrets,
     secretSlots = [],
+    supportsSecretSlots = false,
     adapterSchemas,
     modelChoices,
     modelsLoading,
@@ -241,33 +243,39 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     );
   }, [backend, secretSlots]);
 
-  const unconfiguredSpecs: SecretSpec[] = useMemo(() => {
-    const configuredKeys = new Set(scopedSlots.map((s) => s.env_key));
-    return backendSecrets.filter((spec) => !configuredKeys.has(spec.key));
-  }, [backendSecrets, scopedSlots]);
-
   const secretKeyOptions: ComboboxOption[] = useMemo(() => {
-    const ordered: string[] = [];
+    const out: ComboboxOption[] = [];
     const seen = new Set<string>();
-    const pushKey = (k: string) => {
-      if (!seen.has(k)) {
-        seen.add(k);
-        ordered.push(k);
+    const pushOpt = (value: string, label: string) => {
+      if (!seen.has(value)) {
+        seen.add(value);
+        out.push({ value, label });
       }
     };
-    backendSecrets.forEach((s) => pushKey(s.key));
-    scopedSlots.forEach((s) => pushKey(s.env_key));
-    COMMON_SECRET_KEYS.forEach(pushKey);
-    return ordered.map((k) => ({ value: k, label: k }));
+    backendSecrets.forEach((s) => pushOpt(s.key, `${s.label} · ${s.key}`));
+    scopedSlots.forEach((s) => pushOpt(s.env_key, s.env_key));
+    COMMON_SECRET_PRESETS.forEach((p) => pushOpt(p.value, p.label));
+    return out;
   }, [backendSecrets, scopedSlots]);
 
-  const slotCountByKey = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const s of scopedSlots) {
-      counts[s.env_key] = (counts[s.env_key] ?? 0) + 1;
-    }
-    return counts;
-  }, [scopedSlots]);
+  const missingRequiredSpec = useMemo(() => {
+    const activeSlotKeys = new Set(scopedSlots.filter((s) => s.active).map((s) => s.env_key));
+    return (
+      backendSecrets.find(
+        (spec) =>
+          spec.required_for_headless &&
+          !activeSlotKeys.has(spec.key) &&
+          !secrets[spec.key]?.configured,
+      ) ?? null
+    );
+  }, [backendSecrets, scopedSlots, secrets]);
+
+  const osEnvDetectedKeys = useMemo(() => {
+    const vaultKeys = new Set(scopedSlots.map((s) => s.env_key));
+    return backendSecrets
+      .filter((spec) => !vaultKeys.has(spec.key) && secrets[spec.key]?.source === 'env')
+      .map((spec) => spec.key);
+  }, [backendSecrets, scopedSlots, secrets]);
 
   const backendKey = backend
     ? [
@@ -683,271 +691,274 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
                   {(activeSchema?.options ?? []).map((spec) => renderSchemaOption(spec))}
 
-                  {/* Minimal Current-Backend Secret List (multi-slot relay + custom env keys) */}
+                  {/* Rewritten Local Secret Vault UI: zero duplicate placeholder rows, multi-slot relay + custom env keys */}
                   <div className="px-3.5 py-3">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-ink-primary">本地密钥</span>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => {
-                          if (!addingSecret) {
-                            setNewSecretKey(
-                              unconfiguredSpecs[0]?.key ?? backendSecrets[0]?.key ?? 'OPENAI_API_KEY',
-                            );
-                            setNewSecretLabel('');
-                            setNewSecretValue('');
-                            setEditingSlotId(null);
-                          }
-                          setAddingSecret((prev) => !prev);
-                        }}
-                        className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                      >
-                        {addingSecret ? '收起' : '+ 添加密钥'}
-                      </button>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-xs font-medium text-ink-primary whitespace-nowrap">
+                          本地密钥
+                        </span>
+                        {supportsSecretSlots && scopedSlots.length > 0 ? (
+                          <span className="text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
+                            已存 {scopedSlots.length} 把
+                          </span>
+                        ) : null}
+                      </div>
+                      {supportsSecretSlots ? (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => {
+                            if (!addingSecret) {
+                              setNewSecretKey(
+                                missingRequiredSpec?.key ?? backendSecrets[0]?.key ?? 'OPENAI_API_KEY',
+                              );
+                              setNewSecretLabel('');
+                              setNewSecretValue('');
+                              setEditingSlotId(null);
+                            }
+                            setAddingSecret((prev) => !prev);
+                          }}
+                          className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                        >
+                          {addingSecret ? '收起' : '+ 添加密钥'}
+                        </button>
+                      ) : null}
                     </div>
 
-                    {/* Smooth collapsible Add Secret form (spacing inside so closing never jumps) */}
-                    <OpticalCollapse open={addingSecret} allowOverflowWhenSettled>
-                      <div className="pt-2.5">
-                        <div className="rounded-opt-md bg-surface-2 p-2.5 space-y-2">
-                          <div className="flex items-center gap-2">
-                            <OpticalCombobox
-                              value={newSecretKey}
-                              onChange={(v) => setNewSecretKey(v.toUpperCase())}
-                              options={secretKeyOptions}
-                              placeholder="环境变量名（如 OPENAI_API_KEY）"
-                              ariaLabel="凭据环境变量名"
-                              mono
-                            />
-                            <div className="optical-prism prism-focus-within rounded-opt-md w-[88px] shrink-0">
-                              <input
-                                type="text"
-                                value={newSecretLabel}
-                                onChange={(e) => setNewSecretLabel(e.target.value)}
-                                placeholder="备注(选填)"
-                                aria-label="密钥备注"
-                                maxLength={24}
-                                className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
-                              />
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
-                              <input
-                                type="password"
-                                value={newSecretValue}
-                                onChange={(e) => setNewSecretValue(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && newSecretKey.trim() && newSecretValue.trim()) {
-                                    e.preventDefault();
-                                    void handleAddSecretSlot();
-                                  }
-                                }}
-                                placeholder="粘贴 API Key（仅存本机，不回显）"
-                                aria-label="粘贴 API Key"
-                                autoComplete="off"
-                                spellCheck={false}
-                                className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
-                              />
-                            </div>
-                            <button
-                              type="button"
-                              disabled={
-                                saving ||
-                                busySecretId === '__add__' ||
-                                !newSecretKey.trim() ||
-                                !newSecretValue.trim()
-                              }
-                              onClick={() => void handleAddSecretSlot()}
-                              className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                            >
-                              {busySecretId === '__add__' ? '写入中…' : '添加'}
-                            </button>
-                          </div>
+                    {!supportsSecretSlots ? (
+                      <div className="mt-2 space-y-1.5">
+                        <div className="rounded-opt-md bg-surface-2 px-2.5 py-2 text-[11px] text-status-warning leading-relaxed">
+                          后台服务尚未加载新版多密钥模块，请重启 Antigravity 后再管理密钥。
                         </div>
-                      </div>
-                    </OpticalCollapse>
-
-                    {/* Clean minimal rows: configured vault slots + unconfigured recommended specs */}
-                    <div className="mt-2 space-y-1.5">
-                      {scopedSlots.map((slot) => {
-                        const isEditing = editingSlotId === slot.id;
-                        const isBusy = saving || busySecretId === slot.id;
-                        const showLabel =
-                          (slotCountByKey[slot.env_key] ?? 0) > 1 || slot.label !== '默认';
-
-                        return (
-                          <div
-                            key={slot.id}
-                            className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                  slot.active ? 'bg-status-success' : 'bg-ink-subtle'
-                                }`}
-                                aria-hidden="true"
-                              />
-                              <span
-                                className="font-mono text-[11px] text-ink-primary truncate"
-                                title={slot.env_key}
-                              >
-                                {slot.env_key}
-                              </span>
-                              {showLabel ? (
-                                <span className="text-[10px] text-ink-muted truncate shrink-0 max-w-[76px]">
-                                  {slot.label}
+                        {backendSecrets.map((spec) => {
+                          const st = secrets[spec.key];
+                          const ok = st?.configured === true;
+                          return (
+                            <div
+                              key={spec.key}
+                              className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    ok ? 'bg-status-success' : 'bg-ink-subtle'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <span className="font-mono text-[11px] text-ink-primary truncate">
+                                  {spec.key}
                                 </span>
-                              ) : null}
+                              </div>
+                              <span className="text-[10px] text-ink-muted whitespace-nowrap">
+                                {ok ? (st?.source === 'vault' ? '本地已存' : '环境变量') : '未配置'}
+                              </span>
                             </div>
-
-                            <div className="flex items-center gap-1 shrink-0">
-                              {!slot.active ? (
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <>
+                        {/* Smooth collapsible Add Secret form (spacing strictly inside so closing never jumps) */}
+                        <OpticalCollapse open={addingSecret} allowOverflowWhenSettled>
+                          <div className="pt-2.5">
+                            <div className="rounded-opt-md bg-surface-2 p-2.5 space-y-2">
+                              <div className="flex items-center gap-2">
+                                <OpticalCombobox
+                                  value={newSecretKey}
+                                  onChange={(v) => setNewSecretKey(v.toUpperCase())}
+                                  options={secretKeyOptions}
+                                  placeholder="选择预设或输入环境变量名"
+                                  ariaLabel="凭据环境变量名"
+                                  mono
+                                />
+                                <div className="optical-prism prism-focus-within rounded-opt-md w-[88px] shrink-0">
+                                  <input
+                                    type="text"
+                                    value={newSecretLabel}
+                                    onChange={(e) => setNewSecretLabel(e.target.value)}
+                                    placeholder="别名(选填)"
+                                    aria-label="密钥别名"
+                                    maxLength={24}
+                                    className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
+                                  />
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
+                                  <input
+                                    type="password"
+                                    value={newSecretValue}
+                                    onChange={(e) => setNewSecretValue(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' && newSecretKey.trim() && newSecretValue.trim()) {
+                                        e.preventDefault();
+                                        void handleAddSecretSlot();
+                                      }
+                                    }}
+                                    placeholder="粘贴 API Key（仅存本机，不回显）"
+                                    aria-label="粘贴 API Key"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
+                                  />
+                                </div>
                                 <button
                                   type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleActivateSecretSlot(slot.id)}
-                                  className="optical-btn-tonal rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                                  disabled={
+                                    saving ||
+                                    busySecretId === '__add__' ||
+                                    !newSecretKey.trim() ||
+                                    !newSecretValue.trim()
+                                  }
+                                  onClick={() => void handleAddSecretSlot()}
+                                  className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                                 >
-                                  启用
+                                  {busySecretId === '__add__' ? '写入中…' : '添加'}
                                 </button>
-                              ) : null}
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => {
-                                  if (isEditing) {
-                                    setEditingSlotId(null);
-                                    setEditSlotValue('');
-                                  } else {
-                                    setAddingSecret(false);
-                                    setEditingSlotId(slot.id);
-                                    setEditSlotLabel(slot.label);
-                                    setEditSlotValue('');
-                                  }
-                                }}
-                                className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
-                              >
-                                {isEditing ? '收起' : '更新'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleDeleteSecretSlot(slot.id)}
-                                title={`删除 ${slot.env_key}（${slot.label}）`}
-                                className="optical-btn-ghost rounded-full px-1.5 py-0.5 text-[10px] text-status-danger cursor-pointer disabled:opacity-50"
-                              >
-                                删除
-                              </button>
+                              </div>
                             </div>
                           </div>
-                        );
-                      })}
+                        </OpticalCollapse>
 
-                      {unconfiguredSpecs.map((spec) => {
-                        const envReady = secrets[spec.key]?.source === 'env';
-                        return (
-                          <div
-                            key={spec.key}
-                            className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                  envReady
-                                    ? 'bg-status-success'
-                                    : spec.required_for_headless
-                                      ? 'bg-status-warning'
-                                      : 'bg-ink-subtle'
-                                }`}
-                                aria-hidden="true"
-                              />
-                              <span
-                                className="font-mono text-[11px] text-ink-secondary truncate"
-                                title={spec.key}
+                        {/* Saved vault slots ONLY (zero duplicate unconfigured placeholder rows) */}
+                        <div className="mt-2 space-y-1.5">
+                          {scopedSlots.map((slot) => {
+                            const isEditing = editingSlotId === slot.id;
+                            const isBusy = saving || busySecretId === slot.id;
+
+                            return (
+                              <div
+                                key={slot.id}
+                                className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
                               >
-                                {spec.key}
-                              </span>
-                              {envReady ? (
-                                <span className="text-[10px] text-ink-muted shrink-0">环境变量</span>
-                              ) : null}
-                            </div>
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() => {
-                                setEditingSlotId(null);
-                                setNewSecretKey(spec.key);
-                                setNewSecretLabel('');
-                                setNewSecretValue('');
-                                setAddingSecret(true);
-                              }}
-                              className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
-                            >
-                              配置
-                            </button>
-                          </div>
-                        );
-                      })}
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                      slot.active ? 'bg-status-success' : 'bg-ink-subtle'
+                                    }`}
+                                    title={slot.active ? '当前生效' : '备用'}
+                                    aria-hidden="true"
+                                  />
+                                  <div className="min-w-0 flex items-baseline gap-1.5">
+                                    <span className="text-[11px] font-medium text-ink-primary truncate shrink-0 max-w-[84px]">
+                                      {slot.label}
+                                    </span>
+                                    <span
+                                      className="font-mono text-[10px] text-ink-muted truncate"
+                                      title={slot.env_key}
+                                    >
+                                      {slot.env_key}
+                                    </span>
+                                  </div>
+                                </div>
 
-                      {scopedSlots.length === 0 && unconfiguredSpecs.length === 0 ? (
-                        <div className="text-[11px] text-ink-subtle py-1">
-                          暂无已存密钥，点击右上角「+ 添加密钥」即可添加
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {!slot.active ? (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void handleActivateSecretSlot(slot.id)}
+                                      className="optical-btn-tonal rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                                    >
+                                      启用
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      if (isEditing) {
+                                        setEditingSlotId(null);
+                                        setEditSlotValue('');
+                                      } else {
+                                        setAddingSecret(false);
+                                        setEditingSlotId(slot.id);
+                                        setEditSlotLabel(slot.label);
+                                        setEditSlotValue('');
+                                      }
+                                    }}
+                                    className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                                  >
+                                    {isEditing ? '收起' : '更新'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleDeleteSecretSlot(slot.id)}
+                                    title={`删除 ${slot.label}（${slot.env_key}）`}
+                                    className="optical-btn-ghost rounded-full px-1.5 py-0.5 text-[10px] text-status-danger cursor-pointer disabled:opacity-50"
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+
+                          {scopedSlots.length === 0 && !addingSecret ? (
+                            <div className="text-[11px] text-ink-subtle py-1 leading-relaxed">
+                              {osEnvDetectedKeys.length > 0
+                                ? `已检测到系统环境变量 ${osEnvDetectedKeys.join('、')}；如需多账号接力可点击右上角「+ 添加密钥」`
+                                : missingRequiredSpec
+                                  ? `${activeSchema?.display_name ?? backend.name} 无头模式需先点击右上角「+ 添加密钥」配置 ${missingRequiredSpec.label}`
+                                  : '暂无本机已存密钥，点击右上角「+ 添加密钥」即可添加'}
+                            </div>
+                          ) : null}
                         </div>
-                      ) : null}
-                    </div>
 
-                    {/* Inline update drawer for a selected slot */}
-                    <OpticalCollapse open={Boolean(activeEditingSlot)}>
-                      {renderedEditingSlot ? (
-                        <div className="pt-2">
-                          <div className="rounded-opt-md bg-surface-2 p-2 flex items-center gap-2">
-                            <div className="optical-prism prism-focus-within rounded-opt-md w-[80px] shrink-0">
-                              <input
-                                type="text"
-                                value={editSlotLabel}
-                                onChange={(e) => setEditSlotLabel(e.target.value)}
-                                placeholder="备注"
-                                aria-label="更新备注"
-                                maxLength={24}
-                                className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
-                              />
-                            </div>
-                            <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
-                              <input
-                                type="password"
-                                value={editSlotValue}
-                                onChange={(e) => setEditSlotValue(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && (editSlotValue.trim() || editSlotLabel.trim())) {
-                                    e.preventDefault();
-                                    void handleUpdateSecretSlot(renderedEditingSlot.id);
+                        {/* Inline update drawer for a selected slot */}
+                        <OpticalCollapse open={Boolean(activeEditingSlot)}>
+                          {renderedEditingSlot ? (
+                            <div className="pt-2">
+                              <div className="rounded-opt-md bg-surface-2 p-2 flex items-center gap-2">
+                                <div className="optical-prism prism-focus-within rounded-opt-md w-[80px] shrink-0">
+                                  <input
+                                    type="text"
+                                    value={editSlotLabel}
+                                    onChange={(e) => setEditSlotLabel(e.target.value)}
+                                    placeholder="别名"
+                                    aria-label="更新别名"
+                                    maxLength={24}
+                                    className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
+                                  />
+                                </div>
+                                <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
+                                  <input
+                                    type="password"
+                                    value={editSlotValue}
+                                    onChange={(e) => setEditSlotValue(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' && (editSlotValue.trim() || editSlotLabel.trim())) {
+                                        e.preventDefault();
+                                        void handleUpdateSecretSlot(renderedEditingSlot.id);
+                                      }
+                                    }}
+                                    placeholder={`新 ${renderedEditingSlot.env_key}（留空仅改别名）`}
+                                    aria-label={`更新 ${renderedEditingSlot.env_key}`}
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    saving ||
+                                    busySecretId === renderedEditingSlot.id ||
+                                    (!editSlotValue.trim() && !editSlotLabel.trim())
                                   }
-                                }}
-                                placeholder={`新 ${renderedEditingSlot.env_key}（留空仅改备注）`}
-                                aria-label={`更新 ${renderedEditingSlot.env_key}`}
-                                autoComplete="off"
-                                spellCheck={false}
-                                className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
-                              />
+                                  onClick={() => void handleUpdateSecretSlot(renderedEditingSlot.id)}
+                                  className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                                >
+                                  保存
+                                </button>
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              disabled={
-                                saving ||
-                                busySecretId === renderedEditingSlot.id ||
-                                (!editSlotValue.trim() && !editSlotLabel.trim())
-                              }
-                              onClick={() => void handleUpdateSecretSlot(renderedEditingSlot.id)}
-                              className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                            >
-                              保存
-                            </button>
-                          </div>
-                        </div>
-                      ) : null}
-                    </OpticalCollapse>
+                          ) : null}
+                        </OpticalCollapse>
+                      </>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-end px-3.5 py-3">

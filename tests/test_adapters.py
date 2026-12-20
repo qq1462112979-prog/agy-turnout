@@ -123,6 +123,7 @@ class TestAdapters(unittest.TestCase):
                     job_id="job_test_dsh",
                 )
             self.assertIn("--patch", plan.argv)
+            self.assertLess(plan.argv.index("--patch"), plan.argv.index("--json"))
             self.assertEqual(len(plan.cleanup_files), 1)
             patch_path = Path(plan.cleanup_files[0])
             self.assertTrue(patch_path.exists())

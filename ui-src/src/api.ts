@@ -13,6 +13,7 @@ import type {
 
 export interface HostBridgeEvents {
   onHostTheme?: (theme: 'light' | 'dark') => void;
+  onToolInput?: (args: Record<string, unknown>) => void;
   onToolResult?: (structured: Record<string, unknown>) => void;
 }
 
@@ -150,6 +151,7 @@ const MOCK_STATE: UiStateResponse = {
     { key: 'DEEPSEEK_API_KEY', label: 'DeepSeek Key', required_for_headless: true },
   ],
   secret_slots: [],
+  supports_secret_slots: true,
   jobs: [
     {
       job_id: 'job_demo_01',
@@ -201,6 +203,12 @@ class TurnoutBridge {
       }
 
       const app = new App({ name: 'agy-turnout', version: '1.0.0' }, {});
+      app.ontoolinput = (input) => {
+        const args = (input as { arguments?: Record<string, unknown> } | undefined)?.arguments;
+        if (args && typeof args === 'object') {
+          events.onToolInput?.(args);
+        }
+      };
       app.ontoolresult = (result) => {
         const sc = (result as unknown as RawToolResult)?.structuredContent;
         if (sc && typeof sc === 'object') {

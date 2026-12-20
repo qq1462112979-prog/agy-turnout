@@ -130,6 +130,7 @@ export interface UiStateResponse {
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secret_slots?: SecretSlot[];
+  supports_secret_slots?: boolean;
   adapter_schemas?: Record<string, AdapterUiSchema>;
   secret_specs?: SecretSpec[];
   jobs: JobRecord[];
