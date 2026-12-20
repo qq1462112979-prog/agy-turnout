@@ -1,0 +1,279 @@
+"""Zero-token local control CLI (`turnoutctl`), sharing core modules with MCP server."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Support running directly via `python server/ctl.py`
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from server.config import (  # noqa: E402
+    TurnoutError,
+    clear_secret,
+    get_data_dir,
+    list_backend_models,
+    list_summary,
+    load_config,
+    plugin_root,
+    save_backend_settings,
+    set_modes,
+    set_secret,
+)
+from server.jobs import (  # noqa: E402
+    apply_job,
+    diff_job,
+    discard_job,
+    get_job_status,
+    list_jobs,
+    stop_job,
+    tail_log_chunk,
+    undo_job,
+)
+
+
+def _estimate_tokens(text: str) -> int:
+    # Conservative heuristic for English/JSON/code mixes (~3.6 chars/token)
+    return max(1, (len(text) + 3) // 4) if text else 0
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    jobs = list_jobs(limit=args.limit)
+    if args.json:
+        _print_json({"jobs": jobs})
+        return 0
+    if not jobs:
+        print("暂无任务记录。")
+        return 0
+    for j in jobs:
+        flags = []
+        if j.get("status") == "completed" and j.get("worktree_path"):
+            flags.append("apply")
+        if j.get("status") == "applied":
+            flags.append("undo")
+        if j.get("worktree_path") and j.get("status") != "running":
+            flags.append("discard")
+        hint = f" [{','.join(flags)}]" if flags else ""
+        print(f"{j['job_id']}  {j['status']:<10}  {j.get('backend', '-'):<8}  {j.get('mode', '-')}{hint}")
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    offset = 0
+    try:
+        while True:
+            res = tail_log_chunk(args.job_id, offset=offset)
+            chunk = res.get("chunk") or ""
+            if chunk:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+            offset = int(res.get("next_offset", offset))
+            if res.get("status") != "running" and res.get("eof"):
+                print(f"\n[turnoutctl] 任务已结束：{res.get('status')}")
+                return 0
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\n[turnoutctl] 已退出日志跟踪（后台任务不受影响）。")
+        return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    res = diff_job(args.job_id)
+    if args.json:
+        _print_json(res)
+        return 0
+    diff_text = res.get("diff") or ""
+    if not diff_text:
+        print("无改动差异。")
+        return 0
+    print(diff_text, end="" if diff_text.endswith("\n") else "\n")
+    return 0
+
+
+def _cmd_doctor(_args: argparse.Namespace) -> int:
+    root = plugin_root()
+    data_dir = get_data_dir()
+    summary = list_summary(data_dir)
+    rule_path = root / "rules" / "AGENTS.md"
+    skill_path = root / "skills" / "turnout" / "SKILL.md"
+    rule_tokens = _estimate_tokens(rule_path.read_text(encoding="utf-8")) if rule_path.exists() else 0
+    skill_fm_tokens = 0
+    if skill_path.exists():
+        text = skill_path.read_text(encoding="utf-8")
+        parts = text.split("---")
+        if len(parts) >= 3:
+            skill_fm_tokens = _estimate_tokens(parts[1].strip())
+    report = {
+        "python": sys.version.split()[0],
+        "python_executable": sys.executable,
+        "git_available": shutil.which("git") is not None,
+        "plugin_root": str(root),
+        "data_dir": str(data_dir),
+        "config_exists": summary["config_exists"],
+        "config_path": summary["config_path"],
+        "dispatch_mode": summary["dispatch_mode"],
+        "view_mode": summary["view_mode"],
+        "rule_tokens_est": rule_tokens,
+        "skill_frontmatter_tokens_est": skill_fm_tokens,
+        "backends": summary["backends"],
+        "setup_hint": summary["setup_hint"],
+    }
+    _print_json(report)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="turnoutctl", description="agy-turnout 零 Token 本地控制 CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="列出最近任务与状态")
+    p_list.add_argument("--limit", type=int, default=30)
+    p_list.add_argument("--json", action="store_true")
+
+    p_watch = sub.add_parser("watch", help="实时跟踪任务日志")
+    p_watch.add_argument("job_id")
+
+    p_diff = sub.add_parser("diff", help="查看 Worktree 改动差异")
+    p_diff.add_argument("job_id")
+    p_diff.add_argument("--json", action="store_true")
+
+    p_stop = sub.add_parser("stop", help="终止运行中的任务进程组")
+    p_stop.add_argument("job_id")
+
+    p_apply = sub.add_parser("apply", help="拍快照并合入 Worktree 改动")
+    p_apply.add_argument("job_id")
+    p_apply.add_argument("--force", action="store_true")
+
+    p_undo = sub.add_parser("undo", help="基于快照无损撤回")
+    p_undo.add_argument("job_id")
+    p_undo.add_argument("--force", action="store_true")
+
+    p_discard = sub.add_parser("discard", help="丢弃临时 Worktree 目录")
+    p_discard.add_argument("job_id")
+
+    p_mode = sub.add_parser("mode", help="切换派活模式")
+    p_mode.add_argument("value", choices=("auto", "manual"))
+
+    p_view = sub.add_parser("view", help="切换显示模式")
+    p_view.add_argument("value", choices=("minimal", "monitor"))
+
+    p_status = sub.add_parser("status", help="查看单任务状态 JSON")
+    p_status.add_argument("job_id")
+
+    p_models = sub.add_parser("models", help="列出指定后端可用模型")
+    p_models.add_argument("backend", nargs="?", default="opencode")
+
+    p_cfg = sub.add_parser("config", help="傻瓜式管理后端模型、模式与本地 API Key")
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+    cfg_sub.add_parser("show", help="查看当前配置与密钥就绪状态（不显示密钥明文）")
+    p_c_model = cfg_sub.add_parser("set-model", help="设置后端默认模型")
+    p_c_model.add_argument("backend")
+    p_c_model.add_argument("tier", choices=("cheap", "strong"))
+    p_c_model.add_argument("model_id")
+    p_c_enable = cfg_sub.add_parser("enable", help="启用或禁用指定后端")
+    p_c_enable.add_argument("backend")
+    p_c_enable.add_argument("state", choices=("true", "false"))
+    p_c_mode = cfg_sub.add_parser("set-mode", help="设置后端运行模式项（如 permission_mode/agent/thinking）")
+    p_c_mode.add_argument("backend")
+    p_c_mode.add_argument("key")
+    p_c_mode.add_argument("value")
+    p_c_sec = cfg_sub.add_parser("set-secret", help="交互式写入 API Key 到本地 ${PLUGIN_DATA}/.env（不回显）")
+    p_c_sec.add_argument("key")
+    p_c_clr = cfg_sub.add_parser("clear-secret", help="清空本地 ${PLUGIN_DATA}/.env 中指定的 API Key")
+    p_c_clr.add_argument("key")
+
+    sub.add_parser("doctor", help="环境与配置自检")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        cmd = args.command
+        if cmd == "list":
+            return _cmd_list(args)
+        if cmd == "watch":
+            return _cmd_watch(args)
+        if cmd == "diff":
+            return _cmd_diff(args)
+        if cmd == "stop":
+            _print_json(stop_job(args.job_id))
+            return 0
+        if cmd == "apply":
+            _print_json(apply_job(args.job_id, force=args.force))
+            return 0
+        if cmd == "undo":
+            _print_json(undo_job(args.job_id, force=args.force))
+            return 0
+        if cmd == "discard":
+            _print_json(discard_job(args.job_id))
+            return 0
+        if cmd == "mode":
+            _print_json(set_modes(dispatch_mode=args.value))
+            return 0
+        if cmd == "view":
+            _print_json(set_modes(view_mode=args.value))
+            return 0
+        if cmd == "status":
+            _print_json(get_job_status(args.job_id))
+            return 0
+        if cmd == "models":
+            _print_json(list_backend_models(args.backend))
+            return 0
+        if cmd == "config":
+            action = args.config_action
+            if action == "show":
+                _print_json(list_summary())
+                return 0
+            if action == "set-model":
+                kwargs = {"cheap_model": args.model_id} if args.tier == "cheap" else {"strong_model": args.model_id}
+                _print_json(save_backend_settings(backend=args.backend, **kwargs))
+                return 0
+            if action == "enable":
+                _print_json(save_backend_settings(backend=args.backend, enabled=(args.state == "true")))
+                return 0
+            if action == "set-mode":
+                val: Any = args.value
+                if isinstance(val, str) and val.lower() in ("true", "false"):
+                    val = val.lower() == "true"
+                _print_json(save_backend_settings(backend=args.backend, mode_options={args.key: val}))
+                return 0
+            if action == "set-secret":
+                if sys.stdin.isatty():
+                    secret_val = getpass.getpass(f"请输入 {args.key}（输入不回显）：")
+                else:
+                    secret_val = sys.stdin.read().strip()
+                res = set_secret(args.key, secret_val)
+                _print_json({"key": res["key"], "configured": res["configured"], "source": res["source"]})
+                return 0
+            if action == "clear-secret":
+                res = clear_secret(args.key)
+                _print_json({"key": res["key"], "configured": res["configured"], "source": res["source"]})
+                return 0
+        if cmd == "doctor":
+            return _cmd_doctor(args)
+        parser.error(f"未知命令：{cmd}")
+        return 2
+    except TurnoutError as exc:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"未预期错误：{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

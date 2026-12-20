@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "turnout": {
+      "command": "python",
+      "args": ["${PLUGIN_ROOT}/server/turnout_mcp.py"],
+      "env": {
+        "AGY_TURNOUT_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

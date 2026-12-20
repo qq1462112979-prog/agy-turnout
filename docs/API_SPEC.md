@@ -26,17 +26,19 @@
 ```json
 {
   "name": "agy-turnout",
+  "displayName": "agy-turnout",
+  "version": "1.0.0",
   "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback."
 }
 ```
-> **待 PoC 验证**：原稿包含 `"$schema": "https://antigravity.google/schemas/v1/plugin.json"`，但内置 `plugin` 规范提醒不要添加规范外顶层字段。需用本机 `agy plugin validate --strict` 实测决定是否保留 `$schema`。
+> 已移除规范外的 `$schema` 顶层字段（对齐内置 `plugin` 规范）。若后续安装 `agy` CLI，可用 `agy plugin validate --strict` 复核。
 
 ### `mcp_config.json`
 ```json
 {
   "mcpServers": {
     "turnout": {
-      "command": "python3",
+      "command": "python",
       "args": ["${PLUGIN_ROOT}/server/turnout_mcp.py"],
       "env": {
         "AGY_TURNOUT_DATA_DIR": "${PLUGIN_DATA}"
@@ -45,7 +47,7 @@
   }
 }
 ```
-> **待 PoC 验证**：Windows 原生环境通常为 `python` 而非 `python3`，需验证是否采用跨平台启动包装或安装期检测说明。
+> 实测结论（Windows）：本机 `python3` 为 Microsoft Store 占位符不可用，`python` 指向真实 Python 3.14.7。macOS/Linux 部署时按需改为 `python3`。
 
 ---
 
@@ -109,7 +111,7 @@
 
 ## 4. App 专属零 Token MCP 工具（`_meta.ui.visibility: ["app"]`）
 
-以下 8 个工具仅由 `ui://agy-turnout/panel.html` 通过宿主调用，**不注入主控模型工具定义列表，不触发 LLM 轮次**：
+以下 10 个工具仅由 `ui://agy-turnout/panel.html` 通过宿主调用，**不注入主控模型工具定义列表，不触发 LLM 轮次**：
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
@@ -121,6 +123,8 @@
 | `turnout_ui_undo` | `job_id`, `force?` | 校验合入后 SHA-256 -> 无冲突时恢复快照并删除新增文件 -> 标记 `reverted`。 |
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（规则文件同步策略见 `docs/PRD.md` ADR-05）。 |
+| `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪布尔态（不返回密钥明文）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并安全写入/清空本地 `${PLUGIN_DATA}/.env` 密钥库（不回显）。 |
 
 ---
 
@@ -138,6 +142,14 @@ turnoutctl undo <job_id> [--force]       # 基于快照无损撤回（校验人�
 turnoutctl discard <job_id>              # 丢弃临时副本目录（不碰主工作区）
 turnoutctl mode <auto|manual>            # 切换派活模式
 turnoutctl view <minimal|monitor>        # 切换显示模式
+turnoutctl status <job_id>               # 查看单任务状态 JSON
+turnoutctl models [backend]              # 列出指定后端可用模型
+turnoutctl config show                   # 查看当前配置与密钥就绪布尔态（无明文）
+turnoutctl config set-model <backend> <cheap|strong> <model_id>
+turnoutctl config enable <backend> <true|false>
+turnoutctl config set-mode <backend> <key> <value>
+turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
+turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl doctor                        # 环境自检（Python、Git、配置、双后端探测、Token 预算）
 ```
 
@@ -185,10 +197,16 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
 }
 ```
 
-### 双后端适配器协议说明（`待本机实测确认参数`）
-- **`opencode`（OpenCode Go 模型通道）**：OpenCode Go 是 OpenCode 的订阅模型通道，通过本地 `opencode` CLI（如非交互运行子命令、JSON 输出、`--model`、`--session` 等）调用；具体子命令、模型 ID 格式与只读/写入授权标志在编码前必须以本机 `opencode --help` / `opencode run --help` 实测为准。
-- **`dsh`（DeepSeek Harness）**：开源插件化 Agent 框架，支持无头模式（如 `--profile headless`）及 ACP/社区 CLI 变体；具体命令行参数、模型覆盖方式、工作目录切换、会话续接与只读沙箱能力在编码前必须以本机实际安装的 `dsh --help` 实测为准。
-- **安全边界提示**：所有适配器严格采用 `subprocess.Popen(argv, shell=False)`。对于 `extra_args` 或后端本身不具备强制只读沙箱的场景，`mode="ro"` 不能替代操作系统级隔离；建议在 `ro` 任务前后补做工作区 `git status` 脏检查告警。
+### 双后端适配器协议说明
+- **`opencode`（已实测 `v2.6.6 run --help`）**：
+  - Windows 下自动将 npm `.cmd` shim 解包为原生 `opencode.exe` 后以 `shell=False` 调用。
+  - 参数固定使用：`run --format json --archived`，按配置附带 `--standalone`、`--model <id>`、`--agent <name>`、`--thinking`、`--session <id>`；**仅 `mode="rw"` 时附加 `--auto`**；`mode="ro"` 下禁止在 `extra_args` 中传入 `--auto` / `--yes` / `-y` / `--yolo` / `--dangerously-skip-permissions`。
+  - 自动从 NDJSON 输出流解析纯文本 `summary`、`session_id` 及 `usage`（input/output/reasoning/cache/cost）。
+  - 注：当前本机 `opencode models` 仅返回 `opencode/*` 免费模型，接入 OpenCode Go 付费模型前需先在本地完成 CLI 登录并配置 `models.cheap` / `models.strong`。
+- **`dsh`（DeepSeek Harness，已实测 `@deepseek-ai/dsh@0.3.0-rc.4 --profile headless --help`）**：
+  - 使用 `[exe, "--profile", profile, "--json", "--permission-mode", ..., "-"]`，Prompt 通过 `stdin` 传入以规避 Windows `.cmd` 转义与命令行长度限制；支持可选 `--approval-policy`、`--session-id`、`--patch <path>`。
+  - `headless` profile 禁用 GUI 登录态，密钥通过 `${PLUGIN_DATA}/.env`（或系统环境变量）中的 `DEEPSEEK_API_KEY` 在拉起子进程时按需注入。
+- **安全边界提示**：所有适配器严格采用 `subprocess.Popen(argv, shell=False)`。对于 `mode="ro"`，在目标为 Git 仓库时会额外记录前后 `git status` 并在出现新未提交改动时返回 `warning`。
 
 ---
 

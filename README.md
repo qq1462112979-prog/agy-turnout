@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：文档建库阶段（尚未开始编写业务代码，部分平台规范项待最小 PoC 实测确认）。
+> **当前状态**：v1.0 核心模块、MCP 服务、CLI 与单文件 UI 面板已实现（21/21 单元测试通过）；待 Antigravity 宿主联调与 `dsh` CLI 实测。
 
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
@@ -17,20 +17,32 @@
 - **外部前提**：本地需自行安装并完成授权的 `opencode`（含 OpenCode Go 订阅通道）或 `dsh`（DeepSeek Harness）CLI；插件不托管或代理任何 API Key / OAuth Token
 - **运行期配置**：代码实现完成后，将配置模板复制至 `${PLUGIN_DATA}/config.json` 并按需启用对应后端（默认全部 `enabled: false`）
 
-## 3. 快速开始（规划中，待代码实现后启用）
+## 3. 快速开始
 
-本项目当前仅完成仓库初始化与规范建档，尚无可执行源码。代码落地后预期使用入口如下：
+### 本地自检与自动化测试
+```powershell
+# Windows
+.\bin\turnoutctl.cmd doctor
+python -m unittest discover -s tests -v
+```
 
-### 插件校验与安装
+```bash
+# macOS / Linux
+./bin/turnoutctl doctor
+python3 -m unittest discover -s tests -v
+```
+
+### 插件校验与安装（需本机安装 `agy` CLI）
 ```bash
 agy plugin validate ./agy-turnout --strict
 agy plugin install ./agy-turnout
 agy plugin list --json
 ```
 
-### 零 Token 本地控制 CLI（规划）
+### 零 Token 本地控制 CLI
 ```bash
 turnoutctl list                          # 列出最近任务与状态
+turnoutctl status <job_id>               # 查看单任务状态 JSON
 turnoutctl watch <job_id>                # 实时跟踪日志（Ctrl+C 不杀任务）
 turnoutctl diff <job_id>                 # 查看 Worktree 改动差异
 turnoutctl stop <job_id>                 # 停止运行中的任务进程组
@@ -44,26 +56,25 @@ turnoutctl doctor                        # 环境自检
 
 ## 4. 目录结构
 
-当前已落盘目录（建库阶段）：
-
 ```text
 agy-turnout/
-├── .gitignore
-├── README.md                  # 面向使用者的入口文档
-├── AGENTS.md                  # 面向 AI 的常驻开发护栏
-└── docs/
-    ├── PRD.md                 # 产品需求、边界、路线图与 ADR
-    ├── API_SPEC.md            # MCP / App 工具 / CLI / 配置 / 快照契约
-    ├── PROGRESS.md            # 动态滚动进度板与待验证 PoC 清单
-    └── archive/
-        └── PRD.raw.md         # 原始富文本导出 PRD 备份
+├── plugin.json / mcp_config.json / config.example.json
+├── rules/AGENTS.md            # 极短常驻规则（实测约 103 tokens）
+├── skills/turnout/SKILL.md    # 按需加载工作流指引（frontmatter 约 35 tokens）
+├── bin/
+│   ├── turnoutctl             # POSIX 入口
+│   └── turnoutctl.cmd         # Windows 包装脚本
+├── ui/panel.html              # 单文件 SEP-1865 MCP App 监控与控制面板
+├── server/                    # config / adapters / worktree / snapshot / jobs / ctl / turnout_mcp
+├── tests/                     # 6 组 unittest 自动化测试（21 用例）
+├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
+├── README.md
+└── AGENTS.md
 ```
-
-代码实施后的规划目录（含 `plugin.json`、`mcp_config.json`、`rules/`、`skills/`、`bin/`、`ui/`、`server/`、`tests/`）详见 [docs/PRD.md](docs/PRD.md)。
 
 ## 5. 常见问题与注意事项
 > 仅记录面向使用者的注意事项；开发期底层踩坑与待验证决策统一记录在 `docs/PROGRESS.md`。
 
 - **凭据安全**：插件不会提取、保存或转发外部平台的登录凭据；外部 CLI 的授权由用户在本地独立完成。
 - **撤回与聊天历史**：通过面板或 `turnoutctl undo` 执行本地撤回会立即恢复磁盘文件且不消耗 Token，但不会自动删除主对话里已生成的历史文本；继续追问前建议回退对应轮次或新开会话。
-- **Windows Python 命令名**：若本机可执行名为 `python` 而非 `python3`，安装或调试 `mcp_config.json` 时需以实际命令为准（具体兼容方案待代码阶段落实）。
+- **Windows Python 命令名**：本机 `python3` 是 Microsoft Store 占位符，`mcp_config.json` 默认使用 `python`；macOS/Linux 部署时请改为 `python3`。

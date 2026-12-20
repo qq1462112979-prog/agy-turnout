@@ -1,0 +1,534 @@
+"""Zero-dependency MCP stdio JSON-RPC 2.0 server with SEP-1865 MCP Apps support.
+
+Exposes:
+- Exactly 3 LLM-visible tools: turnout_list, turnout_run, turnout_status
+- 8 App-only tools (`_meta.ui.visibility: ["app"]`): turnout_ui_*
+- 1 UI resource: ui://agy-turnout/panel.html (MIME: text/html;profile=mcp-app)
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+# Support running directly via `python server/turnout_mcp.py`
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from server import __version__  # noqa: E402
+from server.config import (  # noqa: E402
+    TurnoutError,
+    clear_secret,
+    list_backend_models,
+    list_summary,
+    plugin_root,
+    save_backend_settings,
+    secret_status,
+    set_modes,
+    set_secret,
+)
+from server.jobs import (  # noqa: E402
+    apply_job,
+    diff_job,
+    discard_job,
+    get_job_status,
+    list_jobs,
+    start_job,
+    stop_job,
+    tail_log_chunk,
+    undo_job,
+)
+
+APP_URI = "ui://agy-turnout/panel.html"
+APP_MIME = "text/html;profile=mcp-app"
+SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
+
+APP_ONLY_META = {"ui": {"visibility": ["app"]}}
+MONITOR_TOOL_META = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [{"type": "aux_pane", "title": "Turnout", "hideFloatingComposer": True}]
+    },
+}
+
+TOOLS: list[dict[str, Any]] = [
+    # --- 3 LLM-visible tools (keep descriptions compact for token budget <= 430) ---
+    {
+        "name": "turnout_list",
+        "description": "List dispatch/view modes and enabled backend CLIs.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "turnout_run",
+        "description": "Delegate a scoped task to an external CLI (ro default; rw uses worktree).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string"},
+                "prompt": {"type": "string"},
+                "backend": {"type": "string", "default": "auto"},
+                "tier": {"type": "string", "enum": ["cheap", "strong"], "default": "cheap"},
+                "mode": {"type": "string", "enum": ["ro", "rw"], "default": "ro"},
+                "use_worktree": {"type": "boolean", "default": True},
+                "session_id": {"type": ["string", "null"]},
+                "timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 300},
+                "wait_sec": {"type": "integer", "minimum": 0, "maximum": 30, "default": 10},
+            },
+            "required": ["cwd", "prompt"],
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"resourceUri": APP_URI}},
+    },
+    {
+        "name": "turnout_status",
+        "description": "Get job status and truncated summary (empty opens panel overview).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "tail_chars": {"type": "integer", "minimum": 100, "maximum": 4000, "default": 1500},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": MONITOR_TOOL_META,
+    },
+    # --- 10 App-only zero-token tools (hidden from LLM by host) ---
+    {
+        "name": "turnout_ui_state",
+        "description": "Return modes, job list, and optional selected job metadata.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_tail",
+        "description": "Read incremental log chunk for panel streaming.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "offset": {"type": "integer", "default": 0},
+                "limit_bytes": {"type": "integer", "default": 65536},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_diff",
+        "description": "Return truncated unified diff for a job worktree.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_stop",
+        "description": "Stop a running job process tree.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_apply",
+        "description": "Snapshot main workspace and apply worktree changes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_undo",
+        "description": "Revert applied job changes using SHA-256 snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_discard",
+        "description": "Discard a job worktree without touching main workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_set_modes",
+        "description": "Update dispatch_mode and/or view_mode in config.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dispatch_mode": {"type": "string", "enum": ["auto", "manual"]},
+                "view_mode": {"type": "string", "enum": ["minimal", "monitor"]},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_models",
+        "description": "Discover available models and secret presence flags (no secret values).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"backend": {"type": "string", "default": "opencode"}},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_save_settings",
+        "description": "Save non-secret backend settings or update local secret vault (no echo).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "default_backend": {"type": "string"},
+                "backend": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "cheap_model": {"type": "string"},
+                "strong_model": {"type": "string"},
+                "mode_options": {"type": "object"},
+                "secret_key": {"type": "string"},
+                "secret_value": {"type": "string"},
+                "clear_secret_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+]
+
+
+def _compact_list_text(summary: dict[str, Any]) -> str:
+    backends = summary.get("backends") or []
+    ready = [b["name"] for b in backends if b.get("enabled") and b.get("available")]
+    off = [b["name"] for b in backends if not (b.get("enabled") and b.get("available"))]
+    lines = [
+        f"modes: dispatch={summary['dispatch_mode']} view={summary['view_mode']}",
+        f"ready: {', '.join(ready) if ready else 'none'}",
+    ]
+    if off:
+        lines.append(f"unavailable_or_disabled: {', '.join(off)}")
+    if summary.get("setup_hint"):
+        lines.append(f"hint: {summary['setup_hint']}")
+    return "\n".join(lines)
+
+
+def _compact_job_text(result: dict[str, Any]) -> str:
+    changed = result.get("changed_files") or []
+    parts = [
+        f"job={result['job_id']} status={result['status']} backend={result.get('backend')} mode={result.get('mode')}",
+        f"changed={len(changed)} exit={result.get('exit_code')} duration_ms={result.get('duration_ms')}",
+    ]
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        parts.append(
+            f"usage: in={usage.get('input_tokens', 0)} out={usage.get('output_tokens', 0)} "
+            f"reason={usage.get('reasoning_tokens', 0)} cost={usage.get('cost', 0)}"
+        )
+    if result.get("warning"):
+        parts.append(f"warning: {result['warning']}")
+    if result.get("error"):
+        err = result["error"]
+        parts.append(f"error: {err.get('code')} - {err.get('message')}")
+    if result.get("summary"):
+        parts.append(result["summary"])
+    if result.get("ctl_hint"):
+        parts.append(f"ctl: {result['ctl_hint']}")
+    return "\n".join(parts)
+
+
+def _ok_result(text: str, structured: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+        "isError": False,
+    }
+
+
+def _err_result(err: TurnoutError) -> dict[str, Any]:
+    payload = err.to_dict()
+    return {
+        "content": [{"type": "text", "text": f"{err.code}: {err.message}"}],
+        "structuredContent": {"error": payload},
+        "isError": True,
+    }
+
+
+def _ui_state(job_id: str | None = None) -> dict[str, Any]:
+    summary = list_summary()
+    jobs = list_jobs(limit=30)
+    selected = None
+    if job_id:
+        selected = get_job_status(job_id)
+    elif jobs:
+        selected = get_job_status(jobs[0]["job_id"])
+    return {
+        "dispatch_mode": summary["dispatch_mode"],
+        "view_mode": summary["view_mode"],
+        "default_backend": summary.get("default_backend", "auto"),
+        "backends": summary["backends"],
+        "secrets": summary.get("secrets", {}),
+        "jobs": jobs,
+        "selected": selected,
+    }
+
+
+def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
+    params = args or {}
+    try:
+        if name == "turnout_list":
+            res = list_summary()
+            return _ok_result(_compact_list_text(res), res)
+
+        if name == "turnout_run":
+            res = start_job(
+                cwd=str(params.get("cwd", "")),
+                prompt=str(params.get("prompt", "")),
+                backend=str(params.get("backend", "auto")),
+                tier=str(params.get("tier", "cheap")),
+                mode=str(params.get("mode", "ro")),
+                use_worktree=bool(params.get("use_worktree", True)),
+                session_id=params.get("session_id"),
+                timeout_sec=int(params.get("timeout_sec", 300)),
+                wait_sec=int(params.get("wait_sec", 10)),
+            )
+            return _ok_result(_compact_job_text(res), res)
+
+        if name == "turnout_status":
+            job_id = params.get("job_id")
+            if not job_id:
+                state = _ui_state()
+                sel = state.get("selected")
+                text = _compact_job_text(sel) if sel else "No jobs yet."
+                return _ok_result(text, state)
+            res = get_job_status(str(job_id), tail_chars=int(params.get("tail_chars", 1500)))
+            return _ok_result(_compact_job_text(res), res)
+
+        if name == "turnout_ui_state":
+            state = _ui_state(params.get("job_id"))
+            return _ok_result("ok", state)
+
+        if name == "turnout_ui_tail":
+            res = tail_log_chunk(
+                job_id=str(params.get("job_id", "")),
+                offset=int(params.get("offset", 0)),
+                limit_bytes=int(params.get("limit_bytes", 65536)),
+            )
+            return _ok_result("ok", res)
+
+        if name == "turnout_ui_diff":
+            res = diff_job(str(params.get("job_id", "")))
+            return _ok_result("ok", res)
+
+        if name == "turnout_ui_stop":
+            res = stop_job(str(params.get("job_id", "")))
+            return _ok_result("stopped", res)
+
+        if name == "turnout_ui_apply":
+            res = apply_job(str(params.get("job_id", "")), force=bool(params.get("force", False)))
+            return _ok_result("applied", res)
+
+        if name == "turnout_ui_undo":
+            res = undo_job(str(params.get("job_id", "")), force=bool(params.get("force", False)))
+            return _ok_result("reverted", res)
+
+        if name == "turnout_ui_discard":
+            res = discard_job(str(params.get("job_id", "")))
+            return _ok_result("discarded", res)
+
+        if name == "turnout_ui_set_modes":
+            res = set_modes(
+                dispatch_mode=params.get("dispatch_mode"),
+                view_mode=params.get("view_mode"),
+            )
+            return _ok_result("ok", res)
+
+        if name == "turnout_ui_models":
+            backend = str(params.get("backend", "opencode"))
+            res = list_backend_models(backend)
+            res["secrets"] = secret_status()
+            return _ok_result("ok", res)
+
+        if name == "turnout_ui_save_settings":
+            secret_result = None
+            if params.get("clear_secret_key"):
+                secret_result = clear_secret(str(params["clear_secret_key"]))
+            elif params.get("secret_key") and params.get("secret_value") is not None:
+                secret_result = set_secret(str(params["secret_key"]), str(params["secret_value"]))
+            res = save_backend_settings(
+                backend=params.get("backend"),
+                enabled=params.get("enabled"),
+                default_backend=params.get("default_backend"),
+                cheap_model=params.get("cheap_model"),
+                strong_model=params.get("strong_model"),
+                mode_options=params.get("mode_options"),
+            )
+            if secret_result is not None:
+                res["secret_update"] = {"key": secret_result["key"], "configured": secret_result["configured"]}
+            return _ok_result("saved", res)
+
+        raise TurnoutError("INVALID_ARGUMENT", f"未知工具：{name}")
+    except TurnoutError as exc:
+        return _err_result(exc)
+    except Exception as exc:
+        return _err_result(TurnoutError("INTERNAL_ERROR", f"内部异常：{exc}"))
+
+
+def _read_panel_html() -> str:
+    html_path = plugin_root() / "ui" / "panel.html"
+    if not html_path.exists():
+        raise TurnoutError("INTERNAL_ERROR", f"未找到 UI 资源：{html_path}")
+    return html_path.read_text(encoding="utf-8")
+
+
+def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized" or req_id is None:
+        return None
+
+    if method == "initialize":
+        proto = params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSION
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"listChanged": False},
+                },
+                "serverInfo": {"name": "agy-turnout", "version": __version__},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+    if method == "tools/call":
+        tname = str(params.get("name", ""))
+        targs = params.get("arguments")
+        result = handle_tool_call(tname, targs if isinstance(targs, dict) else {})
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    if method == "resources/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "resources": [
+                    {
+                        "uri": APP_URI,
+                        "name": "agy-turnout monitor panel",
+                        "mimeType": APP_MIME,
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            },
+        }
+
+    if method == "resources/read":
+        uri = params.get("uri")
+        if uri != APP_URI:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32002, "message": f"Resource not found: {uri}"},
+            }
+        try:
+            html = _read_panel_html()
+        except TurnoutError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": exc.message},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "contents": [
+                    {
+                        "uri": APP_URI,
+                        "mimeType": APP_MIME,
+                        "text": html,
+                    }
+                ]
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main() -> int:
+    # Ensure UTF-8 stdio on Windows
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    for line in sys.stdin:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            msg = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+        if not isinstance(msg, dict):
+            continue
+        resp = handle_request(msg)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

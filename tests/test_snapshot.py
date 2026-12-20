@@ -1,0 +1,119 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from server.config import TurnoutError
+from server.snapshot import apply_worktree_changes, sha256_file, undo_snapshot
+from server.worktree import create_worktree, remove_worktree
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, shell=False)
+
+
+class TestSnapshot(unittest.TestCase):
+    def _init_repo(self, root: Path) -> None:
+        _git(root, "init")
+        _git(root, "config", "user.name", "Test")
+        _git(root, "config", "user.email", "test@example.com")
+        _git(root, "config", "core.autocrlf", "false")
+        (root / "mod.txt").write_bytes(b"line1\r\nline2\r\n")
+        (root / "del.txt").write_bytes(b"to be deleted\n")
+        (root / "other.txt").write_bytes(b"unrelated\n")
+        _git(root, "add", "mod.txt", "del.txt", "other.txt")
+        _git(root, "commit", "-m", "init")
+
+    def test_apply_and_undo_roundtrip_preserves_raw_bytes_and_unrelated_dirty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            pre_mod_hash = sha256_file(repo / "mod.txt")
+            pre_del_hash = sha256_file(repo / "del.txt")
+
+            # Unrelated dirty file in main workspace MUST remain untouched
+            (repo / "other.txt").write_bytes(b"user dirty edit\n")
+
+            wt, repo_root, commit = create_worktree("job_snap_1", repo, data_dir=data)
+            try:
+                (wt / "mod.txt").write_bytes(b"line1\r\nchanged\r\n")
+                (wt / "del.txt").unlink()
+                (wt / "nested" / "new.txt").parent.mkdir(parents=True)
+                (wt / "nested" / "new.txt").write_bytes(b"brand new\n")
+
+                res = apply_worktree_changes("job_snap_1", repo_root, wt, commit, data_dir=data)
+                self.assertEqual(res["count"], 3)
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"line1\r\nchanged\r\n")
+                self.assertFalse((repo / "del.txt").exists())
+                self.assertTrue((repo / "nested" / "new.txt").exists())
+                self.assertEqual((repo / "other.txt").read_bytes(), b"user dirty edit\n")
+
+                undo_res = undo_snapshot("job_snap_1", data_dir=data)
+                self.assertEqual(len(undo_res["restored"]), 2)
+                self.assertEqual(undo_res["removed"], ["nested/new.txt"])
+                self.assertEqual(sha256_file(repo / "mod.txt"), pre_mod_hash)
+                self.assertEqual(sha256_file(repo / "del.txt"), pre_del_hash)
+                self.assertFalse((repo / "nested").exists())  # empty parent dir cleaned
+                self.assertEqual((repo / "other.txt").read_bytes(), b"user dirty edit\n")
+            finally:
+                remove_worktree(repo, wt)
+
+    def test_apply_conflict_and_undo_conflict_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_2", repo, data_dir=data)
+            try:
+                (wt / "mod.txt").write_bytes(b"from worktree\n")
+                (repo / "mod.txt").write_bytes(b"manual main edit\n")
+
+                with self.assertRaises(TurnoutError) as ctx:
+                    apply_worktree_changes("job_snap_2", repo_root, wt, commit, data_dir=data)
+                self.assertEqual(ctx.exception.code, "APPLY_CONFLICT")
+
+                # Force apply succeeds
+                apply_worktree_changes("job_snap_2", repo_root, wt, commit, force=True, data_dir=data)
+
+                # Post-apply manual edit triggers UNDO_CONFLICT
+                (repo / "mod.txt").write_bytes(b"post apply manual edit\n")
+                with self.assertRaises(TurnoutError) as ctx2:
+                    undo_snapshot("job_snap_2", data_dir=data)
+                self.assertEqual(ctx2.exception.code, "UNDO_CONFLICT")
+
+                # Force undo restores pre-apply manual edit
+                undo_snapshot("job_snap_2", force=True, data_dir=data)
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"manual main edit\n")
+            finally:
+                remove_worktree(repo, wt)
+
+    def test_snapshot_size_limit_blocks_huge_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_3", repo, data_dir=data)
+            try:
+                (wt / "big.bin").write_bytes(b"x" * 2048)
+                with self.assertRaises(TurnoutError) as ctx:
+                    apply_worktree_changes("job_snap_3", repo_root, wt, commit, max_file_bytes=1024, data_dir=data)
+                self.assertEqual(ctx.exception.code, "SNAPSHOT_LIMIT_EXCEEDED")
+            finally:
+                remove_worktree(repo, wt)
+
+
+if __name__ == "__main__":
+    unittest.main()

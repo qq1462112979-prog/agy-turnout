@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "dispatch_mode": "auto",
+  "view_mode": "minimal",
+  "default_backend": "auto",
+  "priority": ["opencode", "dsh"],
+  "limits": {
+    "max_summary_chars": 1500,
+    "default_timeout_sec": 300,
+    "log_retention_days": 7,
+    "snapshot_retention_days": 14,
+    "max_diff_ui_bytes": 262144,
+    "max_snapshot_file_bytes": 10485760
+  },
+  "backends": {
+    "opencode": {
+      "enabled": false,
+      "type": "opencode",
+      "command": "opencode",
+      "standalone": true,
+      "models": {
+        "cheap": "",
+        "strong": ""
+      },
+      "env_passthrough": [],
+      "extra_args": []
+    },
+    "dsh": {
+      "enabled": false,
+      "type": "dsh",
+      "command": "dsh",
+      "profile": "",
+      "models": {
+        "cheap": "",
+        "strong": ""
+      },
+      "env_passthrough": [],
+      "extra_args": []
+    }
+  }
+}

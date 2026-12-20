@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agy-turnout</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #ffffff);
+    --bg-sec: var(--color-background-secondary, #f5f7fa);
+    --bg-ter: var(--color-background-tertiary, #ebeff5);
+    --fg: var(--color-text-primary, #1f2937);
+    --fg-sec: var(--color-text-secondary, #4b5563);
+    --border: var(--color-border-primary, #d1d5db);
+    --info: var(--color-text-info, #2563eb);
+    --ok: var(--color-text-success, #059669);
+    --warn: var(--color-text-warning, #d97706);
+    --danger: var(--color-text-danger, #dc2626);
+    --font: var(--font-sans, system-ui, -apple-system, sans-serif);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 12px;
+    background: var(--bg); color: var(--fg);
+    font-family: var(--font); font-size: 13px; line-height: 1.45;
+  }
+  .bar, .actions, .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .bar { justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .actions { padding: 10px 0; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    background: var(--bg-ter); font-weight: 600; font-size: 12px;
+  }
+  .badge.completed, .badge.applied { color: var(--ok); }
+  .badge.running { color: var(--info); }
+  .badge.failed, .badge.timed_out, .badge.stopped { color: var(--danger); }
+  button, select {
+    padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg-sec); color: var(--fg); font-family: var(--font); font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: var(--bg-ter); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.danger { color: var(--danger); }
+  .card {
+    margin-top: 8px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg-sec); overflow: hidden;
+  }
+  .card-hd {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 10px; border-bottom: 1px solid var(--border); font-weight: 600;
+  }
+  pre {
+    margin: 0; padding: 10px; max-height: 280px; overflow: auto;
+    font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word;
+    background: var(--bg);
+  }
+  .banner {
+    display: none; margin-top: 8px; padding: 8px 10px; border-radius: 6px;
+    border: 1px solid var(--warn); background: var(--bg-sec); color: var(--fg);
+  }
+  .banner.err { border-color: var(--danger); }
+  .muted { color: var(--fg-sec); font-size: 12px; }
+  ul.files { margin: 0; padding: 8px 14px 8px 26px; background: var(--bg); max-height: 120px; overflow: auto; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div class="row">
+      <select id="jobSelect" aria-label="选择任务"></select>
+      <span id="statusBadge" class="badge">idle</span>
+      <span id="metaText" class="muted">无选中任务</span>
+    </div>
+    <div class="row">
+      <label class="muted">派活
+        <select id="dispatchMode">
+          <option value="auto">auto</option>
+          <option value="manual">manual</option>
+        </select>
+      </label>
+      <label class="muted">显示
+        <select id="viewMode">
+          <option value="minimal">minimal</option>
+          <option value="monitor">monitor</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="btnStop" class="danger" disabled>停止</button>
+    <button id="btnDiff" disabled>预览 Diff</button>
+    <button id="btnApply" disabled>合入</button>
+    <button id="btnUndo" disabled>撤回</button>
+    <button id="btnDiscard" disabled>丢弃</button>
+    <button id="btnRefresh">刷新</button>
+    <label class="muted"><input id="autoScroll" type="checkbox" checked> 自动滚动</label>
+    <label class="muted"><input id="pauseTail" type="checkbox"> 暂停日志</label>
+  </div>
+
+  <div id="alertBox" class="banner" role="alert">
+    <div id="alertMsg"></div>
+    <div id="alertActions" class="row" style="margin-top:6px;"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-hd">
+      <span>改动文件与 Diff</span>
+      <span id="fileCount" class="muted">0 个文件</span>
+    </div>
+    <ul id="fileList" class="files"></ul>
+    <pre id="diffView" style="display:none;"></pre>
+  </div>
+
+  <div class="card">
+    <div class="card-hd">
+      <span>实时日志（零 Token 旁路读取）</span>
+      <span id="logMeta" class="muted">offset 0</span>
+    </div>
+    <pre id="logView">等待连接或选择任务...</pre>
+  </div>
+
+<script>
+(() => {
+  // Minimal SEP-1865 JSON-RPC postMessage bridge (zero runtime dependencies).
+  // Note: Can be replaced with dev-bundled @modelcontextprotocol/ext-apps once approved.
+  let nextId = 1;
+  const pending = new Map();
+  let state = { jobs: [], selected: null, dispatch_mode: 'auto', view_mode: 'minimal' };
+  let activeJobId = null;
+  let logOffset = 0;
+  let tailInFlight = false;
+  let pollTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function applyThemeVars(vars) {
+    if (!vars || typeof vars !== 'object') return;
+    const root = document.documentElement;
+    for (const [k, v] of Object.entries(vars)) {
+      if (typeof v === 'string') root.style.setProperty(k, v);
+    }
+  }
+
+  function sendRpc(method, params) {
+    return new Promise((resolve, reject) => {
+      if (pending.size >= 20) {
+        reject(new Error('Too many in-flight requests'));
+        return;
+      }
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
+    });
+  }
+
+  function notify(method, params) {
+    window.parent.postMessage({ jsonrpc: '2.0', method, params: params || {} }, '*');
+  }
+
+  async function callTool(name, args) {
+    const res = await sendRpc('tools/call', { name, arguments: args || {} });
+    const structured = res && res.structuredContent ? res.structuredContent : {};
+    if (res && res.isError) {
+      const err = structured.error || { code: 'ERROR', message: '操作失败' };
+      const e = new Error(`${err.code}: ${err.message}`);
+      e.payload = err;
+      throw e;
+    }
+    return structured;
+  }
+
+  function clearAlert() {
+    $('alertBox').style.display = 'none';
+    $('alertBox').className = 'banner';
+    $('alertMsg').textContent = '';
+    $('alertActions').innerHTML = '';
+  }
+
+  function showAlert(msg, isError, actions) {
+    $('alertBox').className = isError ? 'banner err' : 'banner';
+    $('alertMsg').textContent = msg;
+    const box = $('alertActions');
+    box.innerHTML = '';
+    (actions || []).forEach(({ label, onClick, danger }) => {
+      const btn = document.createElement('button');
+      btn.textContent = label;
+      if (danger) btn.className = 'danger';
+      btn.onclick = onClick;
+      box.appendChild(btn);
+    });
+    $('alertBox').style.display = 'block';
+  }
+
+  function render() {
+    $('dispatchMode').value = state.dispatch_mode || 'auto';
+    $('viewMode').value = state.view_mode || 'minimal';
+
+    const sel = $('jobSelect');
+    sel.innerHTML = '';
+    if (!state.jobs || state.jobs.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '（暂无任务）';
+      sel.appendChild(opt);
+    } else {
+      for (const j of state.jobs) {
+        const opt = document.createElement('option');
+        opt.value = j.job_id;
+        opt.textContent = `${j.job_id} (${j.status})`;
+        if (j.job_id === activeJobId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    }
+
+    const cur = state.selected;
+    if (!cur) {
+      $('statusBadge').textContent = 'idle';
+      $('statusBadge').className = 'badge';
+      $('metaText').textContent = '无选中任务';
+      $('fileCount').textContent = '0 个文件';
+      $('fileList').innerHTML = '';
+      ['btnStop', 'btnDiff', 'btnApply', 'btnUndo', 'btnDiscard'].forEach((id) => { $(id).disabled = true; });
+      return;
+    }
+
+    $('statusBadge').textContent = cur.status || 'unknown';
+    $('statusBadge').className = `badge ${cur.status || ''}`;
+    const dur = cur.duration_ms != null ? `${(cur.duration_ms / 1000).toFixed(1)}s` : 'running';
+    $('metaText').textContent = `${cur.backend || '-'} / ${cur.model || 'default'} / ${cur.mode || '-'} / ${dur}`;
+
+    const files = cur.changed_files || [];
+    $('fileCount').textContent = `${files.length} 个文件`;
+    const ul = $('fileList');
+    ul.innerHTML = '';
+    for (const f of files) {
+      const li = document.createElement('li');
+      li.textContent = typeof f === 'string' ? f : f.path;
+      ul.appendChild(li);
+    }
+
+    $('btnStop').disabled = cur.status !== 'running';
+    $('btnDiff').disabled = !cur.worktree_path;
+    $('btnApply').disabled = !cur.can_apply;
+    $('btnUndo').disabled = !cur.can_undo;
+    $('btnDiscard').disabled = !cur.can_discard;
+  }
+
+  async function refreshState(jobId) {
+    try {
+      const data = await callTool('turnout_ui_state', jobId ? { job_id: jobId } : {});
+      state = data;
+      const nextJob = (data.selected && data.selected.job_id) || (data.jobs && data.jobs[0] && data.jobs[0].job_id) || null;
+      if (nextJob !== activeJobId) {
+        activeJobId = nextJob;
+        logOffset = 0;
+        $('logView').textContent = activeJobId ? '' : '暂无任务日志。';
+        $('diffView').style.display = 'none';
+      }
+      render();
+    } catch (err) {
+      showAlert(err.message, true);
+    }
+  }
+
+  async function pollLog() {
+    if ($('pauseTail').checked || !activeJobId || tailInFlight) return;
+    tailInFlight = true;
+    try {
+      const res = await callTool('turnout_ui_tail', { job_id: activeJobId, offset: logOffset, limit_bytes: 65536 });
+      if (res.chunk) {
+        if (logOffset === 0) $('logView').textContent = '';
+        $('logView').textContent += res.chunk;
+        if ($('autoScroll').checked) $('logView').scrollTop = $('logView').scrollHeight;
+      }
+      logOffset = res.next_offset || logOffset;
+      $('logMeta').textContent = `offset ${logOffset} / ${res.size || 0}`;
+      if (state.selected && state.selected.status === 'running' && res.status && res.status !== 'running') {
+        await refreshState(activeJobId);
+      }
+    } catch (err) {
+      // Ignore transient poll errors on close/reload
+    } finally {
+      tailInFlight = false;
+    }
+  }
+
+  async function runAction(toolName, args, okLabel) {
+    clearAlert();
+    try {
+      await callTool(toolName, args);
+      if (okLabel) showAlert(okLabel, false);
+      await refreshState(activeJobId);
+    } catch (err) {
+      const code = err.payload && err.payload.code;
+      const conflicts = err.payload && err.payload.details && err.payload.details.conflicts;
+      if ((code === 'APPLY_CONFLICT' || code === 'UNDO_CONFLICT') && Array.isArray(conflicts)) {
+        showAlert(`${err.message}\n冲突文件：${conflicts.join('；')}`, true, [
+          {
+            label: '强制执行 (--force)',
+            danger: true,
+            onClick: () => runAction(toolName, { ...args, force: true }, `${okLabel}（已强制）`),
+          },
+          { label: '取消', onClick: clearAlert },
+        ]);
+      } else {
+        showAlert(err.message, true);
+      }
+    }
+  }
+
+  $('jobSelect').onchange = (e) => {
+    const id = e.target.value || null;
+    if (id && id !== activeJobId) {
+      activeJobId = id;
+      logOffset = 0;
+      $('logView').textContent = '';
+      $('diffView').style.display = 'none';
+      refreshState(id);
+    }
+  };
+  $('dispatchMode').onchange = (e) => runAction('turnout_ui_set_modes', { dispatch_mode: e.target.value }, `dispatch_mode -> ${e.target.value}`);
+  $('viewMode').onchange = (e) => runAction('turnout_ui_set_modes', { view_mode: e.target.value }, `view_mode -> ${e.target.value}`);
+  $('btnRefresh').onclick = () => refreshState(activeJobId);
+  $('btnStop').onclick = () => activeJobId && runAction('turnout_ui_stop', { job_id: activeJobId }, '已发送停止指令');
+  $('btnApply').onclick = () => activeJobId && runAction('turnout_ui_apply', { job_id: activeJobId }, '已拍摄快照并合入主工作区');
+  $('btnUndo').onclick = () => activeJobId && runAction('turnout_ui_undo', { job_id: activeJobId }, '已基于快照无损撤回');
+  $('btnDiscard').onclick = () => activeJobId && runAction('turnout_ui_discard', { job_id: activeJobId }, '已丢弃临时 Worktree');
+  $('btnDiff').onclick = async () => {
+    if (!activeJobId) return;
+    clearAlert();
+    try {
+      const res = await callTool('turnout_ui_diff', { job_id: activeJobId });
+      $('diffView').style.display = 'block';
+      $('diffView').textContent = res.diff || '（无文本差异）';
+    } catch (err) {
+      showAlert(err.message, true);
+    }
+  };
+
+  window.addEventListener('message', (ev) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.id != null && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message || 'RPC Error'));
+      else resolve(msg.result);
+      return;
+    }
+    if (msg.method === 'ui/notifications/host-context-changed' && msg.params && msg.params.styles) {
+      applyThemeVars(msg.params.styles.variables);
+    } else if (msg.method === 'ui/notifications/tool-result' && msg.params && msg.params.structuredContent) {
+      const sc = msg.params.structuredContent;
+      if (sc.job_id) {
+        activeJobId = sc.job_id;
+        refreshState(sc.job_id);
+      } else if (Array.isArray(sc.jobs)) {
+        state = sc;
+        render();
+      }
+    }
+  });
+
+  async function init() {
+    try {
+      const res = await sendRpc('ui/initialize', {
+        appInfo: { name: 'agy-turnout', version: '1.0.0' },
+        appCapabilities: {},
+        protocolVersion: '2025-06-18',
+      });
+      if (res && res.hostContext && res.hostContext.styles) {
+        applyThemeVars(res.hostContext.styles.variables);
+      }
+      notify('ui/notifications/initialized', {});
+    } catch (_) {
+      // Allow standalone debugging without host handshake
+    }
+    await refreshState(null);
+    pollTimer = setInterval(pollLog, 1000);
+  }
+
+  window.addEventListener('beforeunload', () => {
+    if (pollTimer) clearInterval(pollTimer);
+  });
+
+  init();
+})();
+</script>
+</body>
+</html>

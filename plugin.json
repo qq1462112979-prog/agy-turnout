@@ -1,0 +1,6 @@
+{
+  "name": "agy-turnout",
+  "displayName": "agy-turnout",
+  "version": "1.0.0",
+  "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback."
+}
