@@ -80,10 +80,10 @@
     --opt-z-curtain: 35;
     --opt-z-progressive-blur: 40;
     --opt-z-nav: 50;
-    --opt-z-toast: 60;
     --opt-z-backdrop: 70;
     --opt-z-drawer: 75;
     --opt-z-palette: 80;
+    --opt-z-toast: 90;
 
     --opt-ease: cubic-bezier(0.22, 1, 0.36, 1);
     --opt-duration-fast: 180ms;
@@ -162,6 +162,7 @@
     --opt-melt-surface-1: linear-gradient(to bottom, transparent 0%, rgba(11, 11, 13, 0.94) 65%, var(--opt-surface-1) 100%);
     --opt-melt-surface-2: linear-gradient(to bottom, transparent 0%, rgba(18, 18, 21, 0.94) 65%, var(--opt-surface-2) 100%);
     --opt-backdrop-scrim: rgba(0, 0, 0, 0.58);
+    --opt-frosted-scrim: rgba(0, 0, 0, 0.28);
 
     /* Monochrome Chart & Loading Tokens */
     --opt-chart-stroke: #ffffff;
@@ -257,6 +258,7 @@
     --opt-melt-surface-1: linear-gradient(to bottom, transparent 0%, rgba(238, 241, 245, 0.94) 65%, var(--opt-surface-1) 100%);
     --opt-melt-surface-2: linear-gradient(to bottom, transparent 0%, rgba(255, 255, 255, 0.94) 65%, var(--opt-surface-2) 100%);
     --opt-backdrop-scrim: rgba(15, 23, 42, 0.24);
+    --opt-frosted-scrim: rgba(15, 23, 42, 0.12);
 
     --opt-chart-stroke: #090b10;
     --opt-chart-fill-top: rgba(15, 23, 42, 0.14);
@@ -345,6 +347,7 @@
     --opt-melt-surface-1: linear-gradient(to bottom, transparent 0%, rgba(9, 12, 15, 0.94) 65%, var(--opt-surface-1) 100%);
     --opt-melt-surface-2: linear-gradient(to bottom, transparent 0%, rgba(16, 20, 25, 0.94) 65%, var(--opt-surface-2) 100%);
     --opt-backdrop-scrim: rgba(1, 3, 5, 0.58);
+    --opt-frosted-scrim: rgba(1, 3, 5, 0.28);
 
     --opt-chart-stroke: #e6f7ff;
     --opt-chart-fill-top: rgba(34, 211, 238, 0.20);
@@ -433,6 +436,7 @@
     --opt-melt-surface-1: linear-gradient(to bottom, transparent 0%, rgba(13, 10, 11, 0.94) 65%, var(--opt-surface-1) 100%);
     --opt-melt-surface-2: linear-gradient(to bottom, transparent 0%, rgba(20, 16, 17, 0.94) 65%, var(--opt-surface-2) 100%);
     --opt-backdrop-scrim: rgba(4, 2, 2, 0.60);
+    --opt-frosted-scrim: rgba(4, 2, 2, 0.28);
 
     --opt-chart-stroke: #fff1f2;
     --opt-chart-fill-top: rgba(244, 63, 94, 0.22);
@@ -1014,8 +1018,8 @@
   }
 
   /* Directional 155deg Glass Refraction Rim for Dialogs (Toasts stay 100% borderless) */
-  .optical-liquid-glass:not(.optical-toast-item):not([data-invalid="true"]):not(.prism-active):not(.prism-focus-within)::after,
-  html[data-ambient="off"] .optical-liquid-glass:not(.optical-toast-item):not([data-invalid="true"])::after {
+  .optical-liquid-glass:not(.optical-toast-item):not(.optical-dialog-frosted):not([data-invalid="true"]):not(.prism-active):not(.prism-focus-within)::after,
+  html[data-ambient="off"] .optical-liquid-glass:not(.optical-toast-item):not(.optical-dialog-frosted):not([data-invalid="true"])::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -1095,12 +1099,67 @@
   .optical-table tbody td { transition: opacity 0.2s ease; }
   .optical-table tbody tr { transition: background-color 0.2s ease; }
 
+  /* Luminance-Step List & Card Focus (Zero Text Blur — preserves crisp scannability) */
+  .optical-luma-item {
+    position: relative;
+    opacity: 1;
+    transition:
+      background-color 0.2s var(--opt-ease),
+      opacity 0.22s var(--opt-ease);
+  }
+  .optical-luma-item::before {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 10px;
+    bottom: 10px;
+    width: 2px;
+    border-radius: 9999px;
+    background: var(--opt-text-primary);
+    opacity: 0;
+    transform: scaleY(0.4);
+    pointer-events: none;
+    transition:
+      opacity 0.22s var(--opt-ease),
+      transform 0.22s var(--opt-ease);
+  }
+  .optical-luma-item[data-selected="true"] {
+    background-color: var(--opt-surface-2);
+    opacity: 1;
+  }
+  .optical-luma-item[data-selected="true"]::before {
+    opacity: 0.92;
+    transform: scaleY(1);
+  }
+  .optical-luma-list:has(.optical-luma-item[data-selected="true"]) .optical-luma-item[data-selected="false"] {
+    opacity: 0.62;
+  }
+  .optical-luma-cards > [data-focused] {
+    transition: opacity 0.24s var(--opt-ease), background-color 0.2s var(--opt-ease);
+  }
+  .optical-luma-cards[data-has-expanded="true"] > [data-focused="false"] {
+    opacity: 0.64;
+  }
+
   @media (hover: hover) and (pointer: fine) {
     .optical-dof-grid:has(.optical-dof-item:hover) .optical-dof-item:not(:hover) {
       filter: var(--opt-dof-card-filter);
     }
     .optical-table:has(tbody tr:hover) tbody tr:not(:hover) td { opacity: 0.36; }
     .optical-table tbody tr:hover { background-color: var(--opt-surface-hover); }
+    .optical-luma-list:has(.optical-luma-item:hover) .optical-luma-item:not(:hover):not([data-selected="true"]) {
+      opacity: 0.42;
+    }
+    .optical-luma-item:hover {
+      opacity: 1;
+      background-color: var(--opt-surface-hover);
+    }
+    .optical-luma-item[data-selected="true"]:hover {
+      background-color: var(--opt-surface-2);
+    }
+    .optical-luma-cards[data-has-expanded="true"] > [data-focused="false"]:hover {
+      opacity: 1;
+    }
   }
 
   .optical-curtain-canvas { background: var(--opt-curtain-canvas); }
@@ -1116,10 +1175,12 @@
     transition: none;
   }
   .optical-collapse-content {
-    transition: opacity 0.16s ease;
+    transition:
+      opacity 0.24s var(--opt-ease),
+      transform 0.26s var(--opt-ease);
   }
 
-  /* --- Zero-Gap Anti-Flicker Stacked Toasts (Self-Contained, Zero Tailwind Required) --- */
+  /* --- Zero-Gap Anti-Flicker Stacked Toasts (Topmost Layer Above Drawers/Dialogs, Dynamic Height) --- */
   .optical-toast-stack {
     position: fixed;
     bottom: 20px;
@@ -1128,28 +1189,20 @@
     width: min(360px, calc(100vw - 40px));
     pointer-events: none;
     transform-origin: center bottom;
-    transition:
-      height var(--opt-duration-normal) var(--opt-ease),
-      transform 0.35s var(--opt-ease);
+    transition: height var(--opt-duration-normal) var(--opt-ease);
   }
   .optical-toast-stack[data-has-items="true"] { pointer-events: auto; }
-  html[data-overlay-open="true"] .optical-toast-stack {
-    transform: translate3d(4px, -3px, 0) scale(0.988);
-    pointer-events: none;
-    user-select: none;
-  }
 
   .optical-toast-slot {
     --toast-y: 0px;
+    --toast-expanded-y: 0px;
     --toast-scale: 1;
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
-    height: 64px;
     display: flex;
     align-items: flex-end;
-    padding-bottom: 8px;
     transform-origin: center bottom;
     transform: translate3d(0, var(--toast-y), 0) scale(var(--toast-scale));
     /* CRITICAL (CSS Filter Effects L2):
@@ -1314,16 +1367,8 @@
     opacity: 0.06;
   }
 
-  .optical-toast-stack[data-expanded="true"] .optical-toast-slot[data-index="0"] {
-    --toast-y: 0px;
-    --toast-scale: 1;
-  }
-  .optical-toast-stack[data-expanded="true"] .optical-toast-slot[data-index="1"] {
-    --toast-y: -64px;
-    --toast-scale: 1;
-  }
-  .optical-toast-stack[data-expanded="true"] .optical-toast-slot[data-index="2"] {
-    --toast-y: -128px;
+  .optical-toast-stack[data-expanded="true"] .optical-toast-slot {
+    --toast-y: var(--toast-expanded-y, 0px);
     --toast-scale: 1;
   }
   .optical-toast-stack[data-expanded="true"] .optical-toast-body,
@@ -1369,6 +1414,11 @@
       -webkit-backdrop-filter 0.35s var(--opt-ease),
       backdrop-filter 0.35s var(--opt-ease),
       visibility 0s linear 0s;
+  }
+  .optical-backdrop.optical-backdrop-frosted[data-open="true"] {
+    background-color: var(--opt-frosted-scrim);
+    -webkit-backdrop-filter: blur(8px) saturate(130%) brightness(0.76);
+    backdrop-filter: blur(8px) saturate(130%) brightness(0.76);
   }
 
   /* Sibling positioning layer for glass dialogs (strictly opacity: 1, never nested in backdrop) */
@@ -1420,6 +1470,18 @@
     -webkit-backdrop-filter: var(--opt-glass-filter);
     backdrop-filter: var(--opt-glass-filter);
     box-shadow: var(--opt-glass-shadow);
+  }
+
+  /* Borderless Translucent Frosted Confirmation Dialog (matches frosted toast clarity, 0px rim) */
+  .optical-dialog.optical-dialog-frosted.optical-liquid-glass[data-open="true"],
+  html.supports-svg-refract:not([data-optical-reduced="true"]) .optical-dialog.optical-dialog-frosted.optical-liquid-glass[data-open="true"] {
+    background: transparent;
+    -webkit-backdrop-filter: var(--opt-toast-filter);
+    backdrop-filter: var(--opt-toast-filter);
+    box-shadow: var(--opt-toast-shadow);
+  }
+  .optical-dialog.optical-dialog-frosted .optical-dialog-surface {
+    background: var(--opt-toast-bg);
   }
 
   .optical-dialog-surface {
@@ -1570,7 +1632,8 @@ html[data-optical-reduced="true"].supports-svg-refract .optical-dialog.optical-l
   background: transparent;
 }
 
-html[data-optical-reduced="true"] .optical-dialog-surface {
+html[data-optical-reduced="true"] .optical-dialog-surface,
+html[data-optical-reduced="true"] .optical-dialog.optical-dialog-frosted .optical-dialog-surface {
   background: var(--opt-surface-2);
 }
 
@@ -1641,7 +1704,8 @@ html[data-optical-reduced="true"] input[type="range"].optical-slider::-moz-range
     background: transparent;
   }
 
-  .optical-dialog-surface {
+  .optical-dialog-surface,
+  .optical-dialog.optical-dialog-frosted .optical-dialog-surface {
     background: var(--opt-surface-2);
   }
 

@@ -195,7 +195,10 @@ export function JobListPanel({
   /* Accordion mode (Minimal / Side-pane daily mode) */
   if (mode === 'accordion') {
     return (
-      <div className="space-y-2.5">
+      <div
+        className="optical-luma-cards space-y-2.5"
+        data-has-expanded={expandedJobId ? 'true' : 'false'}
+      >
         {jobs.map((job) => {
           const meta = getStatusMeta(job.status);
           const isExpanded = expandedJobId === job.job_id;
@@ -206,6 +209,7 @@ export function JobListPanel({
           return (
             <div
               key={job.job_id}
+              data-focused={isExpanded || isActiveRun ? 'true' : 'false'}
               className={`optical-prism prism-hover rounded-opt-lg transition-colors duration-200 ${
                 isExpanded || isActiveRun ? 'bg-surface-1 prism-active' : 'bg-surface-1'
               }`}
@@ -322,7 +326,7 @@ export function JobListPanel({
   /* Compact mode (Monitor mode): stepped card list rendered BELOW live inspector */
   return (
     <div className="space-y-2.5">
-      <div className="rounded-opt-lg bg-surface-1 overflow-hidden divide-y divide-divider">
+      <div className="optical-luma-list rounded-opt-lg bg-surface-1 overflow-hidden divide-y divide-divider">
         {jobs.map((job) => {
           const meta = getStatusMeta(job.status);
           const isSelected = selectedJobId === job.job_id;
@@ -336,6 +340,7 @@ export function JobListPanel({
               role="button"
               tabIndex={0}
               aria-pressed={isSelected}
+              data-selected={isSelected ? 'true' : 'false'}
               onClick={() => onSelect(job.job_id)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
@@ -343,9 +348,7 @@ export function JobListPanel({
                   onSelect(job.job_id);
                 }
               }}
-              className={`cursor-pointer px-3.5 py-2.5 transition-colors duration-150 space-y-1.5 ${
-                isSelected ? 'bg-surface-2' : 'hover:bg-surface-hover'
-              }`}
+              className="optical-luma-item relative cursor-pointer pl-4 pr-3.5 py-2.5 space-y-1.5"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">

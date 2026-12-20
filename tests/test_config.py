@@ -76,6 +76,54 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(probed[0]["env_present"], {"MY_TEST_SECRET_KEY": True, "MISSING_KEY_XYZ": False})
             self.assertNotIn("top-secret-value", str(probed))
 
+    def test_multi_slot_and_custom_env_secret_vault(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td)
+            # Legacy .env auto-migration
+            (data / ".env").write_text("DEEPSEEK_API_KEY=sk-legacy-0001\n", encoding="utf-8")
+            migrated = config.list_secret_slots(backend="dsh", data_dir=data)
+            self.assertEqual(len(migrated), 1)
+            self.assertEqual(migrated[0]["env_key"], "DEEPSEEK_API_KEY")
+            self.assertTrue(migrated[0]["active"])
+            self.assertNotIn("sk-legacy-0001", str(migrated))
+
+            # Add second relay slot for same env_key and switch active slot
+            slot2 = config.add_secret_slot(
+                "DEEPSEEK_API_KEY",
+                "sk-relay-0002",
+                backend="dsh",
+                label="备用号",
+                activate=True,
+                data_dir=data,
+            )
+            self.assertTrue(slot2["active"])
+            self.assertEqual(config.load_secrets(data, backend="dsh")["DEEPSEEK_API_KEY"], "sk-relay-0002")
+
+            # Reactivate slot 1
+            config.activate_secret_slot(migrated[0]["id"], data_dir=data)
+            self.assertEqual(config.load_secrets(data, backend="dsh")["DEEPSEEK_API_KEY"], "sk-legacy-0001")
+
+            # Add custom env var under opencode and verify child env passthrough
+            custom = config.add_secret_slot(
+                "OPENAI_API_KEY",
+                "sk-custom-openai-999",
+                backend="opencode",
+                label="主力",
+                activate=True,
+                data_dir=data,
+            )
+            self.assertEqual(custom["env_key"], "OPENAI_API_KEY")
+            child_env = config.build_child_env({"type": "opencode", "env_passthrough": []}, data_dir=data, backend_name="opencode")
+            self.assertEqual(child_env.get("OPENAI_API_KEY"), "sk-custom-openai-999")
+            # Deleting active slot promotes remaining sibling
+            config.delete_secret_slot(migrated[0]["id"], data_dir=data)
+            self.assertEqual(config.load_secrets(data, backend="dsh")["DEEPSEEK_API_KEY"], "sk-relay-0002")
+
+            # Forbidden OS env vars are rejected
+            with self.assertRaises(config.TurnoutError) as ctx:
+                config.add_secret_slot("PATH", "/evil", backend="opencode", data_dir=data)
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
 
 if __name__ == "__main__":
     unittest.main()

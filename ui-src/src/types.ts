@@ -111,6 +111,17 @@ export interface JobRecord {
   can_discard?: boolean;
 }
 
+export interface SecretSlot {
+  id: string;
+  backend: string;
+  env_key: string;
+  label: string;
+  active: boolean;
+  configured: boolean;
+  source: 'vault';
+  updated_at?: number;
+}
+
 export interface UiStateResponse {
   dispatch_mode: DispatchMode;
   delegation_level?: DelegationLevel;
@@ -118,6 +129,7 @@ export interface UiStateResponse {
   default_backend: string;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
+  secret_slots?: SecretSlot[];
   adapter_schemas?: Record<string, AdapterUiSchema>;
   secret_specs?: SecretSpec[];
   jobs: JobRecord[];
@@ -148,6 +160,7 @@ export interface ModelsResponse {
   source: string;
   note?: string;
   secrets?: Record<string, SecretStatusItem>;
+  secret_slots?: SecretSlot[];
 }
 
 export interface SaveSettingsArgs {
@@ -157,6 +170,10 @@ export interface SaveSettingsArgs {
   cheap_model?: string;
   strong_model?: string;
   mode_options?: Record<string, unknown>;
+  secret_action?: 'add' | 'update' | 'activate' | 'delete';
+  secret_id?: string;
+  secret_backend?: string;
+  secret_label?: string;
   secret_key?: string;
   secret_value?: string;
   clear_secret_key?: string;

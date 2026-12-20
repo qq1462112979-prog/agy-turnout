@@ -6,7 +6,6 @@ import { LogDiffViewer, type ViewerTab } from './components/LogDiffViewer';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import {
   createToastStackController,
-  syncOpticalSlider,
   type OpticalToastController,
   type OpticalToastType,
 } from './optical/core/optical-engine';
@@ -74,12 +73,13 @@ const DELEGATION_TIERS: readonly DelegationTierMeta[] = [
   },
 ];
 
+const DELEGATION_OPTIONS = DELEGATION_TIERS.map((tier) => ({
+  value: tier.level,
+  label: tier.short,
+}));
+
 function tierFromLevel(level?: DelegationLevel): DelegationTierMeta {
   return DELEGATION_TIERS.find((t) => t.level === level) ?? DELEGATION_TIERS[1]!;
-}
-
-function tierFromStep(step: number): DelegationTierMeta {
-  return DELEGATION_TIERS.find((t) => t.step === step) ?? DELEGATION_TIERS[1]!;
 }
 
 const PAGE_STEP = 10;
@@ -101,7 +101,6 @@ export function App() {
   const [diffsByJob, setDiffsByJob] = useState<Record<string, DiffResponse>>({});
   const [diffLoadingId, setDiffLoadingId] = useState<string | null>(null);
 
-  const [sliderDraftStep, setSliderDraftStep] = useState<number | null>(null);
   const [modelChoices, setModelChoices] = useState<Record<string, string[]>>({});
   const [modelsLoading, setModelsLoading] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -112,7 +111,6 @@ export function App() {
 
   const toastHostRef = useRef<HTMLDivElement | null>(null);
   const toastCtrlRef = useRef<OpticalToastController | null>(null);
-  const sliderRef = useRef<HTMLInputElement | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const userTouchedThemeRef = useRef(false);
   const knownJobIdsRef = useRef<Set<string>>(new Set());
@@ -353,15 +351,7 @@ export function App() {
     [pushToast],
   );
 
-  // Keep `.optical-slider` CSS --opt-slider-ratio synced whenever tier changes
-  const persistedTier = tierFromLevel(state?.delegation_level);
-  const activeTier = sliderDraftStep !== null ? tierFromStep(sliderDraftStep) : persistedTier;
-
-  useEffect(() => {
-    if (sliderRef.current) {
-      syncOpticalSlider(sliderRef.current);
-    }
-  }, [activeTier.step, state?.dispatch_mode]);
+  const activeTier = tierFromLevel(state?.delegation_level);
 
   const handleRefreshModels = useCallback(
     async (backend: string) => {
@@ -369,8 +359,16 @@ export function App() {
       try {
         const res = await turnoutApi.listModels(backend);
         setModelChoices((prev) => ({ ...prev, [backend]: res.models }));
-        if (res.secrets) {
-          setState((prev) => (prev ? { ...prev, secrets: res.secrets! } : prev));
+        if (res.secrets || res.secret_slots) {
+          setState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ...(res.secrets ? { secrets: res.secrets } : {}),
+                  ...(res.secret_slots ? { secret_slots: res.secret_slots } : {}),
+                }
+              : prev,
+          );
         }
         pushToast(
           'success',
@@ -392,7 +390,15 @@ export function App() {
       try {
         await turnoutApi.saveSettings(args);
         await refreshState(undefined, true);
-        if (args.clear_secret_key) {
+        if (args.secret_action === 'add') {
+          pushToast('success', '已添加本地密钥', args.secret_key);
+        } else if (args.secret_action === 'update') {
+          pushToast('success', '已更新本地密钥');
+        } else if (args.secret_action === 'activate') {
+          pushToast('success', '已切换当前启用密钥');
+        } else if (args.secret_action === 'delete') {
+          pushToast('info', '已删除本地密钥');
+        } else if (args.clear_secret_key) {
           pushToast('info', '已清除本地密钥', args.clear_secret_key);
         } else if (args.secret_key) {
           pushToast('success', '已安全写入本地保险箱', args.secret_key);
@@ -597,8 +603,8 @@ export function App() {
             </div>
           ) : state ? (
             <>
-              {/* Active Subagent, Dispatch Mode & Delegation Willingness Slider */}
-              <section className="optical-prism prism-hover rounded-opt-lg bg-surface-1 px-3.5 py-3 space-y-2.5">
+              {/* Active Subagent, Dispatch Mode & Linked 4-Tier Delegation Segmented Control */}
+              <section className="optical-prism prism-hover rounded-opt-lg bg-surface-1 px-3.5 py-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-1.5">
@@ -643,7 +649,7 @@ export function App() {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-divider">
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-divider">
                   <OpticalSegmentedControl
                     ariaLabel="委派模式"
                     options={DISPATCH_OPTIONS}
@@ -655,198 +661,89 @@ export function App() {
                       仅在你手动确认时委派
                     </span>
                   ) : (
-                    <span className="text-[11px] text-ink-muted truncate">
-                      意愿档位：<strong className="font-medium text-ink-primary">{activeTier.label}</strong>
+                    <span className="text-[11px] text-ink-muted truncate" title={activeTier.desc}>
+                      {activeTier.desc}
                     </span>
                   )}
                 </div>
 
-                {/* Smoothly disclosed Delegation Willingness Optical Slider (only when auto dispatch is enabled) */}
+                {/* Zero-gap disclosure: top spacing stays strictly INSIDE OpticalCollapse so closing never jumps */}
                 <OpticalCollapse open={state.dispatch_mode === 'auto'}>
-                  <div className="pt-2 border-t border-divider space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-ink-secondary whitespace-nowrap">
+                  <div className="pt-2.5">
+                    <div className="pt-2.5 border-t border-divider flex items-center justify-between gap-3">
+                      <span className="text-[11px] font-medium text-ink-secondary whitespace-nowrap shrink-0">
                         委派意愿
                       </span>
-                      <span className="text-[11px] text-ink-muted truncate" title={activeTier.desc}>
-                        {activeTier.desc}
-                      </span>
-                    </div>
-
-                    <input
-                      ref={sliderRef}
-                      type="range"
-                      min={1}
-                      max={4}
-                      step={1}
-                      value={activeTier.step}
-                      aria-label="委派意愿档位"
-                      aria-valuetext={`${activeTier.label}：${activeTier.desc}`}
-                      onInput={(event) => {
-                        const target = event.currentTarget;
-                        syncOpticalSlider(target);
-                        setSliderDraftStep(Number(target.value));
-                      }}
-                      onChange={(event) => {
-                        const step = Number(event.currentTarget.value);
-                        const nextTier = tierFromStep(step);
-                        setSliderDraftStep(null);
-                        if (nextTier.level !== persistedTier.level) {
-                          void handleSetModes({ delegation_level: nextTier.level });
-                        }
-                      }}
-                      className="optical-slider w-full"
-                    />
-
-                    <div className="grid grid-cols-4 text-[10px]">
-                      {DELEGATION_TIERS.map((tier, idx) => {
-                        const isActive = tier.step === activeTier.step;
-                        const align =
-                          idx === 0
-                            ? 'text-left'
-                            : idx === DELEGATION_TIERS.length - 1
-                              ? 'text-right'
-                              : 'text-center';
-                        return (
-                          <button
-                            key={tier.level}
-                            type="button"
-                            onClick={() => {
-                              setSliderDraftStep(null);
-                              if (tier.level !== persistedTier.level) {
-                                void handleSetModes({ delegation_level: tier.level });
-                              }
-                            }}
-                            className={`${align} cursor-pointer transition-colors ${
-                              isActive
-                                ? 'text-ink-primary font-medium'
-                                : 'text-ink-subtle hover:text-ink-secondary'
-                            }`}
-                          >
-                            {tier.short}
-                          </button>
-                        );
-                      })}
+                      <OpticalSegmentedControl
+                        ariaLabel="委派意愿档位"
+                        options={DELEGATION_OPTIONS}
+                        value={activeTier.level}
+                        onChange={(lvl) => {
+                          if (lvl !== activeTier.level) {
+                            void handleSetModes({ delegation_level: lvl });
+                          }
+                        }}
+                        className="flex flex-1 max-w-[260px]"
+                        tabClassName="flex-1 text-center px-2 py-0.5 text-[11px]"
+                      />
                     </div>
                   </div>
                 </OpticalCollapse>
               </section>
 
-              {/* Main View Area (Minimal Accordion vs Monitor Split) */}
-              {state.view_mode === 'minimal' ? (
-                <section className="space-y-2">
-                  <div className="flex items-center justify-between px-1">
-                    <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                      任务列表 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
-                      <span className="optical-tabular">{state.jobs.length}</span>
-                    </div>
-                  </div>
-
-                  <JobListPanel
-                    mode="accordion"
-                    jobs={visibleJobs}
-                    totalCount={state.jobs.length}
-                    stepSize={PAGE_STEP}
-                    selectedJobId={selectedJob?.job_id ?? null}
-                    expandedJobId={expandedJobId}
-                    busyJobId={busyJobId}
-                    onSelect={(id) => {
-                      setSelectedJobId(id);
-                      setExpandedJobId(id);
-                      void refreshState(id, true);
-                    }}
-                    onToggleExpand={(id) => {
-                      if (expandedJobId === id) {
-                        setExpandedJobId(null);
-                      } else {
-                        setSelectedJobId(id);
-                        setExpandedJobId(id);
-                        void refreshState(id, true);
-                      }
-                    }}
-                    renderExpandedBody={(job) => (
-                      <LogDiffViewer
-                        embedded
-                        job={selectedJob?.job_id === job.job_id ? selectedJob : job}
-                        activeTab={viewerTab}
-                        onTabChange={handleTabChange}
-                        logText={logsByJob[job.job_id]?.text ?? ''}
-                        logLoading={logLoadingId === job.job_id}
-                        diffData={diffsByJob[job.job_id] ?? null}
-                        diffLoading={diffLoadingId === job.job_id}
-                        onRefreshLogs={() => void loadLogs(job.job_id, false)}
-                        onRefreshDiff={() => void loadDiff(job.job_id)}
-                        onToast={pushToast}
-                        busy={busyJobId === job.job_id}
-                        onStop={(id) => void handleStopJob(id)}
-                        onApply={(id) => void handleApplyJob(id, false)}
-                        onUndo={(id) => void handleUndoJob(id, false)}
-                        onDiscard={(id) => void handleDiscardJob(id)}
-                      />
-                    )}
-                    onStop={(id) => void handleStopJob(id)}
-                    onApply={(id) => void handleApplyJob(id, false)}
-                    onUndo={(id) => void handleUndoJob(id, false)}
-                    onDiscard={(id) => void handleDiscardJob(id)}
-                    onLoadMore={
-                      state.jobs.length > visibleJobCount
-                        ? () => setVisibleJobCount((prev) => prev + PAGE_STEP)
-                        : undefined
-                    }
-                    onResetLimit={
-                      visibleJobCount > PAGE_STEP
-                        ? () => setVisibleJobCount(PAGE_STEP)
-                        : undefined
-                    }
-                  />
-                </section>
-              ) : (
-                /* Monitor Mode: 01 Live Inspector ON TOP -> 02 Stepped Queue (+10) BELOW */
-                <div className="space-y-5">
+              {/* Main View Area with smooth Optical view-mode transition (Minimal Accordion vs Monitor Split) */}
+              <OpticalCollapse open contentKey={state.view_mode} slide allowOverflowWhenSettled>
+                {state.view_mode === 'minimal' ? (
                   <section className="space-y-2">
-                    <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                      01 / 实时监控检视
-                    </div>
-                    <LogDiffViewer
-                      job={selectedJob}
-                      activeTab={viewerTab}
-                      onTabChange={handleTabChange}
-                      logText={selectedJob ? (logsByJob[selectedJob.job_id]?.text ?? '') : ''}
-                      logLoading={Boolean(selectedJob && logLoadingId === selectedJob.job_id)}
-                      diffData={selectedJob ? (diffsByJob[selectedJob.job_id] ?? null) : null}
-                      diffLoading={Boolean(selectedJob && diffLoadingId === selectedJob.job_id)}
-                      onRefreshLogs={() => {
-                        if (selectedJob) void loadLogs(selectedJob.job_id, false);
-                      }}
-                      onRefreshDiff={() => {
-                        if (selectedJob) void loadDiff(selectedJob.job_id);
-                      }}
-                      onToast={pushToast}
-                      busy={Boolean(selectedJob && busyJobId === selectedJob.job_id)}
-                      onStop={(id) => void handleStopJob(id)}
-                      onApply={(id) => void handleApplyJob(id, false)}
-                      onUndo={(id) => void handleUndoJob(id, false)}
-                      onDiscard={(id) => void handleDiscardJob(id)}
-                    />
-                  </section>
-
-                  <section className="space-y-2">
-                    <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                      02 / 任务队列 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
-                      <span className="optical-tabular">{state.jobs.length}</span>
+                    <div className="flex items-center justify-between px-1">
+                      <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                        任务列表 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
+                        <span className="optical-tabular">{state.jobs.length}</span>
+                      </div>
                     </div>
 
                     <JobListPanel
-                      mode="compact"
+                      mode="accordion"
                       jobs={visibleJobs}
                       totalCount={state.jobs.length}
                       stepSize={PAGE_STEP}
                       selectedJobId={selectedJob?.job_id ?? null}
+                      expandedJobId={expandedJobId}
                       busyJobId={busyJobId}
                       onSelect={(id) => {
                         setSelectedJobId(id);
+                        setExpandedJobId(id);
                         void refreshState(id, true);
                       }}
+                      onToggleExpand={(id) => {
+                        if (expandedJobId === id) {
+                          setExpandedJobId(null);
+                        } else {
+                          setSelectedJobId(id);
+                          setExpandedJobId(id);
+                          void refreshState(id, true);
+                        }
+                      }}
+                      renderExpandedBody={(job) => (
+                        <LogDiffViewer
+                          embedded
+                          job={selectedJob?.job_id === job.job_id ? selectedJob : job}
+                          activeTab={viewerTab}
+                          onTabChange={handleTabChange}
+                          logText={logsByJob[job.job_id]?.text ?? ''}
+                          logLoading={logLoadingId === job.job_id}
+                          diffData={diffsByJob[job.job_id] ?? null}
+                          diffLoading={diffLoadingId === job.job_id}
+                          onRefreshLogs={() => void loadLogs(job.job_id, false)}
+                          onRefreshDiff={() => void loadDiff(job.job_id)}
+                          onToast={pushToast}
+                          busy={busyJobId === job.job_id}
+                          onStop={(id) => void handleStopJob(id)}
+                          onApply={(id) => void handleApplyJob(id, false)}
+                          onUndo={(id) => void handleUndoJob(id, false)}
+                          onDiscard={(id) => void handleDiscardJob(id)}
+                        />
+                      )}
                       onStop={(id) => void handleStopJob(id)}
                       onApply={(id) => void handleApplyJob(id, false)}
                       onUndo={(id) => void handleUndoJob(id, false)}
@@ -863,8 +760,72 @@ export function App() {
                       }
                     />
                   </section>
-                </div>
-              )}
+                ) : (
+                  /* Monitor Mode: 01 Live Inspector ON TOP -> 02 Stepped Queue (+10) BELOW */
+                  <div className="space-y-5">
+                    <section className="space-y-2">
+                      <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                        01 / 实时监控检视
+                      </div>
+                      <LogDiffViewer
+                        job={selectedJob}
+                        activeTab={viewerTab}
+                        onTabChange={handleTabChange}
+                        logText={selectedJob ? (logsByJob[selectedJob.job_id]?.text ?? '') : ''}
+                        logLoading={Boolean(selectedJob && logLoadingId === selectedJob.job_id)}
+                        diffData={selectedJob ? (diffsByJob[selectedJob.job_id] ?? null) : null}
+                        diffLoading={Boolean(selectedJob && diffLoadingId === selectedJob.job_id)}
+                        onRefreshLogs={() => {
+                          if (selectedJob) void loadLogs(selectedJob.job_id, false);
+                        }}
+                        onRefreshDiff={() => {
+                          if (selectedJob) void loadDiff(selectedJob.job_id);
+                        }}
+                        onToast={pushToast}
+                        busy={Boolean(selectedJob && busyJobId === selectedJob.job_id)}
+                        onStop={(id) => void handleStopJob(id)}
+                        onApply={(id) => void handleApplyJob(id, false)}
+                        onUndo={(id) => void handleUndoJob(id, false)}
+                        onDiscard={(id) => void handleDiscardJob(id)}
+                      />
+                    </section>
+
+                    <section className="space-y-2">
+                      <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                        02 / 任务队列 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
+                        <span className="optical-tabular">{state.jobs.length}</span>
+                      </div>
+
+                      <JobListPanel
+                        mode="compact"
+                        jobs={visibleJobs}
+                        totalCount={state.jobs.length}
+                        stepSize={PAGE_STEP}
+                        selectedJobId={selectedJob?.job_id ?? null}
+                        busyJobId={busyJobId}
+                        onSelect={(id) => {
+                          setSelectedJobId(id);
+                          void refreshState(id, true);
+                        }}
+                        onStop={(id) => void handleStopJob(id)}
+                        onApply={(id) => void handleApplyJob(id, false)}
+                        onUndo={(id) => void handleUndoJob(id, false)}
+                        onDiscard={(id) => void handleDiscardJob(id)}
+                        onLoadMore={
+                          state.jobs.length > visibleJobCount
+                            ? () => setVisibleJobCount((prev) => prev + PAGE_STEP)
+                            : undefined
+                        }
+                        onResetLimit={
+                          visibleJobCount > PAGE_STEP
+                            ? () => setVisibleJobCount(PAGE_STEP)
+                            : undefined
+                        }
+                      />
+                    </section>
+                  </div>
+                )}
+              </OpticalCollapse>
             </>
           ) : null}
         </main>
@@ -877,6 +838,7 @@ export function App() {
         defaultBackend={state?.default_backend ?? 'auto'}
         backends={state?.backends ?? []}
         secrets={state?.secrets ?? {}}
+        secretSlots={state?.secret_slots ?? []}
         adapterSchemas={state?.adapter_schemas ?? {}}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}

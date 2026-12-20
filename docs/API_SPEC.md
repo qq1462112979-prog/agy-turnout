@@ -115,16 +115,16 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?` | 返回当前模式开关、后端状态、声明式 `adapter_schemas` / `secret_specs`、任务列表及选中任务元数据。 |
+| `turnout_ui_state` | `job_id?` | 返回当前模式开关、后端状态、声明式 `adapter_schemas` / `secret_specs` / `secret_slots`（零回显多槽位元数据）、任务列表及选中任务元数据。 |
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
 | `turnout_ui_apply` | `job_id`, `force?` | 前置冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动（支持 `completed` 及保留工作树的 `reverted` 任务重新应用） -> 标记 `applied`。 |
-| `turnout_ui_undo` | `job_id`, `force?` | 校验合入后 SHA-256 -> 无冲突时恢复快照并删除新增文件 -> 标记 `reverted`。 |
+| `turnout_ui_undo` | `job_id`, `force?` | 校验合入后 SHA-256 -> 无冲突时恢复快照、删除新增文件并安全递归清理变空的父目录 -> 标记 `reverted`。 |
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，随 `turnout_list` 输出策略提示）。 |
-| `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪布尔态（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并安全写入/清空本地 `${PLUGIN_DATA}/.env` 密钥库（不回显）。 |
+| `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并管理 `${PLUGIN_DATA}/secrets_vault.json`（支持同环境变量多槽位切换与安全自定义环境变量名，自动同步活跃槽位至 `.env`，零回显）。 |
 
 ---
 
@@ -244,8 +244,8 @@ running --(stop)--> stopped --(discard)--> discarded
 - **冲突保护**：
   - `apply` 前：主工作区目标文件相对 Worktree 基准 commit 已存在未提交修改 -> 默认返回 `APPLY_CONFLICT`（除非 `--force`）。
   - `undo` 前：主工作区目标文件当前原始字节 SHA-256 不等于 `post_sha256`（或 `created` 文件被后续修改）-> 默认返回 `UNDO_CONFLICT`（除非 `--force`）。
-- **原子性**：`manifest.json` 使用临时文件 + `os.replace` 写入；`apply` 中途异常尝试按已落盘备份回滚。
-- **待细化边界**：超出 `max_snapshot_file_bytes` 的大文件或二进制文件拒绝自动快照并告警；`undo` 删除 `created` 文件后是否递归清理空父目录；`.gitignore` 忽略文件如何提示；多任务先后 `apply` 同一文件时的回滚顺序提示。
+- **原子性**：`manifest.json` 使用临时文件 + `os.replace` 写入；`apply` 中途异常尝试按已落盘备份回滚；`undo` 删除 `created` 文件后递归清理变空的父目录（严格限定在 `repo_root` 内，永不删除仓库根或非空目录）。
+- **待细化边界**：超出 `max_snapshot_file_bytes` 的大文件或二进制文件拒绝自动快照并告警；`.gitignore` 忽略文件如何提示；多任务先后 `apply` 同一文件时的回滚顺序提示。
 
 ---
 

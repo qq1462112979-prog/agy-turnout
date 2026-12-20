@@ -12,6 +12,7 @@ import type {
   AdapterUiSchema,
   BackendSummary,
   SaveSettingsArgs,
+  SecretSlot,
   SecretSpec,
   SecretStatusItem,
 } from '../types';
@@ -23,6 +24,7 @@ export interface SettingsDrawerProps {
   defaultBackend: string;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
+  secretSlots?: SecretSlot[];
   adapterSchemas?: Record<string, AdapterUiSchema>;
   modelChoices: Record<string, string[]>;
   modelsLoading: boolean;
@@ -30,6 +32,15 @@ export interface SettingsDrawerProps {
   onRefreshModels: (backend: string) => void;
   onSaveSettings: (args: SaveSettingsArgs) => Promise<void>;
 }
+
+const COMMON_SECRET_KEYS: readonly string[] = [
+  'DEEPSEEK_API_KEY',
+  'OPENCODE_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GEMINI_API_KEY',
+];
 
 const THEME_OPTIONS: readonly { value: OpticalTheme; label: string }[] = [
   { value: 'oled', label: '纯黑' },
@@ -170,13 +181,6 @@ function InlineSegmentedRow<T extends string>(props: {
   );
 }
 
-function secretSourceBadge(item?: SecretStatusItem): string {
-  if (!item?.configured) return '未配置';
-  if (item.source === 'vault') return '保险箱';
-  if (item.source === 'env') return '环境变量';
-  return '已配置';
-}
-
 export function SettingsDrawer(props: SettingsDrawerProps) {
   const {
     open,
@@ -184,6 +188,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     defaultBackend,
     backends,
     secrets,
+    secretSlots = [],
     adapterSchemas,
     modelChoices,
     modelsLoading,
@@ -203,10 +208,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [strongModel, setStrongModel] = useState<string>('');
   const [optionDraft, setOptionDraft] = useState<Record<string, unknown>>({});
 
-  // Targeted per-key inline edit state (current backend secrets only)
-  const [editingSecretKey, setEditingSecretKey] = useState<string | null>(null);
-  const [secretDraft, setSecretDraft] = useState<string>('');
-  const [busySecretKey, setBusySecretKey] = useState<string | null>(null);
+  // Multi-slot + custom env secret management (clean minimal row list)
+  const [addingSecret, setAddingSecret] = useState<boolean>(false);
+  const [newSecretKey, setNewSecretKey] = useState<string>('');
+  const [newSecretLabel, setNewSecretLabel] = useState<string>('');
+  const [newSecretValue, setNewSecretValue] = useState<string>('');
+  const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
+  const [editSlotValue, setEditSlotValue] = useState<string>('');
+  const [editSlotLabel, setEditSlotLabel] = useState<string>('');
+  const [busySecretId, setBusySecretId] = useState<string | null>(null);
 
   const backendRailRef = useRef<HTMLDivElement | null>(null);
   const autoRequestedBackends = useRef<Set<string>>(new Set());
@@ -223,6 +233,41 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     () => activeSchema?.secrets ?? [],
     [activeSchema],
   );
+
+  const scopedSlots: SecretSlot[] = useMemo(() => {
+    if (!backend) return [];
+    return secretSlots.filter(
+      (slot) => slot.backend === backend.name || slot.backend === '*',
+    );
+  }, [backend, secretSlots]);
+
+  const unconfiguredSpecs: SecretSpec[] = useMemo(() => {
+    const configuredKeys = new Set(scopedSlots.map((s) => s.env_key));
+    return backendSecrets.filter((spec) => !configuredKeys.has(spec.key));
+  }, [backendSecrets, scopedSlots]);
+
+  const secretKeyOptions: ComboboxOption[] = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const pushKey = (k: string) => {
+      if (!seen.has(k)) {
+        seen.add(k);
+        ordered.push(k);
+      }
+    };
+    backendSecrets.forEach((s) => pushKey(s.key));
+    scopedSlots.forEach((s) => pushKey(s.env_key));
+    COMMON_SECRET_KEYS.forEach(pushKey);
+    return ordered.map((k) => ({ value: k, label: k }));
+  }, [backendSecrets, scopedSlots]);
+
+  const slotCountByKey = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const s of scopedSlots) {
+      counts[s.env_key] = (counts[s.env_key] ?? 0) + 1;
+    }
+    return counts;
+  }, [scopedSlots]);
 
   const backendKey = backend
     ? [
@@ -264,6 +309,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       }
     }
     setOptionDraft(nextDraft);
+    setAddingSecret(false);
+    setEditingSlotId(null);
+    setNewSecretValue('');
+    setEditSlotValue('');
     // Re-hydrate draft only when selected backend or persisted config changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backendKey]);
@@ -331,29 +380,72 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     });
   };
 
-  const handleWriteSecret = async (key: string) => {
-    const val = secretDraft.trim();
-    if (!val) return;
-    setBusySecretKey(key);
+  const handleAddSecretSlot = async () => {
+    if (!backend) return;
+    const key = newSecretKey.trim().toUpperCase();
+    const val = newSecretValue.trim();
+    if (!key || !val) return;
+    setBusySecretId('__add__');
     try {
-      await onSaveSettings({ secret_key: key, secret_value: val });
-      setSecretDraft('');
-      setEditingSecretKey(null);
+      await onSaveSettings({
+        secret_action: 'add',
+        secret_backend: backend.name,
+        secret_key: key,
+        secret_label: newSecretLabel.trim() || undefined,
+        secret_value: val,
+      });
+      setNewSecretValue('');
+      setNewSecretLabel('');
+      setAddingSecret(false);
     } finally {
-      setBusySecretKey(null);
+      setBusySecretId(null);
     }
   };
 
-  const handleClearSecret = async (key: string) => {
-    setBusySecretKey(key);
+  const handleUpdateSecretSlot = async (slotId: string) => {
+    const val = editSlotValue.trim();
+    const lbl = editSlotLabel.trim();
+    if (!val && !lbl) return;
+    setBusySecretId(slotId);
     try {
-      await onSaveSettings({ clear_secret_key: key });
-      if (editingSecretKey === key) {
-        setSecretDraft('');
-        setEditingSecretKey(null);
+      await onSaveSettings({
+        secret_action: 'update',
+        secret_id: slotId,
+        ...(val ? { secret_value: val } : {}),
+        ...(lbl ? { secret_label: lbl } : {}),
+      });
+      setEditSlotValue('');
+      setEditingSlotId(null);
+    } finally {
+      setBusySecretId(null);
+    }
+  };
+
+  const handleActivateSecretSlot = async (slotId: string) => {
+    setBusySecretId(slotId);
+    try {
+      await onSaveSettings({
+        secret_action: 'activate',
+        secret_id: slotId,
+      });
+    } finally {
+      setBusySecretId(null);
+    }
+  };
+
+  const handleDeleteSecretSlot = async (slotId: string) => {
+    setBusySecretId(slotId);
+    try {
+      await onSaveSettings({
+        secret_action: 'delete',
+        secret_id: slotId,
+      });
+      if (editingSlotId === slotId) {
+        setEditingSlotId(null);
+        setEditSlotValue('');
       }
     } finally {
-      setBusySecretKey(null);
+      setBusySecretId(null);
     }
   };
 
@@ -450,12 +542,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     [backends],
   );
 
-  const activeEditingSpec = backendSecrets.find((s) => s.key === editingSecretKey) ?? null;
-  const lastEditingSpecRef = useRef<SecretSpec | null>(null);
-  if (activeEditingSpec) {
-    lastEditingSpecRef.current = activeEditingSpec;
+  const activeEditingSlot = scopedSlots.find((s) => s.id === editingSlotId) ?? null;
+  const lastEditingSlotRef = useRef<SecretSlot | null>(null);
+  if (activeEditingSlot) {
+    lastEditingSlotRef.current = activeEditingSlot;
   }
-  const renderedEditingSpec = activeEditingSpec ?? lastEditingSpecRef.current;
+  const renderedEditingSlot = activeEditingSlot ?? lastEditingSlotRef.current;
 
   return (
     <>
@@ -515,8 +607,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                       aria-selected={item.name === activeBackend}
                       onClick={() => {
                         setActiveBackend(item.name);
-                        setEditingSecretKey(null);
-                        setSecretDraft('');
+                        setAddingSecret(false);
+                        setEditingSlotId(null);
+                        setEditSlotValue('');
                       }}
                     >
                       <span
@@ -590,128 +683,272 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
                   {(activeSchema?.options ?? []).map((spec) => renderSchemaOption(spec))}
 
-                  {/* Current-Backend Native Borderless Secret Table (supports 1..N keys per agent) */}
-                  {backendSecrets.length > 0 ? (
-                    <div className="px-3.5 py-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-ink-primary">本地密钥凭据</span>
-                        <span className="text-[10px] text-ink-subtle">仅存本机，不回显</span>
-                      </div>
+                  {/* Minimal Current-Backend Secret List (multi-slot relay + custom env keys) */}
+                  <div className="px-3.5 py-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-ink-primary">本地密钥</span>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => {
+                          if (!addingSecret) {
+                            setNewSecretKey(
+                              unconfiguredSpecs[0]?.key ?? backendSecrets[0]?.key ?? 'OPENAI_API_KEY',
+                            );
+                            setNewSecretLabel('');
+                            setNewSecretValue('');
+                            setEditingSlotId(null);
+                          }
+                          setAddingSecret((prev) => !prev);
+                        }}
+                        className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                      >
+                        {addingSecret ? '收起' : '+ 添加密钥'}
+                      </button>
+                    </div>
 
-                      <div className="overflow-x-auto">
-                        <table className="optical-table w-full table-fixed text-left border-t border-b border-divider">
-                          <thead>
-                            <tr className="text-[10px] font-mono uppercase tracking-wider text-ink-subtle border-b border-divider">
-                              <th className="py-1.5 pr-2 font-normal">凭据键名</th>
-                              <th className="py-1.5 px-2 w-[68px] font-normal">状态</th>
-                              <th className="py-1.5 pl-2 w-[92px] text-right font-normal">操作</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-divider text-[11px]">
-                            {backendSecrets.map((spec) => {
-                              const status = secrets[spec.key];
-                              const isConfigured = status?.configured === true;
-                              const inVault = isConfigured && status?.source === 'vault';
-                              const isEditing = editingSecretKey === spec.key;
-                              const isBusy = saving || busySecretKey === spec.key;
-
-                              return (
-                                <tr key={spec.key}>
-                                  <td className="py-2 pr-2 align-middle">
-                                    <div className="flex items-center gap-1.5 min-w-0">
-                                      <span
-                                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                          isConfigured
-                                            ? 'bg-status-success'
-                                            : spec.required_for_headless
-                                              ? 'bg-status-warning'
-                                              : 'bg-ink-subtle'
-                                        }`}
-                                        aria-hidden="true"
-                                      />
-                                      <span
-                                        className="font-mono text-ink-primary truncate"
-                                        title={spec.key}
-                                      >
-                                        {spec.key}
-                                      </span>
-                                    </div>
-                                  </td>
-                                  <td className="py-2 px-2 align-middle whitespace-nowrap text-ink-muted">
-                                    {secretSourceBadge(status)}
-                                  </td>
-                                  <td className="py-2 pl-2 align-middle text-right whitespace-nowrap">
-                                    <div className="inline-flex items-center justify-end gap-1">
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() => {
-                                          if (isEditing) {
-                                            setEditingSecretKey(null);
-                                            setSecretDraft('');
-                                          } else {
-                                            setEditingSecretKey(spec.key);
-                                            setSecretDraft('');
-                                          }
-                                        }}
-                                        className="optical-btn-tonal rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
-                                      >
-                                        {isEditing ? '收起' : isConfigured ? '更新' : '配置'}
-                                      </button>
-                                      {inVault ? (
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => void handleClearSecret(spec.key)}
-                                          title={`清除 ${spec.key}`}
-                                          className="optical-btn-ghost rounded-full px-1.5 py-0.5 text-[10px] text-status-danger cursor-pointer disabled:opacity-50"
-                                        >
-                                          清除
-                                        </button>
-                                      ) : null}
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-
-                      <OpticalCollapse open={Boolean(activeEditingSpec)}>
-                        {renderedEditingSpec ? (
-                          <div className="pt-1.5 flex items-center gap-2">
+                    {/* Smooth collapsible Add Secret form (spacing inside so closing never jumps) */}
+                    <OpticalCollapse open={addingSecret} allowOverflowWhenSettled>
+                      <div className="pt-2.5">
+                        <div className="rounded-opt-md bg-surface-2 p-2.5 space-y-2">
+                          <div className="flex items-center gap-2">
+                            <OpticalCombobox
+                              value={newSecretKey}
+                              onChange={(v) => setNewSecretKey(v.toUpperCase())}
+                              options={secretKeyOptions}
+                              placeholder="环境变量名（如 OPENAI_API_KEY）"
+                              ariaLabel="凭据环境变量名"
+                              mono
+                            />
+                            <div className="optical-prism prism-focus-within rounded-opt-md w-[88px] shrink-0">
+                              <input
+                                type="text"
+                                value={newSecretLabel}
+                                onChange={(e) => setNewSecretLabel(e.target.value)}
+                                placeholder="备注(选填)"
+                                aria-label="密钥备注"
+                                maxLength={24}
+                                className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
+                              />
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
                             <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
                               <input
                                 type="password"
-                                value={secretDraft}
-                                onChange={(event) => setSecretDraft(event.target.value)}
-                                onKeyDown={(event) => {
-                                  if (event.key === 'Enter' && secretDraft.trim()) {
-                                    event.preventDefault();
-                                    void handleWriteSecret(renderedEditingSpec.key);
+                                value={newSecretValue}
+                                onChange={(e) => setNewSecretValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && newSecretKey.trim() && newSecretValue.trim()) {
+                                    e.preventDefault();
+                                    void handleAddSecretSlot();
                                   }
                                 }}
-                                placeholder={`输入 ${renderedEditingSpec.key}`}
-                                aria-label={`输入 ${renderedEditingSpec.key}`}
+                                placeholder="粘贴 API Key（仅存本机，不回显）"
+                                aria-label="粘贴 API Key"
                                 autoComplete="off"
                                 spellCheck={false}
-                                className="w-full rounded-opt-md bg-surface-2 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none transition-colors duration-150"
+                                className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
                               />
                             </div>
                             <button
                               type="button"
-                              disabled={saving || busySecretKey === renderedEditingSpec.key || !secretDraft.trim()}
-                              onClick={() => void handleWriteSecret(renderedEditingSpec.key)}
+                              disabled={
+                                saving ||
+                                busySecretId === '__add__' ||
+                                !newSecretKey.trim() ||
+                                !newSecretValue.trim()
+                              }
+                              onClick={() => void handleAddSecretSlot()}
                               className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                             >
-                              {busySecretKey === renderedEditingSpec.key ? '写入中…' : '写入'}
+                              {busySecretId === '__add__' ? '写入中…' : '添加'}
                             </button>
                           </div>
-                        ) : null}
-                      </OpticalCollapse>
+                        </div>
+                      </div>
+                    </OpticalCollapse>
+
+                    {/* Clean minimal rows: configured vault slots + unconfigured recommended specs */}
+                    <div className="mt-2 space-y-1.5">
+                      {scopedSlots.map((slot) => {
+                        const isEditing = editingSlotId === slot.id;
+                        const isBusy = saving || busySecretId === slot.id;
+                        const showLabel =
+                          (slotCountByKey[slot.env_key] ?? 0) > 1 || slot.label !== '默认';
+
+                        return (
+                          <div
+                            key={slot.id}
+                            className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  slot.active ? 'bg-status-success' : 'bg-ink-subtle'
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <span
+                                className="font-mono text-[11px] text-ink-primary truncate"
+                                title={slot.env_key}
+                              >
+                                {slot.env_key}
+                              </span>
+                              {showLabel ? (
+                                <span className="text-[10px] text-ink-muted truncate shrink-0 max-w-[76px]">
+                                  {slot.label}
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              {!slot.active ? (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleActivateSecretSlot(slot.id)}
+                                  className="optical-btn-tonal rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                                >
+                                  启用
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  if (isEditing) {
+                                    setEditingSlotId(null);
+                                    setEditSlotValue('');
+                                  } else {
+                                    setAddingSecret(false);
+                                    setEditingSlotId(slot.id);
+                                    setEditSlotLabel(slot.label);
+                                    setEditSlotValue('');
+                                  }
+                                }}
+                                className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                {isEditing ? '收起' : '更新'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleDeleteSecretSlot(slot.id)}
+                                title={`删除 ${slot.env_key}（${slot.label}）`}
+                                className="optical-btn-ghost rounded-full px-1.5 py-0.5 text-[10px] text-status-danger cursor-pointer disabled:opacity-50"
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {unconfiguredSpecs.map((spec) => {
+                        const envReady = secrets[spec.key]?.source === 'env';
+                        return (
+                          <div
+                            key={spec.key}
+                            className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  envReady
+                                    ? 'bg-status-success'
+                                    : spec.required_for_headless
+                                      ? 'bg-status-warning'
+                                      : 'bg-ink-subtle'
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <span
+                                className="font-mono text-[11px] text-ink-secondary truncate"
+                                title={spec.key}
+                              >
+                                {spec.key}
+                              </span>
+                              {envReady ? (
+                                <span className="text-[10px] text-ink-muted shrink-0">环境变量</span>
+                              ) : null}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => {
+                                setEditingSlotId(null);
+                                setNewSecretKey(spec.key);
+                                setNewSecretLabel('');
+                                setNewSecretValue('');
+                                setAddingSecret(true);
+                              }}
+                              className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                            >
+                              配置
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      {scopedSlots.length === 0 && unconfiguredSpecs.length === 0 ? (
+                        <div className="text-[11px] text-ink-subtle py-1">
+                          暂无已存密钥，点击右上角「+ 添加密钥」即可添加
+                        </div>
+                      ) : null}
                     </div>
-                  ) : null}
+
+                    {/* Inline update drawer for a selected slot */}
+                    <OpticalCollapse open={Boolean(activeEditingSlot)}>
+                      {renderedEditingSlot ? (
+                        <div className="pt-2">
+                          <div className="rounded-opt-md bg-surface-2 p-2 flex items-center gap-2">
+                            <div className="optical-prism prism-focus-within rounded-opt-md w-[80px] shrink-0">
+                              <input
+                                type="text"
+                                value={editSlotLabel}
+                                onChange={(e) => setEditSlotLabel(e.target.value)}
+                                placeholder="备注"
+                                aria-label="更新备注"
+                                maxLength={24}
+                                className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
+                              />
+                            </div>
+                            <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
+                              <input
+                                type="password"
+                                value={editSlotValue}
+                                onChange={(e) => setEditSlotValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && (editSlotValue.trim() || editSlotLabel.trim())) {
+                                    e.preventDefault();
+                                    void handleUpdateSecretSlot(renderedEditingSlot.id);
+                                  }
+                                }}
+                                placeholder={`新 ${renderedEditingSlot.env_key}（留空仅改备注）`}
+                                aria-label={`更新 ${renderedEditingSlot.env_key}`}
+                                autoComplete="off"
+                                spellCheck={false}
+                                className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              disabled={
+                                saving ||
+                                busySecretId === renderedEditingSlot.id ||
+                                (!editSlotValue.trim() && !editSlotLabel.trim())
+                              }
+                              onClick={() => void handleUpdateSecretSlot(renderedEditingSlot.id)}
+                              className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                            >
+                              保存
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+                    </OpticalCollapse>
+                  </div>
 
                   <div className="flex items-center justify-end px-3.5 py-3">
                     <button

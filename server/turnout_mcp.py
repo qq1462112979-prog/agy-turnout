@@ -22,14 +22,19 @@ from server import __version__  # noqa: E402
 from server.adapters import get_adapter_ui_schemas, get_secret_specs
 from server.config import (  # noqa: E402
     TurnoutError,
+    activate_secret_slot,
+    add_secret_slot,
     clear_secret,
+    delete_secret_slot,
     list_backend_models,
+    list_secret_slots,
     list_summary,
     plugin_root,
     save_backend_settings,
     secret_status,
     set_modes,
     set_secret,
+    update_secret_slot,
 )
 from server.jobs import (  # noqa: E402
     apply_job,
@@ -219,6 +224,10 @@ TOOLS: list[dict[str, Any]] = [
                 "cheap_model": {"type": "string"},
                 "strong_model": {"type": "string"},
                 "mode_options": {"type": "object"},
+                "secret_action": {"type": "string", "enum": ["add", "update", "activate", "delete"]},
+                "secret_id": {"type": "string"},
+                "secret_backend": {"type": "string"},
+                "secret_label": {"type": "string"},
                 "secret_key": {"type": "string"},
                 "secret_value": {"type": "string"},
                 "clear_secret_key": {"type": "string"},
@@ -304,6 +313,7 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
         "default_backend": summary.get("default_backend", "auto"),
         "backends": summary["backends"],
         "secrets": summary.get("secrets", {}),
+        "secret_slots": summary.get("secret_slots", []),
         "adapter_schemas": get_adapter_ui_schemas(),
         "secret_specs": get_secret_specs(),
         "jobs": jobs,
@@ -386,14 +396,41 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
             backend = str(params.get("backend", "opencode"))
             res = list_backend_models(backend)
             res["secrets"] = secret_status()
+            res["secret_slots"] = list_secret_slots()
             return _ok_result("ok", res)
 
         if name == "turnout_ui_save_settings":
             secret_result = None
-            if params.get("clear_secret_key"):
-                secret_result = clear_secret(str(params["clear_secret_key"]))
+            secret_action = params.get("secret_action")
+            secret_backend = params.get("secret_backend") or params.get("backend")
+            if secret_action == "add":
+                secret_result = add_secret_slot(
+                    str(params.get("secret_key") or ""),
+                    str(params.get("secret_value") or ""),
+                    backend=str(secret_backend) if secret_backend else None,
+                    label=str(params.get("secret_label") or ""),
+                )
+            elif secret_action == "update":
+                secret_result = update_secret_slot(
+                    str(params.get("secret_id") or ""),
+                    value=str(params["secret_value"]) if params.get("secret_value") is not None else None,
+                    label=str(params["secret_label"]) if params.get("secret_label") is not None else None,
+                )
+            elif secret_action == "activate":
+                secret_result = activate_secret_slot(str(params.get("secret_id") or ""))
+            elif secret_action == "delete":
+                secret_result = delete_secret_slot(str(params.get("secret_id") or ""))
+            elif params.get("clear_secret_key"):
+                secret_result = clear_secret(
+                    str(params["clear_secret_key"]),
+                    backend=str(secret_backend) if secret_backend else None,
+                )
             elif params.get("secret_key") and params.get("secret_value") is not None:
-                secret_result = set_secret(str(params["secret_key"]), str(params["secret_value"]))
+                secret_result = set_secret(
+                    str(params["secret_key"]),
+                    str(params["secret_value"]),
+                    backend=str(secret_backend) if secret_backend else None,
+                )
             res = save_backend_settings(
                 backend=params.get("backend"),
                 enabled=params.get("enabled"),
@@ -403,7 +440,7 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
                 mode_options=params.get("mode_options"),
             )
             if secret_result is not None:
-                res["secret_update"] = {"key": secret_result["key"], "configured": secret_result["configured"]}
+                res["secret_update"] = secret_result
             return _ok_result("saved", res)
 
         raise TurnoutError("INVALID_ARGUMENT", f"未知工具：{name}")

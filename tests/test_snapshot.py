@@ -163,6 +163,41 @@ class TestSnapshot(unittest.TestCase):
             finally:
                 remove_worktree(repo, wt)
 
+    def test_undo_cleans_empty_parent_dirs_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+            (repo / "shared_dir").mkdir()
+            (repo / "shared_dir" / "keep.txt").write_text("keep\n", encoding="utf-8")
+            _git(repo, "add", "shared_dir/keep.txt")
+            _git(repo, "commit", "-m", "add shared keep")
+
+            wt, repo_root, commit = create_worktree("job_snap_dirs", repo, data_dir=data)
+            try:
+                (wt / "nested" / "deep").mkdir(parents=True)
+                (wt / "nested" / "deep" / "only_created.txt").write_text("only created\n", encoding="utf-8")
+                (wt / "shared_dir" / "sub_empty").mkdir(parents=True)
+                (wt / "shared_dir" / "sub_empty" / "created_here.txt").write_text("created here\n", encoding="utf-8")
+
+                apply_worktree_changes("job_snap_dirs", repo_root, wt, commit, data_dir=data)
+                self.assertTrue((repo / "nested" / "deep" / "only_created.txt").exists())
+                self.assertTrue((repo / "shared_dir" / "sub_empty" / "created_here.txt").exists())
+
+                undo_snapshot("job_snap_dirs", data_dir=data)
+                self.assertFalse((repo / "nested" / "deep" / "only_created.txt").exists())
+                self.assertFalse((repo / "nested" / "deep").exists())
+                self.assertFalse((repo / "nested").exists())
+                self.assertFalse((repo / "shared_dir" / "sub_empty").exists())
+                self.assertTrue((repo / "shared_dir").is_dir())
+                self.assertTrue((repo / "shared_dir" / "keep.txt").is_file())
+                self.assertTrue(repo.exists())
+            finally:
+                remove_worktree(repo, wt)
+
 
 if __name__ == "__main__":
     unittest.main()

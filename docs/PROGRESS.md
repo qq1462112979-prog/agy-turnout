@@ -4,12 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.0 委派意愿 4 档滑块、「取消撤回（重新应用）」、全量前端去重、`ResizeObserver` 零跳变 `OpticalCollapse` 动态高度过渡及当前后端无框密钥表全部落地（31/31 Python 单测 + `tsc --noEmit` + Vite 单文件面板 1004.6 KB + 0 SSOT 违规 + 前端模板 11/11 单测与全量构建全通过，并已同步上线）
+- **当前阶段**：v1.0 交互与模板双向深修完成（4 档委派意愿分段胶囊、通透无框毛玻璃冲突确认框、零跳变 `OpticalCollapse` 根修与精简↔监控视图切换动画、监控队列 `.optical-luma-list` 亮度阶梯聚焦、顶层动态等距 Toast、多槽位+自定义环境变量本地密钥保险箱与 `undo` 空父目录清理单测全部落地；33/33 Python 单测 + 1011.6 KB 单文件面板 + 0 SSOT 违规 + 模板 11/11 测试与全量构建全过，并已同步上线）
 - **下一步动作**：
-  1. 重启 Antigravity 或重载 MCP 服务释放旧常驻 Python 进程，实测 DSH 启用/无头真跑、委派意愿拉条与「撤回 -> 重新应用」完整闭环。
-  2. 待用户确认是否开启 `undo` 空父目录清理。
-- **当前阻塞项**：重启/重载 MCP 后即可启用新版后端；本机无 `agy` CLI。
-- **待用户决策**：是否开启 `undo` 空父目录清理。
+  1. 重启 Antigravity 或重载 MCP 服务加载新版后端与面板，实测多槽位密钥增删切换、通透毛玻璃冲突弹窗、顶层动态间距通知与全站动画手感。
+  2. 启用 `dsh` 并实跑一次真实无头任务验收。
+- **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
+- **待用户决策**：无。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -21,9 +21,9 @@
 - [ ] PoC-4（部分）：已确认本机无 `agy` CLI（仅 Desktop 应用），已完成结构化 manifest 断言；已实测 `python3` 为商店占位符、`python` 为 3.14.7
 - [x] v1.0 核心模块：`config.py` / `adapters.py` / `worktree.py` / `snapshot.py` / `jobs.py` / `ctl.py` / `turnout_mcp.py`
 - [x] 插件清单与入口：`plugin.json` / `mcp_config.json` / `config.example.json` / `rules/AGENTS.md` / `skills/turnout/SKILL.md` / `bin/turnoutctl(.cmd)` / `ui/panel.html`
-- [x] Optical Lens SSOT 面板与设置重构：`ui-src/`（`OpticalCombobox` 绑定下拉 + 实体色阶分组卡片 + 单行化配置项 + 100% 声明式后端选项渲染，零自定义 CSS）编译为单文件离线 `ui/panel.html`（978.3 KB）
+- [x] Optical Lens SSOT 面板与设置重构：`ui-src/`（`OpticalCombobox` 绑定下拉 + 实体色阶分组卡片 + 单行化配置项 + 100% 声明式后端选项渲染 + 多槽位自定义密钥管理 + 亮度阶梯聚焦，零自定义 CSS）编译为单文件离线 `ui/panel.html`（1011.6 KB）
 - [x] 傻瓜式设置后端与可插拔适配器注册表：`server/adapters/`（`base.py` / `opencode.py` / `dsh.py` / `__init__.py`）实现新增 Agent 零核心代码改动扩展
-- [x] 自动化测试矩阵（`tests/` 共 29 个测试全部通过，覆盖可插拔适配器注册、DSH `--patch` 与 JSON 流解析、限额识别、快照冲突与前置 Token 预算）
+- [x] 自动化测试矩阵（`tests/` 共 33 个测试全部通过，覆盖可插拔适配器注册、DSH `--patch` 与 JSON 流解析、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -47,18 +47,14 @@
 | 前端操作按钮判定 | 旧版 `format.ts` 检查不存在的 `use_worktree`/`snapshot_id`，导致真实后端任务的「应用/撤回/丢弃」按钮全部隐藏 | 后端 `list_jobs()` 统一输出 `can_apply`/`can_undo`/`can_discard` SSOT 布尔位，前端优先读取并兼容 `worktree_path` / `status === 'applied'` |
 | 根视口滚动条抖动 | 展开折叠卡片跨越 `100vh` 时原生滚动条突然出现，挤压页面横向宽度 | 在 Optical Lens SSOT `optical-tokens.css` 的 `html` 节点声明 `scrollbar-gutter: stable;`（不同时加于 `body`），局部定高容器统一用 `OpticalScrollArea` 悬浮滚动条 |
 | 后台任务实时可见 | 侧栏空闲打开时停用轮询会导致新委派的运行中任务无法自动显现 | 采用页面可见性感知的零 Token 后台轮询（运行中 1.8s / 空闲可见 4.0s / 隐藏暂停），新运行任务自动置顶聚焦 |
-| 卡片展开过冲与标签切高跳变 | `list_jobs()` 与 `get_job_status()` 的 `summary` 截断不一致导致展开先过高再回跳；硬切 Tab/后端引发页面闪跳 | 统一 `list_jobs()` 摘要截断上限（1500 字）+ 按 `job_id` 缓存日志/Diff；全站与模板升级为 `ResizeObserver` 驱动的 `OpticalCollapse`（支持 `open` 与 `contentKey` 动态高度平滑过渡 + 轻交叉淡入） |
+| 卡片展开过冲与标签切高跳变 | 初始 `return null` 致首展无动画、JSX 写死 `data-animate="false"` 致重渲染打断过渡、父级 `space-y` 致收起残余空行跳变 | `OpticalCollapse` 保持外层常驻 + ref 管理 `data-animate` + 同步回流提交起点 + RO 展开防抢跑锁；所有折叠间距一律写在子元素内部 `pt-*`（同步回写模板） |
+| 通知被抽屉遮挡与展开间距不均 | 原模板 `--opt-z-toast: 60` 低于抽屉（`75`）且槽位写死 `height: 64px` 致单行通知空隙过大 | 提至最顶层 `--opt-z-toast: 90` 移出遮罩 `inert`；由 `ResizeObserver` 实测每卡高度按统一 `8px` 间距动态算 `--toast-expanded-y`（同步回写模板） |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：完成重启实测 10 项反馈闭环（并行委派 3 个 `opencode` 免费子代理 18s–25s 一次全过）：改用 4 档滑动分段胶囊联动自动/手动委派、升级通透无框毛玻璃冲突框、根修 `OpticalCollapse` 三重动画缺陷并补齐精简↔监控视图切换动画、接入 `.optical-luma-list` 亮度阶梯焦点、落地顶层动态等距 Toast、后端升级多槽位+自定义环境变量密钥保险箱（`secrets_vault.json` 自动迁移并同步 `.env`）并撤回表格改精简行列表、补齐 `undo` 空父目录清理单测；全部核心规范已双向同步至前端模板仓库（33/33 单测 + 1011.6 KB 面板 + 模板 11/11 测试与构建全过）。
 - `2026-12-21`：落地「委派意愿」4 档光学拉条（`conservative`/`balanced`/`aggressive`/`max`，经 `turnout_list` 策略提示生效）、支持 `reverted -> applied` 重新应用（取消撤回，保留 SHA-256 冲突保护）、清除全站重复按钮/控件/提示、将配置页密钥区精简为当前后端无框 `.optical-table`、修复精简卡片展开先过高再回跳根因，并将 `ResizeObserver` 驱动的 `OpticalCollapse` 与动态高度过渡规范回写至前端模板仓库（31/31 单测 + 1004.6 KB 面板 + 模板 11/11 测试与全量构建全过）。
 - `2026-12-20`：完成 12 项交互与排错闭环：顶栏移入「精简/监控」并精简子代理控制卡、监控模式改为「检视在上 + 每 10 条阶梯展开队列在下」、补齐可见性感知零 Token 后台轮询与卡片时间戳/`prompt_preview`、接入 `OpticalCollapse`/下拉动效、合并配置页横向滚轮后端栏与按行靶向密钥列表、升级 Diff 按文件分段与 `+增/-删` 视觉修改量条、在 `agy-turnout` 与 `vercel x optical lens - template` 统一落盘 `html { scrollbar-gutter: stable; }`（30/30 单测 + 1001.1 KB 构建 + 模板 11/11 测试与构建全过）。
 - `2026-12-20`：修复真实任务「应用/撤回/丢弃」按钮缺失 Bug（`list_jobs` + `format.ts` 对齐 SSOT）；将 DSH 模型列表改为零硬编码实时探测（DeepSeek `/models` API + `dsh --dump-config` + 本机包目录）；委派 `opencode` 补齐 `docs/API_SPEC.md` 第 9 节开源适配器开发指南（89.7s, `$0`）；重构主界面为「精简（卡片原地展开摘要/Diff/日志）」vs「监控（限高可折叠队列 + 独立常驻检视器）」并去除 Tab 碰撞底线，30/30 单测与 983.3 KB 构建全过。
 - `2026-12-20`：重构 `server/adapters/` 为可插拔注册表架构（`BackendAdapter` 声明式选项/密钥/命令/模型/输出解析，解耦核心服务与 UI）；实测补齐 DSH `--patch` 动态切模型、`deepseek-v4-pro` 与 `--json` 流解析；按 Optical Lens SSOT 重排配置页（色阶分组卡片 + 行内单行控件 + `OpticalCombobox` 绑定下拉），29/29 单测与 978.3 KB 构建全过。
-- `2026-12-20`：完成全量需求梳理与收尾批次（并行委派 `opencode` 74.5s + 48.0s 零超时全过）：新增 `SUBAGENT_LIMIT_REACHED` 限额/限流识别与回退 AGY 规则、接通 `turnoutctl cleanup`、补齐配置抽屉自动拉模型 / `opencode agent` / `dsh` 密钥提示，同步 `PRD.md` / `API_SPEC.md` / `SKILL.md` 并通过 27/27 单测。
-- `2026-12-20`：落地 Vercel × Optical Lens SSOT React 面板样板（`ui-src/` 编译为 966.7 KB 单文件 `ui/panel.html` 并同步上线）；通过并行委派 `JobListPanel.tsx`（71.6s, 91.7 tok/s）与 `SettingsDrawer.tsx`（51.5s, 210.8 tok/s）实证拆小任务 + 内联契约彻底消除 180s 超时，`tsc --noEmit` 与 25/25 单测一次全过。
-- `2026-12-20`：提交 v1.0 基线 `7b9a01d`；完成 Antigravity 内 `turnout_run` 实战委派（`job_1797767879_3e96c545` 消耗 76.8k 外部免费 Token 完成设置面板 98% 代码，180s 超时强杀正常，人工补齐 6 个事件绑定并通过 JS 校验与 25/25 单测，已同步至运行插件目录）。
-- `2026-12-20`：定位并修复插件未显示根因——Antigravity 跳过 Windows Junction；改用真实目录拷贝后 `GetAllPlugins` 已完整识别 `agy-turnout`（`disabled: false`，含 `turnout` skill、`rules/AGENTS.md`、`agy-turnout_turnout` MCP）。
-- `2026-12-20`：落地 NDJSON 解析（`summary`/`session_id`/`usage`）、`dsh 0.3.0-rc.4` 适配器、傻瓜式设置接口与 `${PLUGIN_DATA}/.env` 密钥库；25/25 单测与 `opencode` 实测通过。
-- `2026-12-20`：完成本机 `config.json` 初始化（启用 `opencode/deepseek-v4.1-flash-free`）并实测通过 `ro` 与 `rw`（worktree→`diff`→`apply`→`undo`）全链路；发现 NDJSON `summary`/`session_id` 待解析优化。
-- `2026-12-20`：提交建库基线 `8f21251`；完成本机环境与 `opencode v2.6.6` 实测；落地 v1.0 全套标准库核心、MCP 服务、CLI、单文件 UI 与 21 项测试（全过）。
-- `2026-12-19`：完成 `git init`、`.gitignore`、原 PRD 归档及 L3 规范建档；v1.0 收窄至 `opencode` 与 `dsh`。
+- `2026-12-20`：落地 Vercel × Optical Lens SSOT React 面板样板（`ui-src/` 编译为单文件 `ui/panel.html` 并同步上线）；并行委派实证拆小任务 + 内联契约彻底消除 180s 超时；补齐 `SUBAGENT_LIMIT_REACHED` 回退机制与 `turnoutctl cleanup`。
+- `2026-12-20`：提交建库基线 `8f21251` 与 v1.0 核心基线 `7b9a01d`；完成 `opencode v2.6.6` 与 `dsh 0.3.0-rc.4` 环境验证，定位并解决 Windows 插件目录联接跳过问题。

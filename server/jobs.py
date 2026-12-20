@@ -345,7 +345,7 @@ def start_job(
     save_job(job, ddir)
 
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    env = build_child_env(bcfg, data_dir=ddir)
+    env = build_child_env(bcfg, data_dir=ddir, backend_name=str(job.get("backend") or ""))
     use_stdin_pipe = plan.stdin_text is not None
 
     try:

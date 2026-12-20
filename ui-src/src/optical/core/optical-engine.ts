@@ -52,7 +52,10 @@ export interface OpticalToastPayload {
 
 export interface OpticalToastOptions {
   maxVisible?: number;
+  /** Fallback height (px) used only when layout measurement is unavailable (e.g. non-layout JSDOM). */
   slotHeight?: number;
+  /** Uniform vertical gap (px) between adjacent toasts when the stack is expanded. */
+  gap?: number;
   defaultTtlMs?: number;
   closeLabel?: string;
   regionLabel?: string;
@@ -331,8 +334,9 @@ export function subscribeOpticalConfig(listener: OpticalConfigListener): () => v
 
 /**
  * Toggles the global shallow Depth-of-Field recession state AND keyboard/screen-reader
- * `inert` isolation across `<html>`, `#optical-viewport`, and sibling fixed/sticky chrome
- * (`.optical-flat-nav`, `.optical-toast-stack`) when drawers or modals open/close.
+ * `inert` isolation across `<html>`, `#optical-viewport`, and sibling fixed/sticky nav
+ * (`.optical-flat-nav`) when drawers or modals open/close.
+ * Toasts (`.optical-toast-stack`) stay on the topmost layer above overlays and remain interactive.
  */
 export function setViewportOverlayState(
   isOpen: boolean,
@@ -342,7 +346,7 @@ export function setViewportOverlayState(
   const root = document.documentElement;
   const vp = document.getElementById(viewportId) as (HTMLElement & { inert?: boolean }) | null;
   const siblingChrome = Array.from(
-    document.querySelectorAll<HTMLElement & { inert?: boolean }>('.optical-flat-nav, .optical-toast-stack')
+    document.querySelectorAll<HTMLElement & { inert?: boolean }>('.optical-flat-nav')
   ).filter((el) => !vp || !vp.contains(el));
 
   if (isOpen) {
@@ -533,7 +537,8 @@ export function createToastStackController(
   options: OpticalToastOptions = {}
 ): OpticalToastController {
   const maxVisible = options.maxVisible ?? 3;
-  const slotHeight = options.slotHeight ?? 64;
+  const fallbackHeight = options.slotHeight ?? 52;
+  const gap = options.gap ?? 8;
   const defaultTtlMs = options.defaultTtlMs ?? 4800;
   const closeLabel = options.closeLabel ?? 'Close notification';
   const regionLabel = options.regionLabel ?? 'Notifications';
@@ -549,8 +554,22 @@ export function createToastStackController(
   let collapseTimer: ReturnType<typeof setTimeout> | null = null;
   const exitTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
 
+  const ro =
+    typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => {
+          syncGeometry();
+        })
+      : null;
+
+  function measureItemHeight(item: InternalToast): number {
+    const card = item.slotEl.firstElementChild as HTMLElement | null;
+    const raw = (card ? card.offsetHeight : 0) || item.slotEl.offsetHeight;
+    return raw > 0 ? Math.ceil(raw) : fallbackHeight;
+  }
+
   function syncGeometry() {
-    const count = Math.min(items.length, maxVisible);
+    const visibleItems = items.slice(0, maxVisible);
+    const count = visibleItems.length;
     stackEl.setAttribute('data-has-items', count > 0 ? 'true' : 'false');
     if (count === 0) {
       hovered = false;
@@ -558,10 +577,21 @@ export function createToastStackController(
       stackEl.style.height = '0px';
       return;
     }
+
+    let cumulativeY = 0;
+    let frontHeight = fallbackHeight;
+    visibleItems.forEach((item, idx) => {
+      const h = measureItemHeight(item);
+      if (idx === 0) frontHeight = h;
+      item.slotEl.style.setProperty('--toast-expanded-y', cumulativeY === 0 ? '0px' : `-${cumulativeY}px`);
+      cumulativeY += h + gap;
+    });
+
+    const expandedHeight = Math.max(0, cumulativeY - gap);
     stackEl.setAttribute('data-expanded', hovered ? 'true' : 'false');
     stackEl.style.height = hovered
-      ? `${count * slotHeight}px`
-      : `${slotHeight + (count - 1) * 9}px`;
+      ? `${expandedHeight}px`
+      : `${frontHeight + (count - 1) * 9}px`;
   }
 
   function syncIndices() {
@@ -655,6 +685,7 @@ export function createToastStackController(
 
   function removeItemNode(item: InternalToast, immediate = false) {
     if (item.timerId !== null) clearTimeout(item.timerId);
+    ro?.unobserve(item.slotEl);
     item.cleanupSpotlight?.();
     const existingTimer = exitTimers.get(item.slotEl);
     if (existingTimer) {
@@ -713,6 +744,7 @@ export function createToastStackController(
 
     items.unshift(item);
     stackEl.prepend(slotEl);
+    ro?.observe(slotEl);
 
     while (items.length > maxVisible) {
       const dropped = items.pop();
@@ -728,6 +760,7 @@ export function createToastStackController(
         if (slotEl.getAttribute('data-state') === 'entering') {
           slotEl.setAttribute('data-state', 'open');
         }
+        syncGeometry();
       });
     } else {
       slotEl.setAttribute('data-state', 'open');
@@ -791,6 +824,7 @@ export function createToastStackController(
 
   function destroy() {
     clear();
+    ro?.disconnect();
     if (collapseTimer !== null) clearTimeout(collapseTimer);
     stackEl.removeEventListener('pointerenter', onPointerEnter);
     stackEl.removeEventListener('pointerleave', onPointerLeave);

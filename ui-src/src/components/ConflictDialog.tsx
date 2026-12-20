@@ -43,7 +43,7 @@ export function ConflictDialog({
   return (
     <>
       <div
-        className="optical-backdrop"
+        className="optical-backdrop optical-backdrop-frosted"
         data-open={isOpen ? 'true' : 'false'}
         aria-hidden={!isOpen}
         onClick={() => {
@@ -59,7 +59,7 @@ export function ConflictDialog({
         aria-labelledby="conflict-dialog-title"
       >
         <div
-          className="optical-dialog optical-liquid-glass w-full max-w-md rounded-opt-lg"
+          className="optical-dialog optical-liquid-glass optical-dialog-frosted optical-prism prism-hover w-full max-w-md rounded-opt-lg"
           data-open={isOpen ? 'true' : 'false'}
         >
           <div className="optical-dialog-surface p-5 space-y-4">
@@ -67,7 +67,11 @@ export function ConflictDialog({
               <>
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-status-warning shrink-0" />
+                    <span
+                      className="optical-toast-dot shrink-0"
+                      data-type="warning"
+                      aria-hidden="true"
+                    />
                     <h2
                       id="conflict-dialog-title"
                       className="text-sm font-semibold text-ink-primary optical-display-cjk"
@@ -81,7 +85,7 @@ export function ConflictDialog({
                 </div>
 
                 {dialog.conflicts.length > 0 ? (
-                  <div className="rounded-opt-md bg-surface-2 p-3 space-y-1.5 max-h-40 overflow-y-auto">
+                  <div className="border-t border-b border-divider py-2.5 space-y-1.5 max-h-40 overflow-y-auto">
                     <div className="text-[11px] font-medium text-ink-muted">
                       受影响文件（<span className="optical-tabular">{dialog.conflicts.length}</span>）
                     </div>

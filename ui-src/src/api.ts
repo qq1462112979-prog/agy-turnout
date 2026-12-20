@@ -149,6 +149,7 @@ const MOCK_STATE: UiStateResponse = {
     { key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false },
     { key: 'DEEPSEEK_API_KEY', label: 'DeepSeek Key', required_for_headless: true },
   ],
+  secret_slots: [],
   jobs: [
     {
       job_id: 'job_demo_01',
@@ -314,11 +315,41 @@ class TurnoutBridge {
         models: ['opencode/deepseek-v4.1-flash-free', 'opencode/glm-4.7-free'],
         source: 'mock',
         secrets: MOCK_STATE.secrets,
+        secret_slots: MOCK_STATE.secret_slots ?? [],
       } as T;
     }
     if (name === 'turnout_ui_save_settings') {
       if (typeof args.default_backend === 'string') {
         MOCK_STATE.default_backend = args.default_backend;
+      }
+      const slots = (MOCK_STATE.secret_slots ??= []);
+      if (args.secret_action === 'add' && typeof args.secret_key === 'string') {
+        const envKey = args.secret_key.trim().toUpperCase();
+        const scope = typeof args.secret_backend === 'string' && args.secret_backend ? args.secret_backend : '*';
+        slots.forEach((s) => {
+          if (s.backend === scope && s.env_key === envKey) s.active = false;
+        });
+        slots.push({
+          id: `sec_${Math.random().toString(16).slice(2, 10)}`,
+          backend: scope,
+          env_key: envKey,
+          label: typeof args.secret_label === 'string' && args.secret_label.trim() ? args.secret_label.trim() : '默认',
+          active: true,
+          configured: true,
+          source: 'vault',
+        });
+      } else if (args.secret_action === 'activate' && typeof args.secret_id === 'string') {
+        const target = slots.find((s) => s.id === args.secret_id);
+        if (target) {
+          slots.forEach((s) => {
+            if (s.backend === target.backend && s.env_key === target.env_key) {
+              s.active = s.id === target.id;
+            }
+          });
+        }
+      } else if (args.secret_action === 'delete' && typeof args.secret_id === 'string') {
+        const idx = slots.findIndex((s) => s.id === args.secret_id);
+        if (idx >= 0) slots.splice(idx, 1);
       }
       return { saved: true } as T;
     }
