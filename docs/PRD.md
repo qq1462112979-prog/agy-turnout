@@ -1,6 +1,6 @@
 # agy-turnout 产品需求文档（PRD）
 
-> **状态**：草案（建库修订版，已完成初审批判并收窄 v1.0 范围；标注 `待 PoC 验证` 的平台项经实测后定稿）
+> **状态**：v1.0 已发布（核心闭环与双后端端到端验证通过；ADR-05 已结案，仅余 `agy` CLI 严格校验待环境具备后补充）
 > **目标平台**：Google Antigravity（Desktop App 与 CLI，插件规范 v1，兼容 MCP Apps / SEP-1865）
 > **运行环境**：Python 3.10+ 标准库（运行时零第三方依赖）
 > **首期聚焦后端**：`opencode`（OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）
@@ -64,7 +64,7 @@
 | **FR-03** | 任务派发 | LLM 工具 `turnout_run` 支持 `cwd` 校验、后端选择、`tier`（`cheap`/`strong`）、`mode`（默认 `ro`，写需显式 `rw`）、Worktree 隔离、会话续接与超时控制。 | P0 |
 | **FR-04** | 状态与摘要 | LLM 工具 `turnout_status` 返回状态、精简摘要（默认 <= 1500 字符）、改动文件清单、退出码、路径与提示。 | P0 |
 | **FR-05** | 首期双后端适配器 | v1.0 聚焦 `opencode`（面向 OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）两类适配器；均使用参数数组执行，严禁 `shell=True`。具体参数以本机实测为准。 | P0 |
-| **FR-06** | 派活模式切换 | 支持零 Token 切换 `auto`/`manual`；持久化位置锁定为 `${PLUGIN_DATA}/config.json`（是否同步规则文件待 PoC 验证）。 | P0 |
+| **FR-06** | 派活模式切换 | 支持零 Token 切换 `auto`/`manual` 与 4 档委派意愿；持久化位置锁定为 `${PLUGIN_DATA}/config.json`（不动态改写插件内静态规则文件）。 | P0 |
 | **FR-07** | 零 Token 监控面板 | Desktop App 中提供单文件 HTML 交互面板（`ui://agy-turnout/panel.html`，MIME 须为 `text/html;profile=mcp-app`）；CLI 环境自动降级为纯文本 + `turnoutctl watch <job_id>` 提示。 | P0 |
 | **FR-08** | App 专属工具 | 10 个 `turnout_ui_*` 控制与配置工具设为 `_meta.ui.visibility: ["app"]`，不进入主控模型工具定义列表。 | P0 |
 | **FR-09** | 独立控制 CLI | 提供 `bin/turnoutctl`（及 Windows 包装脚本），与 MCP App 共享同一核心模块，覆盖 `list`/`watch`/`diff`/`apply`/`undo`/`stop`/`discard`/`mode`/`view`/`doctor`。 | P0 |
@@ -80,7 +80,7 @@
 ### 4.1 关键指标
 - **前置 Token 预算**：目标每轮固定注入 <= 600 tokens（待实际工具 Schema 定稿后按真实 tokenizer / 字节估算复核，避免虚标）。App 专属工具与 UI HTML 对主控前置消耗必须为 0。
 - **控制动作消耗**：查看日志、停止、Diff、合入、撤回、丢弃、模式切换的主控模型 Token 消耗为 0。
-- **依赖与体积**：运行时零第三方 Python/Node 依赖，用户端零构建步骤，插件包体积目标 < 300 KB。
+- **依赖与体积**：运行时零第三方 Python/Node 依赖，用户端零构建步骤；单文件离线面板 `ui/panel.html` 目标 `< 1.2 MiB`（实测 903.8 KB，其中 React 19 + `@modelcontextprotocol/ext-apps`/Zod 约 768 KB、Geist 双字体 Latin 子集 68.4 KB、CSS 67 KB，远低于宿主 10 MiB 上限，兼顾零外链离线渲染）。
 - **响应延迟**：MCP `initialize` <= 250 ms；本地控制动作端到端 <= 1 s（视文件规模而定）。
 - **安全与隔离**：禁止密钥落盘/回显、命令注入与路径穿越；`apply`/`undo` 必须检测与人工改动的冲突；大文件/二进制快照须设保护阈值（细则见 `docs/API_SPEC.md`）。
 - **平台兼容**：优先保障 Windows 原生环境（注意 `python` 命令名、CRLF 行尾与进程树回收），兼顾 macOS/Linux/WSL。
@@ -92,7 +92,7 @@
 - [x] **快照撤回完整性**：`created`/`modified`/`deleted` 混合变更在 `undo` 后字节级完全一致（原始字节 SHA-256 相等），无关脏文件不受影响；合入后人工改动同一文件时默认拒绝覆盖并列出冲突（`test_snapshot.py` 通过）。
 - [x] **只读与隔离**：`mode="ro"` 不传写授权标志（同时在文档中明确外部 CLI 沙箱能力边界）；`mode="rw"` + `use_worktree=true` 合入前主工作区干净。
 - [x] **大输出与超时强杀**：100 KB 输出任务回传 `summary <= 1500` 字符且完整内容落盘；超时任务完整回收子进程树并标记 `timed_out`；触发限流/配额错误返回 `SUBAGENT_LIMIT_REACHED` 提示主控接管。
-- [ ] **双后端实测通过**：`opencode` 已多次通过只读与隔离写端到端验证；`dsh` 已完成 `headless` 参数适配，待配置 `DEEPSEEK_API_KEY` 后真跑（当前按用户要求暂缓）。
+- [x] **双后端实测通过**：`opencode` 与 `dsh`（`deepseek-v4-pro` / `deepseek-flash` 无头模式）均已通过只读与隔离写 Worktree 端到端真实任务验证。
 
 ---
 
@@ -102,18 +102,20 @@
 agy-turnout/
 ├── plugin.json                 # 原生插件清单
 ├── mcp_config.json             # MCP 注册（${PLUGIN_ROOT} / ${PLUGIN_DATA}）
-├── rules/AGENTS.md             # 极短常驻规则（文件名与热更新策略待 PoC 确认）
+├── rules/AGENTS.md             # 极短常驻规则（静态，约 101 tokens）
 ├── skills/turnout/SKILL.md     # 按需加载工作流指南（/turnout）
 ├── bin/
 │   ├── turnoutctl              # POSIX 入口
 │   └── turnoutctl.cmd          # Windows 包装脚本
-├── ui/panel.html               # 单文件 MCP App 监控与控制面板
+├── ui/panel.html               # 单文件离线 MCP App 监控与控制面板
+├── ui-src/                     # 开发期 React + Optical Lens SSOT 面板源码
 ├── server/
 │   ├── __init__.py
-│   ├── turnout_mcp.py          # MCP stdio 入口（3 LLM + 8 App 工具 + ui:// 资源）
+│   ├── turnout_mcp.py          # MCP stdio 入口（3 LLM + 10 App 工具 + ui:// 资源）
 │   ├── ctl.py                  # turnoutctl 实现（共享核心）
 │   ├── config.py               # config.json 读写与脱敏探测
-│   ├── adapters.py             # opencode / dsh 适配器（v1.0）
+│   ├── secret_vault.py         # 本地独立多槽位密钥保险箱（${PLUGIN_DATA}）
+│   ├── adapters/               # 可插拔适配器包（base / opencode / dsh / 注册表）
 │   ├── jobs.py                 # 异步子进程、进程树强杀、日志落盘与截断
 │   ├── worktree.py             # Git Worktree 创建、Diff 与清理
 │   └── snapshot.py             # 原始字节级原子快照、冲突检测、合入与回滚
@@ -134,7 +136,7 @@ agy-turnout/
 | **ADR-02** | 提供与面板等价的 `turnoutctl` 本地 CLI | 已采纳 | 覆盖纯终端、CLI 与 headless 场景。 |
 | **ADR-03** | 不打包 `agents/*.md` 自定义子代理包装外部 CLI | 已采纳 | 避免叠加宿主子代理系统提示词与推理开销。 |
 | **ADR-04** | 外置文件级原始字节快照（SHA-256）而非操作 Git 历史或 Stash | 已采纳 | 需补充二进制/大文件阈值、空目录清理与 `.gitignore` 文件规则。 |
-| **ADR-05** | `dispatch_mode` 是否动态改写插件内规则文件 | `待 PoC 验证` | 原稿方案会改写 `${PLUGIN_ROOT}`，与 ADR-06 冲突且热生效未验证；且 `plugin` 规范推荐 `rules/AGENTS.md`。 |
+| **ADR-05** | `dispatch_mode` 不动态改写插件内规则文件 | 已结案（否决改写） | 改写 `${PLUGIN_ROOT}` 违反只读插件目录原则（ADR-06）；现固定采用静态 `rules/AGENTS.md` + `${PLUGIN_DATA}/config.json` 持久化，由 `turnout_list` 返回 `dispatch_mode` 与委派意愿策略驱动，稳定且免污染。 |
 | **ADR-06** | 运行期配置与数据外置于 `${PLUGIN_DATA}` | 已采纳 | 升级不覆盖用户配置与快照，`mcp_config.json` 不设必填 `variables`。 |
 | **ADR-07** | `cwd` 作为 `turnout_run` 必填参数传入 | 已采纳 | 规避 `${workspaceFolder}` 缺失风险。 |
 | **ADR-08** | v1.0 后端范围收窄至 `opencode`（OpenCode Go）与 `dsh` | 已采纳 | 避免初期做 5 个半成品适配器；先跑通双后端闭环再扩展。 |
@@ -146,6 +148,6 @@ agy-turnout/
 
 ## 7. 版本路线图
 - **v0.1（PoC 验证）**：确认 ADR-05 / ADR-09 / ADR-10 / ADR-11、`plugin.json` `$schema` 字段校验、Windows `python` 启动方案及 `opencode` / `dsh` 本机 CLI 参数实测。
-- **v1.0（MVP）**：双模式开关、3 个 LLM 工具 + 8 个 App 工具、单文件监控面板、`turnoutctl` CLI、`opencode`（OpenCode Go）+ `dsh` 适配器、Git Worktree 隔离与快照级 `apply`/`undo`。
+- **v1.0（MVP）**：双模式开关、3 个 LLM 工具 + 10 个 App 工具、单文件离线监控面板、`turnoutctl` CLI、可插拔适配器注册表（`opencode` + `dsh`）、多槽位本地密钥库、Git Worktree 隔离与快照级 `apply`/`undo`/`reapply`。
 - **v1.1**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩与配额、更多结构化输出提取器。
 - **v1.2+**：扩展 `codex` / `claude` / `acpx` / `custom` 适配器、多副手受控并行扇出与并排 Diff 对比。

@@ -4,9 +4,9 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.0 修复 `.optical-luma-list` `:has()` 压暗选择器特异性 `(0,5,0)` 覆盖 `.optical-luma-item:hover > *` `(0,2,0)` 的视觉缺陷（压暗选择器改用 `:where(...)` 归零特异性，悬停行与选中行在背景与文字亮度上完全一致）；同步澄清 `docs/API_SPEC.md` 3.1 `turnout_list.content` 仅回传 `default_backend` 与抽象档位标签（`[cheap,strong]` / `[default]`）、不暴露具体模型名，并将 5 章 `dsh.models` 默认值清零（零硬编码）
+- **当前阶段**：v1.0.0 开源收口与发布就绪：已公开推送至 GitHub（`qq1462112979-prog/agy-turnout`）；裁剪 `ui-src` 未使用的 `Inter` / `JetBrains Mono` 字体将 `ui/panel.html` 压降至 **903.8 KB**；补齐 `LICENSE`（MIT）与 Windows/Ubuntu 双平台 GitHub CI；结案 ADR-05 并完成全部四份文档与代码基线对齐
 - **下一步动作**：
-  1. 刷新或重启 Antigravity 面板与常驻 MCP 进程后，体验监控队列悬停行与选中行 100% 一致的背景与文字亮度聚焦，以及 `turnout_list` 纯抽象档位（`default_backend` + `[cheap,strong]`/`[default]`）无硬编码路由。
+  1. 后续如补面板实景截图可嵌入 `README.md` 与 GitHub Release 说明；按 v1.1 路线图推进 Windows Job Object 进程树回收增强及新开源适配器验证。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
 - **待用户决策**：无。
 
@@ -14,15 +14,15 @@
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
 - [x] 原富文本 PRD 归档至 `docs/archive/PRD.raw.md`
 - [x] PoC-1（opencode 部分）：实测 `opencode v2.6.6`（`.cmd` -> 原生 `opencode.exe`）完成真实 `ro`/`rw` worktree→`diff`→`apply`→`undo` 验证，并修复 NDJSON 纯文本 `summary`、`session_id` 与 `usage` 解析
-- [x] PoC-1（dsh 部分）：已定位 `Z:\npm-global\dsh.cmd`（`@deepseek-ai/dsh@0.3.0-rc.4`），实测修复 `--patch` 必须置于 `--json` 之前的 launcher 参数顺序，完成真实 `deepseek-v4-pro` 无头任务端到端跑通（13.3s，`exit=0`，`DSH_OK`）
+- [x] PoC-1（dsh 部分）：实测 `@deepseek-ai/dsh@0.3.0-rc.4`，修复 `--patch` 必须置于 `--json` 之前的 launcher 参数顺序，完成真实 `deepseek-v4-pro` 无头任务端到端跑通（13.3s，`exit=0`，`DSH_OK`）
 - [x] PoC-2：Antigravity 宿主实测通过（面板可正常打开，`agy-turnout_turnout` 工具可直连，`turnout_run` 隔离 Worktree 并行小任务实测 100% 一次通过）
-- [ ] PoC-3：验证动态改写 `rules/AGENTS.md` 热生效（当前暂采用静态规则 + `config.json` 外置模式）
-- [ ] PoC-4（部分）：已确认本机无 `agy` CLI（仅 Desktop 应用），已完成结构化 manifest 断言；已实测 `python3` 为商店占位符、`python` 为 3.14.7
-- [x] v1.0 核心模块：`config.py` / `adapters.py` / `worktree.py` / `snapshot.py` / `jobs.py` / `ctl.py` / `turnout_mcp.py`
-- [x] 插件清单与入口：`plugin.json` / `mcp_config.json` / `config.example.json` / `rules/AGENTS.md` / `skills/turnout/SKILL.md` / `bin/turnoutctl(.cmd)` / `ui/panel.html`
-- [x] Optical Lens SSOT 面板与设置重构：`ui-src/`（`OpticalCombobox` 绑定下拉 + 实体色阶分组卡片 + 单行化配置项 + 100% 声明式后端选项渲染 + 多槽位自定义密钥管理 + 亮度阶梯聚焦，零自定义 CSS）编译为单文件离线 `ui/panel.html`（1011.6 KB）
+- [x] PoC-3（已结案 / ADR-05）：正式否决动态改写 `${PLUGIN_ROOT}/rules/AGENTS.md`，固化为静态规则 + `${PLUGIN_DATA}/config.json` 外置策略
+- [ ] PoC-4（部分）：本机无 `agy` CLI（仅 Desktop 应用），已完成结构化 manifest 断言与 Desktop 加载实测；已确认 `python3` 为商店占位符、`python` 为 3.14.7
+- [x] v1.0 核心模块：`config.py` / `secret_vault.py` / `adapters/` / `worktree.py` / `snapshot.py` / `jobs.py` / `ctl.py` / `turnout_mcp.py`
+- [x] 插件清单与入口：`plugin.json` / `mcp_config.json` / `config.example.json` / `rules/AGENTS.md` / `skills/turnout/SKILL.md` / `bin/turnoutctl(.cmd)` / `ui/panel.html` / `LICENSE` / `.github/workflows/ci.yml`
+- [x] Optical Lens SSOT 面板与设置重构：`ui-src/`（绑定下拉 + 实体色阶分组卡片 + 单行化配置项 + 100% 声明式后端选项渲染 + 多槽位自定义密钥管理 + 亮度阶梯聚焦，裁剪无用字体仅留 Geist 双字体）编译为单文件离线 `ui/panel.html`（903.8 KB）
 - [x] 傻瓜式设置后端与可插拔适配器注册表：`server/adapters/`（`base.py` / `opencode.py` / `dsh.py` / `__init__.py`）实现新增 Agent 零核心代码改动扩展
-- [x] 自动化测试矩阵（`tests/` 共 34 个测试全部通过，覆盖可插拔适配器注册、DSH `--patch` 与 JSON 流解析、防标准库遮蔽、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
+- [x] 自动化测试矩阵（`tests/` 共 35 个测试全部通过，覆盖可插拔适配器注册、DSH `--patch` 与 JSON 流解析、防标准库遮蔽、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -31,7 +31,7 @@
 | Windows npm shim | `opencode` 在 PATH 中指向 `.ps1`/`.cmd`，经 `cmd.exe` 传 prompt 有转义注入隐患 | `resolve_executable()` 自动将 `.cmd` 解包为原生 `opencode.exe`，严格 `shell=False` |
 | Windows `os.replace` 竞态 | 轮询读取 `job_*.json` 时偶发 `PermissionError [WinError 32]` | `atomic_write_text()` 内置短暂退避重试，且 `jobs.py` 读写加 `_JOB_IO_LOCK` |
 | `stop_job()` 时序 | `terminate_process_tree()` 返回时 `_monitor` 线程尚未写回 `stopped` | `stop_job()` 等待 `_MONITOR_THREADS[job_id].join()` 并显式关闭 `proc.stdout` |
-| 后端范围（v1.0） | 初期做 5 类适配器易成半成品；`dsh` 未入 `PATH` | v1.0 聚焦 `opencode` + `dsh`（已测 `dsh 0.3.0-rc.4 headless` 参数，待补适配器并配置 `DEEPSEEK_API_KEY`） |
+| 后端范围（v1.0） | 初期做 5 类适配器易成半成品；`dsh` 未入 `PATH` | v1.0 聚焦 `opencode` + `dsh`（均已完成可插拔适配器与真实无头端到端验证） |
 | `${PLUGIN_DATA}` 路径对齐 | Antigravity 实际传入 `~/.gemini/antigravity/plugin_data/agy-turnout`，CLI 回退路径若不对齐会分裂两份配置 | `get_data_dir()` 在未显式传环境变量时优先探测 `~/.gemini/antigravity/plugin_data/agy-turnout` |
 | 静态插件目录 | 插件升级会覆写 `${PLUGIN_ROOT}` | 配置、日志、任务、Worktree 与快照一律外置 `${PLUGIN_DATA}` |
 | `dsh` headless 凭据 | GUI DeepSeek 账号登录在 `headless` profile 下被显式禁用 | 需通过环境变量 `DEEPSEEK_API_KEY` 或 `$DSH_HOME/.env` 供电；不依赖 DSH Next 桌面运行时 |
@@ -54,6 +54,7 @@
 | 卡片操作按钮层级与空间连续性 | 展开后把操作按钮塞入内嵌 `bg-surface-2` 灰框且无动画瞬移位置，破坏层级与视觉连续性 | 内嵌详情灰框仅放内容；底部操作栏回归外层 `bg-surface-1` 原生底色，持久按钮由单一 DOM 节点经 `.optical-spatial-dock` 与 `OpticalCollapse` 同步 `0.34s var(--opt-ease)` 连续位移（已回写模板规范） |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：公开推送至 GitHub 并完成 `v1.0.0` 开源收口：裁剪未使用的 `Inter`/`JetBrains Mono` 字体将 `ui/panel.html` 从 1019.9 KB 降至 903.8 KB（同步本机部署），新增 MIT `LICENSE` 与 Windows/Ubuntu 双平台 GitHub CI，结案 ADR-05，全量对齐 4 份核心文档并发布 `v1.0.0` Release。
 - `2026-12-21`：修复 `.optical-luma-list` `:has()` 压暗选择器特异性 Bug（改用 `:where(...)` 归零，悬停行与选中行背景/文字亮度一致）；澄清 `API_SPEC` 3.1 `content` 仅回传 `default_backend` 与抽象档位标签、5 章 `dsh.models` 清零零硬编码。
 - `2026-12-21`：实测定位并修复 `server/secrets.py` 遮蔽 Python 标准库 `secrets` 导致 MCP `turnout_run` 失败的隐患（改名 `server/secret_vault.py` + 隔离测试 + 标准库防遮蔽单测）；并行调度 2 个真实 `dsh`（`deepseek-v4-pro`）`rw` Worktree 子任务（34s 全过并 `apply`）完成配置页「主题色板」单行化与剥离 `LogDiffViewer` 内嵌按钮；落地 `.optical-spatial-dock` 持久按钮滑移与外层 `bg-surface-1` 卡片操作栏，并将「0 意外跳变 + 空间连续性 + 动效预算」准则回写至前端模板。
 - `2026-12-21`：实测定位并修复 DSH `--patch` 参数顺序 Bug，首次跑通真实 `deepseek-v4-pro` 无头任务（13.3s）；落地对话流内嵌单任务卡片 `InlineJobCard`（不展示整页）、重写独立密钥库 `server/secret_vault.py` + 消除前端重名占位行并补齐旧进程版本提示、精简视图去重仅留流光、监控队列 100% 对齐模板遥测表聚焦逻辑，并在前端模板补充通透毛玻璃确认框交互演示与聚焦去重规范（33/33 单测 + 1016.6 KB 面板 + 模板 11/11 测试与构建全过）。

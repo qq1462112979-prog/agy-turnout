@@ -1,7 +1,7 @@
 # agy-turnout 契约规范（MCP / App UI / CLI / Config / Snapshot）
 
 > 本文件是跨模块联调与协议实现的唯一事实来源（SSOT）。任何工具名、参数、返回结构、字段名或错误码变更必须同步更新本文件。
-> **注意**：当前处于建库阶段，标有 `待 PoC 验证` 的条目尚未经本机实测，禁止跳过验证直接固化为硬假设。
+> **状态**：v1.0 生效基线（核心 MCP / App UI / CLI / 双后端契约均已实测验证）。
 
 ---
 
@@ -12,7 +12,7 @@
 - **UI 资源规范**：
   - URI：`ui://agy-turnout/panel.html`
   - MIME 类型：**必须严格为** `text/html;profile=mcp-app`
-  - 大小上限：10 MiB（本项目目标 < 300 KB，单文件自包含，遵循默认 CSP）
+  - 大小上限：10 MiB（本项目目标 `< 1.2 MiB`，实测 903.8 KB，单文件自包含 React + MCP Apps SDK 与 Geist 双字体 Latin 子集，遵循默认 CSP）
   - 宿主硬约束：同一 App 最多 **24 个在途 `tools/call`**；关闭/重载 iframe 时宿主**不发送 `ui/resource-teardown`**，而是直接中止在途请求；`CallToolResult` 存入 trajectory 上限为 **1 MiB**。
 - **回包分层规则（重要）**：
   - `content`：面向主控 LLM 的精简文本摘要（严控 Token，不含冗长元数据或完整日志）。
@@ -20,7 +20,7 @@
 
 ---
 
-## 2. 插件清单与 MCP 注册（草案）
+## 2. 插件清单与 MCP 注册
 
 ### `plugin.json`
 ```json
@@ -97,10 +97,10 @@
 
 - **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`error`、`can_apply`、`can_undo`、`can_discard`。
 - **`content`**：仅回传精简状态、`job_id`、改动文件数、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
-- **UI 挂载规则（`待 PoC 验证`）**：
-  - 原稿设想按 `view_mode` 在**返回结果**的 `_meta.ui.resourceUri` 动态挂载 `ui://agy-turnout/panel.html`。
-  - 内置 `mcp-app-development` 规范明确规定 `ui.resourceUri` 声明在**工具定义级**（`tools/list` metadata），并支持 `com.google.antigravity/ui.entrypoints`（`aux_pane` / `global`，及 `hideFloatingComposer: true`）。开工前须实测宿主行为后定案。
-- **Token 预算复核项**：`turnout_run` 含 9 个参数，定稿后必须按真实序列化 Schema 核算 3 工具总 Token 是否 <= 430，必要时精简参数描述或合并非必填项。
+- **UI 挂载规则（已验证，ADR-10）**：
+  - `ui.resourceUri`（`ui://agy-turnout/panel.html`）声明在工具定义级（`tools/list` metadata），并启用 `com.google.antigravity/ui.entrypoints`（`aux_pane` + `hideFloatingComposer: true`）。
+  - 对话流中触发工具卡片时，前端依据 `ontoolresult` / `ontoolinput` 携带的 `job_id` 自动收敛为单任务内嵌卡；侧栏独立打开时呈现完整精简/监控面板。
+- **Token 预算实测**：3 个 LLM 工具序列化 Schema + 静态规则（~101 tokens）+ Skill frontmatter（~35 tokens）已通过 `tests/test_token_budget.py` 自动化门禁（总计 `< 600 tokens`）。
 
 ### 3.3 `turnout_status`
 查询任务最新状态与截断摘要。

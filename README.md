@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.0 可插拔适配器架构、DSH 实时模型探测与 Optical Lens SSOT 面板已上线（30/30 单元测试与 `tsc`/Vite 单文件构建全通过）。
+> **当前状态**：v1.0.0 已开源发布 —— 可插拔适配器架构、DSH 实时模型探测与 Optical Lens SSOT 离线面板已上线（35/35 单元测试、`tsc` 与 903.8 KB 单文件构建全通过）。
 
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
@@ -14,7 +14,7 @@
 - **目标平台**：Google Antigravity（Desktop App 与 CLI；插件规范 v1，兼容 MCP Apps / SEP-1865）
 - **操作系统**：优先支持 Windows 原生环境，兼顾 macOS / Linux / WSL
 - **运行时与依赖**：Python 3.10+ 标准库（目标运行时零第三方依赖；UI 若采用开发期预打包 `@modelcontextprotocol/ext-apps`，仅开发构建期需 Node.js）
-- **外部前提**：本地需自行安装并完成授权的 `opencode`（含 OpenCode Go 订阅通道）或 `dsh`（DeepSeek Harness）CLI；插件不托管或代理任何 API Key / OAuth Token
+- **外部前提**：本地需自行安装并完成授权的 `opencode`（含 OpenCode Go 订阅通道）或 `dsh`（DeepSeek Harness）CLI；插件不上传、不转发也不向大模型回显任何 API Key / OAuth Token（面板可选填写的 Key 仅保存在本机 `${PLUGIN_DATA}/secrets_vault.json`）
 - **运行期配置**：代码实现完成后，将配置模板复制至 `${PLUGIN_DATA}/config.json` 并按需启用对应后端（默认全部 `enabled: false`）
 
 ## 3. 快速开始
@@ -33,12 +33,23 @@ python -m unittest discover -s tests -v
 python3 -m unittest discover -s tests -v
 ```
 
-### 插件校验与安装（需本机安装 `agy` CLI）
+### 插件校验与安装
+
+**方式 A：通过 `agy` CLI 安装（推荐）**
 ```bash
 agy plugin validate ./agy-turnout --strict
 agy plugin install ./agy-turnout
 agy plugin list --json
 ```
+
+**方式 B：无 `agy` CLI 时手动安装到 Antigravity Desktop**
+1. 将本仓库目录**完整拷贝**至 Antigravity 插件目录：
+   - Windows：`%USERPROFILE%\.gemini\config\plugins\agy-turnout`
+   - macOS / Linux：`~/.gemini/config/plugins/agy-turnout`
+2. macOS / Linux 若系统仅有 `python3` 而无 `python` 命令，请先将 [mcp_config.json](mcp_config.json) 中的 `"command": "python"` 改为 `"python3"`。
+3. 重启或刷新 Antigravity 即可加载插件面板与工具。
+
+> **Windows 开发者提示**：本地联调部署时请使用**真实目录拷贝**，勿使用 Junction（`mklink /J`）或目录联接，Antigravity 插件扫描器会跳过 ReparsePoint 目录。
 
 ### 零 Token 本地控制 CLI
 ```bash
@@ -70,9 +81,10 @@ agy-turnout/
 ├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
-│   └── ...                    # config / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 7 组 unittest 自动化测试（30 用例）
+│   └── ...                    # config / secret_vault / worktree / snapshot / jobs / ctl / turnout_mcp
+├── tests/                     # 7 组 unittest 自动化测试（35 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
+├── LICENSE                    # MIT 开源协议
 ├── README.md
 └── AGENTS.md
 ```
@@ -85,6 +97,10 @@ agy-turnout/
 ## 6. 常见问题与注意事项
 > 仅记录面向使用者的注意事项；开发期底层踩坑与待验证决策统一记录在 `docs/PROGRESS.md`。
 
-- **凭据安全**：插件不会提取、保存或转发外部平台的登录凭据；外部 CLI 的授权由用户在本地独立完成。
+- **凭据安全**：插件不会提取、上传、转发外部平台的登录凭据，也不会向主控大模型回显密钥值；在面板中可选配置的 API Key 仅落盘于本机 `${PLUGIN_DATA}/secrets_vault.json`，运行时直接注入外部 CLI 子进程环境变量。
 - **撤回与聊天历史**：通过面板或 `turnoutctl undo` 执行本地撤回会立即恢复磁盘文件且不消耗 Token，但不会自动删除主对话里已生成的历史文本；继续追问前建议回退对应轮次或新开会话。
-- **Windows Python 命令名**：本机 `python3` 是 Microsoft Store 占位符，`mcp_config.json` 默认使用 `python`；macOS/Linux 部署时请改为 `python3`。
+- **跨平台 Python 命令名**：Windows 环境下 `python3` 常为 Microsoft Store 占位符，因此 [mcp_config.json](mcp_config.json) 默认使用 `python`；macOS/Linux 若仅有 `python3`，部署时请修改为 `python3`。
+
+## 7. 致谢与开源协议
+- **UI 设计系统**：离线交互面板（`ui-src/src/optical/`）基于 [vercel-optical-lens-template](https://github.com/qq1462112979-prog/vercel-optical-lens-template)（MIT License）构建，并针对单文件离线场景裁剪了未使用的字体子集。
+- **许可证**：本项目基于 [MIT License](LICENSE) 开源。
