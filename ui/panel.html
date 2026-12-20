@@ -63,6 +63,24 @@
   .banner.err { border-color: var(--danger); }
   .muted { color: var(--fg-sec); font-size: 12px; }
   ul.files { margin: 0; padding: 8px 14px 8px 26px; background: var(--bg); max-height: 120px; overflow: auto; }
+  .badge.ok { color: var(--ok); }
+  .badge.no { color: var(--fg-sec); }
+  .hidden { display: none !important; }
+  .settings { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
+  .group {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
+  }
+  .field { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .field.full { width: 100%; }
+  .field > label { color: var(--fg-sec); font-size: 12px; }
+  input[type="text"], input[type="password"] {
+    padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg-sec); color: var(--fg); font-family: var(--font); font-size: 12px;
+    min-width: 0;
+  }
+  input[type="text"] { width: 180px; }
+  input[type="password"] { width: 210px; }
 </style>
 </head>
 <body>
@@ -104,6 +122,73 @@
     <div id="alertActions" class="row" style="margin-top:6px;"></div>
   </div>
 
+  <div class="card" id="settingsCard">
+    <div class="card-hd">
+      <span>后端与模型设置</span>
+      <span class="muted">仅保存在本机，不回显密钥</span>
+    </div>
+    <div class="settings">
+      <div class="field">
+        <label for="defaultBackend">默认后端</label>
+        <select id="defaultBackend" aria-label="默认后端">
+          <option value="auto">auto</option>
+          <option value="opencode">opencode</option>
+          <option value="dsh">dsh</option>
+        </select>
+        <span class="muted">auto 按优先级自动选择已启用且可用的后端</span>
+      </div>
+
+      <div class="group">
+        <div class="field full">
+          <label for="backendEditor">编辑后端</label>
+          <select id="backendEditor" aria-label="编辑后端">
+            <option value="opencode">opencode</option>
+            <option value="dsh">dsh</option>
+          </select>
+          <label for="backendEnabled"><input id="backendEnabled" type="checkbox"> enabled</label>
+          <span id="backendInfo" class="muted"></span>
+        </div>
+        <div class="field full">
+          <label for="cheapModel">cheap_model</label>
+          <input id="cheapModel" type="text" list="modelSuggestions" placeholder="留空使用后端默认" autocomplete="off" spellcheck="false">
+          <label for="strongModel">strong_model</label>
+          <input id="strongModel" type="text" list="modelSuggestions" placeholder="留空使用后端默认" autocomplete="off" spellcheck="false">
+          <button id="btnRefreshModels" type="button">刷新模型</button>
+          <span id="modelsHint" class="muted">点击“刷新模型”获取候选，或直接输入自定义 ID</span>
+        </div>
+        <datalist id="modelSuggestions"></datalist>
+        <div class="field full" id="dshModeRow">
+          <label for="dshPermissionMode">permission_mode</label>
+          <select id="dshPermissionMode">
+            <option value="read-only">read-only</option>
+            <option value="workspace-write">workspace-write</option>
+          </select>
+          <span class="muted">dsh 的 rw 任务使用此权限模式（ro 任务固定只读）</span>
+        </div>
+        <div class="field full" id="opencodeModeRow">
+          <label for="opencodeThinking"><input id="opencodeThinking" type="checkbox"> thinking</label>
+          <label for="opencodeAgent">agent</label>
+          <input id="opencodeAgent" type="text" placeholder="可选，留空不传 --agent" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+
+      <div class="group">
+        <div class="field full">
+          <label for="secretKey">本地 API Key</label>
+          <select id="secretKey" aria-label="密钥键名">
+            <option value="DEEPSEEK_API_KEY">DEEPSEEK_API_KEY</option>
+            <option value="OPENCODE_API_KEY">OPENCODE_API_KEY</option>
+          </select>
+          <span id="secretBadge" class="badge no">未配置</span>
+          <input id="secretValue" type="password" placeholder="输入新密钥后保存（不回显）" autocomplete="new-password" aria-label="密钥值">
+          <button id="btnSaveSettings" type="button">保存设置</button>
+          <button id="btnClearSecret" type="button" class="danger">清空该密钥</button>
+        </div>
+        <div class="muted">“保存设置”保存默认后端、当前编辑后端及已填写的本地密钥；“清空该密钥”仅移除本机密钥库条目，不改动系统环境变量。</div>
+      </div>
+    </div>
+  </div>
+
   <div class="card">
     <div class="card-hd">
       <span>改动文件与 Diff</span>
@@ -127,11 +212,17 @@
   // Note: Can be replaced with dev-bundled @modelcontextprotocol/ext-apps once approved.
   let nextId = 1;
   const pending = new Map();
-  let state = { jobs: [], selected: null, dispatch_mode: 'auto', view_mode: 'minimal' };
+  let state = {
+    jobs: [], selected: null, dispatch_mode: 'auto', view_mode: 'minimal',
+    default_backend: 'auto', backends: [], secrets: {},
+  };
   let activeJobId = null;
   let logOffset = 0;
   let tailInFlight = false;
   let pollTimer = null;
+  let settingsBackend = 'opencode';
+  let settingsDirty = false;
+  const modelCache = {};
 
   const $ = (id) => document.getElementById(id);
 
@@ -196,6 +287,7 @@
   function render() {
     $('dispatchMode').value = state.dispatch_mode || 'auto';
     $('viewMode').value = state.view_mode || 'minimal';
+    renderSettings();
 
     const sel = $('jobSelect');
     sel.innerHTML = '';
@@ -228,7 +320,15 @@
     $('statusBadge').textContent = cur.status || 'unknown';
     $('statusBadge').className = `badge ${cur.status || ''}`;
     const dur = cur.duration_ms != null ? `${(cur.duration_ms / 1000).toFixed(1)}s` : 'running';
-    $('metaText').textContent = `${cur.backend || '-'} / ${cur.model || 'default'} / ${cur.mode || '-'} / ${dur}`;
+    let meta = `${cur.backend || '-'} / ${cur.model || 'default'} / ${cur.mode || '-'} / ${dur}`;
+    if (cur.usage && typeof cur.usage === 'object') {
+      const u = cur.usage;
+      const inTok = u.input_tokens != null ? u.input_tokens : 0;
+      const outTok = u.output_tokens != null ? u.output_tokens : 0;
+      const cost = u.cost != null ? u.cost : 0;
+      meta += ` / in=${inTok} out=${outTok} cost=${cost}`;
+    }
+    $('metaText').textContent = meta;
 
     const files = cur.changed_files || [];
     $('fileCount').textContent = `${files.length} 个文件`;
@@ -245,6 +345,177 @@
     $('btnApply').disabled = !cur.can_apply;
     $('btnUndo').disabled = !cur.can_undo;
     $('btnDiscard').disabled = !cur.can_discard;
+  }
+
+  function backendEntry(name) {
+    return (state.backends || []).find((b) => b && b.name === name) || null;
+  }
+
+  function applyBackendFields() {
+    const b = backendEntry(settingsBackend);
+    if (!b) return;
+    const models = b.models || {};
+    const opts = b.mode_options || {};
+    $('backendEnabled').checked = !!b.enabled;
+    $('cheapModel').value = models.cheap || '';
+    $('strongModel').value = models.strong || '';
+    $('dshPermissionMode').value = opts.permission_mode === 'workspace-write' ? 'workspace-write' : 'read-only';
+    $('opencodeThinking').checked = opts.thinking === true;
+    $('opencodeAgent').value = typeof opts.agent === 'string' ? opts.agent : '';
+  }
+
+  function renderBackendInfo() {
+    const b = backendEntry(settingsBackend);
+    const el = $('backendInfo');
+    if (!b) {
+      el.textContent = '未找到该后端配置';
+      return;
+    }
+    let label;
+    if (!b.available) {
+      label = `不可用${b.reason ? `（${b.reason}）` : ''}`;
+    } else if (!b.enabled) {
+      label = '已安装 · 未启用';
+    } else {
+      label = `可用${b.reason ? `（${b.reason}）` : ''}`;
+    }
+    el.textContent = `${b.name}：${label}`;
+  }
+
+  function renderModelSuggestions() {
+    const dl = $('modelSuggestions');
+    dl.innerHTML = '';
+    const cached = modelCache[settingsBackend];
+    if (!cached) {
+      $('modelsHint').textContent = '点击“刷新模型”获取候选，或直接输入自定义 ID';
+      return;
+    }
+    for (const m of cached.models) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      dl.appendChild(opt);
+    }
+    const src = cached.source ? `（${cached.source}）` : '';
+    $('modelsHint').textContent = cached.models.length
+      ? `已发现 ${cached.models.length} 个模型${src}`
+      : `未发现模型${src}，可手动输入`;
+  }
+
+  function renderSecretStatus() {
+    const key = $('secretKey').value;
+    const info = (state.secrets || {})[key];
+    const configured = !!(info && info.configured);
+    const badge = $('secretBadge');
+    badge.textContent = configured ? '已配置' : '未配置';
+    badge.className = `badge ${configured ? 'ok' : 'no'}`;
+    let sourceLabel = '';
+    if (configured && info.source) {
+      sourceLabel = info.source === 'vault' ? '本地密钥库' : info.source === 'env' ? '环境变量' : String(info.source);
+    }
+    badge.title = configured ? `来源：${sourceLabel || '未知'}` : '该键当前未配置';
+    $('btnClearSecret').disabled = !configured;
+  }
+
+  function renderSettings(force) {
+    $('backendEditor').value = settingsBackend;
+    if (force === true || !settingsDirty) {
+      const db = state.default_backend || 'auto';
+      $('defaultBackend').value = (db === 'opencode' || db === 'dsh') ? db : 'auto';
+      applyBackendFields();
+    }
+    $('dshModeRow').classList.toggle('hidden', settingsBackend !== 'dsh');
+    $('opencodeModeRow').classList.toggle('hidden', settingsBackend !== 'opencode');
+    renderBackendInfo();
+    renderModelSuggestions();
+    renderSecretStatus();
+  }
+
+  function collectModeOptions(backend) {
+    if (backend === 'dsh') {
+      return { permission_mode: $('dshPermissionMode').value };
+    }
+    if (backend === 'opencode') {
+      return { thinking: $('opencodeThinking').checked, agent: $('opencodeAgent').value.trim() };
+    }
+    return {};
+  }
+
+  async function refreshModels() {
+    const backend = settingsBackend;
+    if (!backend) return;
+    clearAlert();
+    $('btnRefreshModels').disabled = true;
+    $('modelsHint').textContent = '正在获取模型列表...';
+    try {
+      const res = await callTool('turnout_ui_models', { backend });
+      const models = Array.isArray(res.models) ? res.models.filter((m) => typeof m === 'string' && m) : [];
+      modelCache[backend] = { models, source: res.source || '' };
+      if (res.secrets) state.secrets = res.secrets;
+      renderModelSuggestions();
+      renderSecretStatus();
+    } catch (err) {
+      $('modelsHint').textContent = '获取模型列表失败';
+      showAlert(err.message, true);
+    } finally {
+      $('btnRefreshModels').disabled = false;
+    }
+  }
+
+  async function saveSettings() {
+    clearAlert();
+    const backend = settingsBackend;
+    const key = $('secretKey').value;
+    const secretVal = $('secretValue').value.trim();
+    const hadSecret = secretVal.length > 0;
+    const args = {
+      default_backend: $('defaultBackend').value,
+      backend,
+      enabled: $('backendEnabled').checked,
+      cheap_model: $('cheapModel').value.trim(),
+      strong_model: $('strongModel').value.trim(),
+      mode_options: collectModeOptions(backend),
+    };
+    if (hadSecret) {
+      args.secret_key = key;
+      args.secret_value = secretVal;
+    }
+    $('btnSaveSettings').disabled = true;
+    try {
+      const res = await callTool('turnout_ui_save_settings', args);
+      $('secretValue').value = '';
+      if (res && res.secrets) state.secrets = res.secrets;
+      if (res && res.backends) state.backends = res.backends;
+      if (res && res.default_backend) state.default_backend = res.default_backend;
+      settingsDirty = false;
+      render();
+      showAlert(hadSecret ? `设置已保存，本地密钥 ${key} 已更新（不回显）` : '设置已保存', false);
+    } catch (err) {
+      showAlert(err.message, true);
+    } finally {
+      $('btnSaveSettings').disabled = false;
+    }
+  }
+
+  async function clearSelectedSecret() {
+    clearAlert();
+    const key = $('secretKey').value;
+    $('btnClearSecret').disabled = true;
+    try {
+      const res = await callTool('turnout_ui_save_settings', { clear_secret_key: key });
+      $('secretValue').value = '';
+      if (res && res.secrets) state.secrets = res.secrets;
+      if (res && res.backends) state.backends = res.backends;
+      if (res && res.default_backend) state.default_backend = res.default_backend;
+      renderSettings();
+      const stillConfigured = !!(res && res.secrets && res.secrets[key] && res.secrets[key].configured);
+      showAlert(stillConfigured
+        ? `已清空本地密钥库中的 ${key}（仍检测到同名环境变量）`
+        : `已清空本地密钥：${key}`, false);
+    } catch (err) {
+      showAlert(err.message, true);
+    } finally {
+      renderSecretStatus();
+    }
   }
 
   async function refreshState(jobId) {
@@ -338,6 +609,25 @@
       showAlert(err.message, true);
     }
   };
+
+  $('backendEditor').onchange = (e) => {
+    settingsBackend = e.target.value || 'opencode';
+    settingsDirty = false;
+    $('secretKey').value = settingsBackend === 'dsh' ? 'DEEPSEEK_API_KEY' : 'OPENCODE_API_KEY';
+    renderSettings(true);
+  };
+  $('secretKey').onchange = () => renderSecretStatus();
+  ['defaultBackend', 'backendEnabled', 'cheapModel', 'strongModel', 'dshPermissionMode', 'opencodeThinking', 'opencodeAgent']
+    .forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.addEventListener('change', () => { settingsDirty = true; });
+        el.addEventListener('input', () => { settingsDirty = true; });
+      }
+    });
+  $('btnRefreshModels').onclick = () => refreshModels();
+  $('btnSaveSettings').onclick = () => saveSettings();
+  $('btnClearSecret').onclick = () => clearSelectedSecret();
 
   window.addEventListener('message', (ev) => {
     const msg = ev.data;
