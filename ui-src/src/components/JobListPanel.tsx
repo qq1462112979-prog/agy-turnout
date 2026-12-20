@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react';
+import { OpticalScrollArea } from '../optical/react/index';
 import type { JobRecord } from '../types';
 import {
   canApplyJob,
@@ -11,9 +13,13 @@ import {
 
 export interface JobListPanelProps {
   jobs: JobRecord[];
+  mode: 'accordion' | 'compact';
   selectedJobId: string | null;
+  expandedJobId?: string | null;
   busyJobId: string | null;
   onSelect: (jobId: string) => void;
+  onToggleExpand?: (jobId: string) => void;
+  renderExpandedBody?: (job: JobRecord) => ReactNode;
   onStop: (jobId: string) => void;
   onApply: (jobId: string) => void;
   onUndo: (jobId: string) => void;
@@ -22,12 +28,8 @@ export interface JobListPanelProps {
 
 function getTotalTokens(job: JobRecord): number | null {
   const usage = job.usage;
-  if (!usage) {
-    return null;
-  }
-  if (typeof usage.total_tokens === 'number') {
-    return usage.total_tokens;
-  }
+  if (!usage) return null;
+  if (typeof usage.total_tokens === 'number') return usage.total_tokens;
   return (
     (usage.input_tokens ?? 0) +
     (usage.output_tokens ?? 0) +
@@ -45,20 +47,23 @@ function formatJobTokens(job: JobRecord): string {
   return total != null ? formatTokens(total) : '—';
 }
 
-function hasJobActions(job: JobRecord): boolean {
-  return (
-    job.status === 'running' ||
-    canApplyJob(job) ||
-    canUndoJob(job) ||
-    canDiscardJob(job)
-  );
+function summaryPreview(job: JobRecord): string {
+  const raw = (job.summary || '').replace(/\s+/g, ' ').trim();
+  if (raw) return raw;
+  if (job.status === 'running') return '正在后台执行…';
+  if (job.error?.message) return job.error.message;
+  return '无摘要输出';
 }
 
 export function JobListPanel({
   jobs,
+  mode,
   selectedJobId,
+  expandedJobId,
   busyJobId,
   onSelect,
+  onToggleExpand,
+  renderExpandedBody,
   onStop,
   onApply,
   onUndo,
@@ -72,7 +77,7 @@ export function JobListPanel({
     );
   }
 
-  const renderActions = (job: JobRecord) => {
+  const renderQuickActions = (job: JobRecord, includeDiscard: boolean) => {
     const isBusy = busyJobId === job.job_id;
     const isRunning = job.status === 'running';
 
@@ -86,7 +91,7 @@ export function JobListPanel({
               e.stopPropagation();
               onStop(job.job_id);
             }}
-            className="optical-btn-tonal whitespace-nowrap rounded-full px-2.5 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+            className="optical-btn-tonal whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
           >
             停止
           </button>
@@ -99,7 +104,7 @@ export function JobListPanel({
               e.stopPropagation();
               onApply(job.job_id);
             }}
-            className="optical-btn-primary whitespace-nowrap rounded-full px-2.5 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+            className="optical-btn-primary whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
           >
             应用
           </button>
@@ -112,12 +117,12 @@ export function JobListPanel({
               e.stopPropagation();
               onUndo(job.job_id);
             }}
-            className="optical-btn-tonal whitespace-nowrap rounded-full px-2.5 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+            className="optical-btn-primary whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
           >
-            撤销
+            撤回
           </button>
         ) : null}
-        {canDiscardJob(job) ? (
+        {includeDiscard && canDiscardJob(job) ? (
           <button
             type="button"
             disabled={isBusy}
@@ -125,7 +130,7 @@ export function JobListPanel({
               e.stopPropagation();
               onDiscard(job.job_id);
             }}
-            className="optical-btn-ghost whitespace-nowrap rounded-full px-2.5 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+            className="optical-btn-ghost whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
           >
             丢弃
           </button>
@@ -134,10 +139,127 @@ export function JobListPanel({
     );
   };
 
+  /* Accordion mode (Minimal / Side-pane daily mode): compact expandable cards with in-card viewer */
+  if (mode === 'accordion') {
+    return (
+      <div className="space-y-2.5">
+        {jobs.map((job) => {
+          const meta = getStatusMeta(job.status);
+          const isExpanded = expandedJobId === job.job_id;
+          const changedCount = job.changed_files?.length ?? 0;
+
+          return (
+            <div
+              key={job.job_id}
+              className={`optical-prism prism-hover rounded-opt-lg transition-colors ${
+                isExpanded ? 'bg-surface-1 prism-active' : 'bg-surface-1'
+              }`}
+            >
+              <div
+                role="button"
+                tabIndex={0}
+                aria-expanded={isExpanded}
+                onClick={() => {
+                  if (onToggleExpand) {
+                    onToggleExpand(job.job_id);
+                  } else {
+                    onSelect(job.job_id);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    if (onToggleExpand) {
+                      onToggleExpand(job.job_id);
+                    } else {
+                      onSelect(job.job_id);
+                    }
+                  }
+                }}
+                className="cursor-pointer px-3.5 py-2.5 space-y-1.5"
+              >
+                {/* Row 1: Status + Backend + Inline Action + Chevron */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
+                      aria-hidden="true"
+                    />
+                    <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
+                      {meta.label}
+                    </span>
+                    <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
+                      {job.backend}
+                    </span>
+                    <span className="optical-tabular text-[11px] text-ink-subtle whitespace-nowrap">
+                      {formatJobDuration(job)}
+                    </span>
+                    {getTotalTokens(job) != null ? (
+                      <span className="optical-tabular text-[11px] text-ink-subtle whitespace-nowrap hidden xs:inline">
+                        · {formatJobTokens(job)}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {renderQuickActions(job, false)}
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 12 12"
+                      fill="none"
+                      aria-hidden="true"
+                      className={`text-ink-muted transition-transform duration-150 ${
+                        isExpanded ? 'rotate-180' : ''
+                      }`}
+                    >
+                      <path
+                        d="M3 4.5L6 7.5L9 4.5"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </div>
+                </div>
+
+                {/* Row 2: 1-line summary preview + file count badge */}
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] text-ink-muted truncate min-w-0">
+                    {summaryPreview(job)}
+                  </p>
+                  {changedCount > 0 ? (
+                    <span className="shrink-0 rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular">
+                      {changedCount} 文件
+                    </span>
+                  ) : (
+                    <span className="shrink-0 font-mono text-[10px] text-ink-subtle optical-tabular">
+                      #{formatShortId(job.job_id)}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Expanded in-card detail body */}
+              {isExpanded && renderExpandedBody ? (
+                <div className="px-2.5 pb-2.5">{renderExpandedBody(job)}</div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  /* Compact mode (Monitor mode): bounded-height scrollable list so the monitor viewer stays visible */
   return (
-    <>
-      {/* 窄侧边栏：紧凑单列任务卡片 */}
-      <div className="flex flex-col gap-2 sm:hidden">
+    <div className="rounded-opt-lg bg-surface-1 overflow-hidden">
+      <OpticalScrollArea
+        meltSurface="surface-1"
+        className="max-h-52 lg:max-h-[460px]"
+        viewportClassName="max-h-52 lg:max-h-[460px] divide-y divide-divider"
+      >
         {jobs.map((job) => {
           const meta = getStatusMeta(job.status);
           const isSelected = selectedJobId === job.job_id;
@@ -156,8 +278,8 @@ export function JobListPanel({
                   onSelect(job.job_id);
                 }
               }}
-              className={`optical-prism prism-hover cursor-pointer rounded-opt-md p-3 transition-colors ${
-                isSelected ? 'bg-surface-2 prism-active' : 'bg-surface-1'
+              className={`cursor-pointer px-3 py-2.5 transition-colors space-y-1 ${
+                isSelected ? 'bg-surface-2' : 'hover:bg-surface-hover'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -166,135 +288,32 @@ export function JobListPanel({
                     className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
                     aria-hidden="true"
                   />
-                  <span
-                    className={`truncate text-xs font-medium ${meta.textClass}`}
-                  >
+                  <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
                     {meta.label}
                   </span>
-                  <span className="optical-tabular truncate text-[11px] text-ink-muted">
-                    {formatShortId(job.job_id)}
+                  <span className="font-mono text-[11px] text-ink-subtle optical-tabular truncate">
+                    #{formatShortId(job.job_id)}
+                  </span>
+                  <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
+                    {job.backend}
                   </span>
                 </div>
-                <span className="optical-tabular shrink-0 text-[11px] text-ink-muted">
-                  {changedCount} 文件
-                </span>
-              </div>
-
-              <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[11px] text-ink-secondary">
-                  {job.backend}
-                </span>
-                {job.mode ? (
-                  <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[11px] text-ink-secondary">
-                    {job.mode}
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-muted">
-                <span>
-                  耗时{' '}
-                  <span className="optical-tabular text-ink-secondary">
-                    {formatJobDuration(job)}
-                  </span>
-                </span>
-                <span>
-                  Token{' '}
-                  <span className="optical-tabular text-ink-secondary">
-                    {formatJobTokens(job)}
-                  </span>
-                </span>
-              </div>
-
-              {hasJobActions(job) ? (
-                <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                  {renderActions(job)}
+                <div className="flex items-center gap-1 shrink-0">
+                  {renderQuickActions(job, true)}
                 </div>
-              ) : null}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+                <span className="truncate min-w-0">{summaryPreview(job)}</span>
+                <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle">
+                  {formatJobDuration(job)} · {formatJobTokens(job)}
+                  {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
+                </span>
+              </div>
             </div>
           );
         })}
-      </div>
-
-      {/* 宽视图：无外框齐平画布表 */}
-      <div className="hidden sm:block">
-        <table className="optical-table w-full">
-          <thead>
-            <tr className="border-y border-divider text-left text-[11px] text-ink-muted">
-              <th className="px-2 py-2 font-medium">任务</th>
-              <th className="px-2 py-2 font-medium">后端与模式</th>
-              <th className="px-2 py-2 font-medium">耗时与 Token</th>
-              <th className="px-2 py-2 text-right font-medium">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {jobs.map((job) => {
-              const meta = getStatusMeta(job.status);
-              const isSelected = selectedJobId === job.job_id;
-              const changedCount = job.changed_files?.length ?? 0;
-
-              return (
-                <tr
-                  key={job.job_id}
-                  onClick={() => onSelect(job.job_id)}
-                  className={`cursor-pointer border-b border-divider transition-colors ${
-                    isSelected ? 'bg-surface-2' : 'hover:bg-surface-1'
-                  }`}
-                >
-                  <td className="px-2 py-2.5">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
-                        aria-hidden="true"
-                      />
-                      <span
-                        className={`text-xs font-medium ${meta.textClass}`}
-                      >
-                        {meta.label}
-                      </span>
-                      <span className="optical-tabular text-[11px] text-ink-muted">
-                        {formatShortId(job.job_id)}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-[11px] text-ink-subtle">
-                      <span className="optical-tabular">{changedCount}</span>{' '}
-                      变更文件
-                    </div>
-                  </td>
-
-                  <td className="px-2 py-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[11px] text-ink-secondary">
-                        {job.backend}
-                      </span>
-                      {job.mode ? (
-                        <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[11px] text-ink-secondary">
-                          {job.mode}
-                        </span>
-                      ) : null}
-                    </div>
-                  </td>
-
-                  <td className="px-2 py-2.5">
-                    <div className="optical-tabular text-xs text-ink-secondary">
-                      {formatJobDuration(job)}
-                    </div>
-                    <div className="optical-tabular mt-1 text-[11px] text-ink-muted">
-                      {formatJobTokens(job)}
-                    </div>
-                  </td>
-
-                  <td className="px-2 py-2.5">
-                    <div className="flex flex-wrap items-center justify-end gap-1.5">
-                      {renderActions(job)}
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </>
+      </OpticalScrollArea>
+    </div>
   );
 }

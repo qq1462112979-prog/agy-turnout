@@ -103,6 +103,10 @@ export interface JobRecord {
   applied_at?: number | null;
   reverted_at?: number | null;
   snapshot_id?: string | null;
+  snapshot_path?: string | null;
+  can_apply?: boolean;
+  can_undo?: boolean;
+  can_discard?: boolean;
 }
 
 export interface UiStateResponse {

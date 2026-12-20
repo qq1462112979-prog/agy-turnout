@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -27,15 +30,111 @@ from server.adapters.base import (
 from server.config import atomic_write_text, get_data_dir
 
 _DEFAULT_DSH_PROVIDER = "deepseek-official"
+_DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com"
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+_YAML_MODEL_RE = re.compile(r"^\s*model:\s*['\"]?([a-zA-Z0-9_.:/\-]+)['\"]?\s*$")
+_BUNDLE_MODEL_ID_RE = re.compile(r'\bid:\s*"([a-zA-Z0-9_.:/\-]+)"')
 
-# Verified against @deepseek-ai/dsh-llm-deepseek DEFAULT_MODELS + classic DeepSeek API models
-DSH_PRESET_MODELS: tuple[str, ...] = (
-    "deepseek-flash",
-    "deepseek-v4-pro",
-    "deepseek-chat",
-    "deepseek-reasoner",
-)
+
+def _probe_deepseek_api_models(env: dict[str, str], timeout: float = 5.0) -> list[str]:
+    """Live-query DeepSeek /models when DEEPSEEK_API_KEY is available in env."""
+    api_key = (env.get("DEEPSEEK_API_KEY") or "").strip()
+    if not api_key:
+        return []
+    base = (env.get("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_API_BASE).strip().rstrip("/")
+    url = f"{base}/models"
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return []
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    out: list[str] = []
+    for entry in data:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
+            out.append(entry["id"].strip())
+    return out
+
+
+def _probe_dsh_dump_config_models(exe: str, profile: str, env: dict[str, str]) -> list[str]:
+    """Live-probe composed DSH profile config via `dsh --profile <p> --dump-config`."""
+    try:
+        proc = subprocess.run(
+            [exe, "--profile", profile, "--dump-config"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            shell=False,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    models: list[str] = []
+    in_default_model = False
+    for line in proc.stdout.splitlines():
+        if "id: agent-default-model" in line:
+            in_default_model = True
+            continue
+        if in_default_model and line.startswith("- id:"):
+            in_default_model = False
+        match = _YAML_MODEL_RE.match(line)
+        if match:
+            candidate = match.group(1).strip()
+            if candidate and not candidate.startswith("{{"):
+                models.append(candidate)
+    return models
+
+
+def _probe_dsh_installed_bundle_models(exe: str) -> list[str]:
+    """Inspect installed `@deepseek-ai/dsh-llm-deepseek` DEFAULT_MODELS beside the DSH binary."""
+    exe_path = Path(exe).resolve()
+    candidates = [
+        exe_path.parent
+        / "node_modules"
+        / "@deepseek-ai"
+        / "dsh"
+        / "node_modules"
+        / "@deepseek-ai"
+        / "dsh-llm-deepseek"
+        / "lib"
+        / "index.js",
+        exe_path.parent.parent
+        / "node_modules"
+        / "@deepseek-ai"
+        / "dsh-llm-deepseek"
+        / "lib"
+        / "index.js",
+    ]
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            head = path.read_text(encoding="utf-8", errors="ignore")[:4000]
+        except OSError:
+            continue
+        marker = head.find("DEFAULT_MODELS")
+        if marker < 0:
+            continue
+        block = head[marker : marker + 1600]
+        end = block.find("];")
+        if end > 0:
+            block = block[:end]
+        found = _BUNDLE_MODEL_ID_RE.findall(block)
+        if found:
+            return found
+    return []
 
 
 def _split_provider_and_model(raw_model: str, configured_provider: str) -> tuple[str, str]:
@@ -184,10 +283,34 @@ class DshAdapter(BackendAdapter):
         exe: str | None,
         env: dict[str, str],
     ) -> dict[str, Any]:
+        profile = str(bcfg.get("profile", "headless")).strip() or "headless"
+        sources: list[str] = []
+        merged: list[str] = []
+        seen: set[str] = set()
+
+        def _add(items: list[str], tag: str) -> None:
+            added = False
+            for item in items:
+                clean = item.strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    merged.append(clean)
+                    added = True
+            if added:
+                sources.append(tag)
+
+        # 1. Live remote DeepSeek /models API (when DEEPSEEK_API_KEY is configured)
+        _add(_probe_deepseek_api_models(env), "api")
+
+        # 2. Live local DSH composed config (`--dump-config`) + installed package catalog
+        if exe:
+            _add(_probe_dsh_dump_config_models(exe, profile, env), "cli")
+            _add(_probe_dsh_installed_bundle_models(exe), "bundle")
+
         return {
             "backend": name,
-            "models": list(DSH_PRESET_MODELS),
-            "source": "preset_hint",
+            "models": merged,
+            "source": "+".join(sources) if sources else "none",
         }
 
     def parse_output(

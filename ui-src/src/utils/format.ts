@@ -11,7 +11,7 @@ export const STATUS_META: Record<JobStatus, StatusMeta> = {
   running: { label: '运行中', dotClass: 'bg-status-info', textClass: 'text-status-info' },
   completed: { label: '已完成', dotClass: 'bg-status-success', textClass: 'text-status-success' },
   applied: { label: '已应用', dotClass: 'bg-status-success', textClass: 'text-status-success' },
-  reverted: { label: '已撤销', dotClass: 'bg-status-warning', textClass: 'text-status-warning' },
+  reverted: { label: '已撤回', dotClass: 'bg-status-warning', textClass: 'text-status-warning' },
   timed_out: { label: '已超时', dotClass: 'bg-status-warning', textClass: 'text-status-warning' },
   stopped: { label: '已停止', dotClass: 'bg-ink-muted', textClass: 'text-ink-muted' },
   discarded: { label: '已丢弃', dotClass: 'bg-ink-subtle', textClass: 'text-ink-subtle' },
@@ -52,22 +52,20 @@ export function formatShortId(jobId: string): string {
 }
 
 export function canApplyJob(job: JobRecord): boolean {
-  return (
-    Boolean(job.use_worktree) &&
-    ['completed', 'timed_out', 'stopped', 'failed'].includes(job.status) &&
-    (job.changed_files?.length ?? 0) > 0
-  );
+  if (typeof job.can_apply === 'boolean') return job.can_apply;
+  const hasWorktree = Boolean(job.worktree_path || job.use_worktree);
+  return hasWorktree && job.status === 'completed';
 }
 
 export function canUndoJob(job: JobRecord): boolean {
-  return job.status === 'applied' && Boolean(job.snapshot_id);
+  if (typeof job.can_undo === 'boolean') return job.can_undo;
+  return job.status === 'applied';
 }
 
 export function canDiscardJob(job: JobRecord): boolean {
-  return (
-    Boolean(job.use_worktree) &&
-    ['completed', 'timed_out', 'stopped', 'failed'].includes(job.status)
-  );
+  if (typeof job.can_discard === 'boolean') return job.can_discard;
+  const hasWorktree = Boolean(job.worktree_path || job.use_worktree);
+  return hasWorktree && ['completed', 'timed_out', 'stopped', 'failed'].includes(job.status);
 }
 
 export async function copyTextSafe(text: string): Promise<boolean> {

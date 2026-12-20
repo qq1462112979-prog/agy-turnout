@@ -213,6 +213,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
   - 注：当前本机 `opencode models` 仅返回 `opencode/*` 免费模型，接入 OpenCode Go 付费模型前需先在本地完成 CLI 登录并配置 `models.cheap` / `models.strong`。
 - **`dsh`（DeepSeek Harness，已实测 `@deepseek-ai/dsh@0.3.0-rc.4`）**：
   - 使用 `[exe, "--profile", profile, "--json", "--permission-mode", ..., "-"]`，Prompt 通过 `stdin` 传入以规避 Windows `.cmd` 转义与命令行长度限制；支持 `--approval-policy`（`never` / `ask`）、`--session-id`、`--patch <path>`。
+  - **实时模型探测（零硬编码）**：`list_models()` 依次探测 DeepSeek 实时 `/models` API（当 `DEEPSEEK_API_KEY` 已配置）、`dsh --profile <p> --dump-config` 生效配置及本机已安装 `@deepseek-ai/dsh-llm-deepseek` 目录并合并去重（返回 `source: "api+cli+bundle"` / `"cli+bundle"`）。
   - **动态模型切换（已通过 `--dump-config` 实测验证）**：当配置了 `models.cheap` / `models.strong`（如 `deepseek-flash`、`deepseek-v4-pro` 或 `<provider>/<model>`）时，适配器自动在 `${PLUGIN_DATA}/patches/<job_id>.yml` 生成无 BOM UTF-8 Cordis patchList（覆盖 `id: agent-default-model` 的 `provider`/`model`）并通过 `--patch` 注入，任务结束后自动清理。
   - **JSON 流解析（已对照 `@deepseek-ai/dsh-headless` 源码验证）**：从 `--json` 流解析 `session`/`final` 的 `sessionId`、`text`/`final` 摘要，以及 `step_end` 驼峰字段 `usage.{inputTokens,outputTokens,reasoningTokens,cacheReadTokens,cacheWriteTokens}`。
   - `headless` profile 禁用 GUI 登录态，密钥通过 `${PLUGIN_DATA}/.env`（或系统环境变量）中的 `DEEPSEEK_API_KEY` 在拉起子进程时按需注入。
@@ -265,3 +266,118 @@ running --(stop)--> stopped --(discard)--> discarded
 | `SNAPSHOT_LIMIT_EXCEEDED` | 改动文件超出快照单文件大小保护上限（拟新增）。 |
 | `ADAPTER_ERROR` | 适配器参数构造失败或外部 CLI 不兼容。 |
 | `TIMEOUT` | 任务超过 `timeout_sec` 被强杀回收。 |
+
+## 9. 开源适配器扩展开发指南（Adapter Authoring Guide）
+
+新增开源 Agent CLI 后端只需实现适配器并注册；配置、任务执行、MCP 契约与 Optical Lens 控件均由基类契约自动驱动。
+
+### 9.1 三步接入
+
+1. **新建适配器**：在 `server/adapters/<agent>.py` 中继承 `BackendAdapter`，实现命令构造、模型探测与输出解析。
+2. **注册实例**：在 `server/adapters/__init__.py` 中导出并调用 `register_adapter(YourAdapter())`。
+3. **补充单测**：在 `tests/test_adapters.py` 添加命令构造、`ro` 保护、模型列表与输出解析用例。
+
+> 无需修改 `config.py`、`jobs.py`、`turnout_mcp.py` 或 `ui-src/`；UI 控件根据 `option_specs` 自动渲染，切勿在适配器目录之外硬编码后端分支。
+
+### 9.2 包结构与核心契约（`server/adapters/base.py`）
+
+```python
+SecretSpec(key, label, required_for_headless=False, hint="")
+OptionChoice(value, label)
+OptionSpec(key, label, kind, default="", choices=(), placeholder="", hint="")
+# kind: "boolean" | "select" | "combobox" | "text"
+CommandPlan(backend, backend_type, model, argv, resolved_command, stdin_text=None, cleanup_files=())
+ParsedOutput(summary, session_id=None, usage=None)
+```
+
+- **`BackendAdapter` 类属性**：`adapter_type`、`display_name`、`default_command`、`secret_keys: tuple[SecretSpec, ...]`、`option_specs: tuple[OptionSpec, ...]`。
+- **`BackendAdapter` 方法**：
+  - `build_command(self, name, bcfg, exe, prompt, model, mode, extra_args, session_id=None, data_dir=None, job_id=None) -> CommandPlan`（抽象，必须实现）。
+  - `list_models(self, name, bcfg, exe, env) -> dict[str, Any]`：返回 `{"backend": name, "models": [...], "source": "..."}`；优先实时探测 CLI/API，不要只返回写死的模型列表。
+  - `parse_output(self, raw_text, raw_tail, tail_chars=1500) -> ParsedOutput`。
+  - `default_config(self) -> dict[str, Any]`（可选覆写）。
+
+### 9.3 最小可复制骨架（`CodexAdapter` 示例）
+
+> 下方 CLI 参数为骨架示例，接入前必须按目标 CLI 实际 `--help` 与输出格式校准。
+
+```python
+import json
+import subprocess
+from typing import Any
+
+from .base import BackendAdapter, CommandPlan, OptionChoice, OptionSpec, ParsedOutput, SecretSpec
+
+class CodexAdapter(BackendAdapter):
+    adapter_type = "codex"
+    display_name = "Codex CLI"
+    default_command = "codex"
+    secret_keys = (
+        SecretSpec("OPENAI_API_KEY", "OpenAI API Key", required_for_headless=True, hint="仅注入子进程环境"),
+    )
+    option_specs = (
+        OptionSpec("sandbox", "沙箱模式", "boolean", default=True),
+        OptionSpec("approval", "审批策略", "select", default="on-request",
+                   choices=(OptionChoice("on-request", "按需审批"), OptionChoice("never", "禁止审批"))),
+        OptionSpec("profile", "配置档", "combobox", default="", choices=(OptionChoice("default", "默认"),),
+                   placeholder="选择或输入自定义 profile"),
+        OptionSpec("label", "任务标签", "text", default="", placeholder="可选"),
+    )
+
+    def build_command(self, name, bcfg, exe, prompt, model, mode, extra_args,
+                      session_id=None, data_dir=None, job_id=None) -> CommandPlan:
+        argv = [exe, "exec", "--json", "--model", model]
+        if mode == "ro":
+            argv += ["--sandbox", "read-only", "--ask-for-approval", "never"]
+        else:
+            argv += ["--sandbox", "workspace-write"]
+        if session_id:
+            argv += ["resume", session_id]
+        argv += list(extra_args) + ["-"]
+        return CommandPlan(backend=name, backend_type=self.adapter_type, model=model,
+                           argv=argv, resolved_command=exe, stdin_text=prompt, cleanup_files=())
+
+    def list_models(self, name, bcfg, exe, env) -> dict[str, Any]:
+        proc = subprocess.run([exe, "models", "list", "--json"], env=env, capture_output=True,
+                              text=True, encoding="utf-8", shell=False, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError("Codex 模型探测失败")
+        payload = json.loads(proc.stdout)
+        models = [str(m["id"]) for m in payload.get("models", []) if isinstance(m, dict) and m.get("id")]
+        return {"backend": name, "models": models, "source": "cli"}
+
+    def parse_output(self, raw_text, raw_tail, tail_chars=1500) -> ParsedOutput:
+        session_id = usage = None
+        for line in raw_text.splitlines():
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "session":
+                session_id = event.get("id")
+            elif event.get("type") == "usage":
+                usage = event.get("usage")
+        summary = raw_tail[-tail_chars:].strip() or raw_text.strip()
+        return ParsedOutput(summary=summary, session_id=session_id, usage=usage)
+```
+
+### 9.4 `OptionSpec.kind` 与 Optical Lens 控件映射
+
+| `OptionSpec.kind` | Optical Lens 自动控件 | 说明 |
+| :--- | :--- | :--- |
+| `boolean` | Switch | 开关控件，适合只读/沙箱等二态配置。 |
+| `select` | SegmentedControl | 分段选择，选项来自 `OptionSpec.choices`。 |
+| `combobox` | 绑定下拉框 + 自定义输入 | 下拉建议来自 `choices`，同时允许用户输入自定义值。 |
+| `text` | 单行输入框 | 普通文本配置，使用 `placeholder`/`hint` 辅助填写。 |
+
+### 9.5 安全与兼容性检查清单
+
+- [ ] **禁止 shell 注入**：所有子进程固定使用 `shell=False`，参数以 argv 列表传递，禁止拼接 shell 字符串。
+- [ ] **只读模式硬保护**：`mode="ro"` 必须禁用写入、自动执行与绕过审批类参数；冲突的 `extra_args` 必须拒绝或过滤，绝不能透传写权限。
+- [ ] **密钥零泄露**：`list_models` 返回值、`ParsedOutput.summary`、日志与错误信息中绝不能出现 `SecretSpec` 对应的密钥/Token/密码；密钥仅按 `SecretSpec.key` 注入子进程环境。
+- [ ] **统一 UTF-8**：所有文件读写与 `subprocess` 文本 I/O 显式指定 `encoding="utf-8"`，兼容 Windows 行尾与中文输出。
+- [ ] **临时文件清理**：任何临时文件/目录都必须通过 `CommandPlan.cleanup_files` 登记，任务结束、失败或超时后由执行器清理。
+- [ ] **契约对齐**：`list_models` 返回结构必须为 `{"backend": name, "models": [...], "source": "..."}` 且优先实时探测；`parse_output` 需容忍空输出与截断尾部。
+- [ ] **不吞错造假**：探测或解析失败应抛出清晰异常（由上层映射 `ADAPTER_ERROR`），禁止空 `try/except` 或返回伪造模型列表。

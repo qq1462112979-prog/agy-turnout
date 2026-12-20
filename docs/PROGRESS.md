@@ -4,10 +4,10 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.0 可插拔适配器架构、DSH 完整适配与 Optical Lens 配置页重构全部就绪（29/29 Python 单测 + `tsc --noEmit` + Vite 单文件面板 978.3 KB + 0 SSOT 违规全通过，并已同步上线）
+- **当前阶段**：v1.0 可插拔适配器、DSH 实时模型探测、任务卡片折叠重构与「应用/撤回」按钮修复全部就绪（30/30 Python 单测 + `tsc --noEmit` + Vite 单文件面板 983.3 KB + 0 SSOT 违规全通过，并已同步上线）
 - **下一步动作**：
-  1. 用户体验 Turnout 面板的「应用 / 撤回 (Undo)」流程（已派发最小探测任务）及新版 Optical Lens 配置抽屉排版与下拉 Combobox 交互。
-  2. 待用户填入 `DEEPSEEK_API_KEY` 后验证 `dsh` 无头真跑；待用户确认是否允许 `undo` 删除新建文件后自动清理空父目录。
+  1. 用户重新打开 Turnout 面板，实测 `job_1797778287_b1fe03ac` 的「应用 -> 撤回 (Undo)」全流程，并验收新版「精简卡片折叠模式」vs「监控限高队列模式」排版。
+  2. 待用户填入 `DEEPSEEK_API_KEY` 后验证 `dsh` 无头真跑与 `/models` 实时探测；待用户确认是否开启 `undo` 空父目录清理。
 - **当前阻塞项**：`dsh` 无头真跑待用户填入 `DEEPSEEK_API_KEY`；本机无 `agy` CLI。
 - **待用户决策**：新版配置页排版体验反馈，及是否开启 `undo` 空父目录清理。
 
@@ -44,7 +44,10 @@
 | Optical Lens SSOT 规则 | 弹层/抽屉与 Tab 若误用 `.open` 或漏按钮 padding 会失效或样式错位 | 严格原样复用 `ui-src/src/optical/` 零自写 CSS；弹层一律用 `data-open="true"` + `.optical-dialog-surface` + `setOverlayOpen`；小按钮禁止叠 `.optical-prism` |
 | DSH `--patch` 编码 | PowerShell `Set-Content -Encoding UTF8` 带 BOM 会令 DSH Cordis YAML 解析报错 | 统一由 Python `encoding="utf-8"` 生成无 BOM YAML（标量经 `json.dumps` 转义防注入），任务结束后自动清理 |
 
+| 前端操作按钮判定 | 旧版 `format.ts` 检查不存在的 `use_worktree`/`snapshot_id`，导致真实后端任务的「应用/撤回/丢弃」按钮全部隐藏 | 后端 `list_jobs()` 统一输出 `can_apply`/`can_undo`/`can_discard` SSOT 布尔位，前端优先读取并兼容 `worktree_path` / `status === 'applied'` |
+
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-20`：修复真实任务「应用/撤回/丢弃」按钮缺失 Bug（`list_jobs` + `format.ts` 对齐 SSOT）；将 DSH 模型列表改为零硬编码实时探测（DeepSeek `/models` API + `dsh --dump-config` + 本机包目录）；委派 `opencode` 补齐 `docs/API_SPEC.md` 第 9 节开源适配器开发指南（89.7s, `$0`）；重构主界面为「精简（卡片原地展开摘要/Diff/日志）」vs「监控（限高可折叠队列 + 独立常驻检视器）」并去除 Tab 碰撞底线，30/30 单测与 983.3 KB 构建全过。
 - `2026-12-20`：重构 `server/adapters/` 为可插拔注册表架构（`BackendAdapter` 声明式选项/密钥/命令/模型/输出解析，解耦核心服务与 UI）；实测补齐 DSH `--patch` 动态切模型、`deepseek-v4-pro` 与 `--json` 流解析；按 Optical Lens SSOT 重排配置页（色阶分组卡片 + 行内单行控件 + `OpticalCombobox` 绑定下拉），29/29 单测与 978.3 KB 构建全过。
 - `2026-12-20`：完成全量需求梳理与收尾批次（并行委派 `opencode` 74.5s + 48.0s 零超时全过）：新增 `SUBAGENT_LIMIT_REACHED` 限额/限流识别与回退 AGY 规则、接通 `turnoutctl cleanup`、补齐配置抽屉自动拉模型 / `opencode agent` / `dsh` 密钥提示，同步 `PRD.md` / `API_SPEC.md` / `SKILL.md` 并通过 27/27 单测。
 - `2026-12-20`：落地 Vercel × Optical Lens SSOT React 面板样板（`ui-src/` 编译为 966.7 KB 单文件 `ui/panel.html` 并同步上线）；通过并行委派 `JobListPanel.tsx`（71.6s, 91.7 tok/s）与 `SettingsDrawer.tsx`（51.5s, 210.8 tok/s）实证拆小任务 + 内联契约彻底消除 180s 超时，`tsc --noEmit` 与 25/25 单测一次全过。

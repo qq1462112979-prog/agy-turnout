@@ -35,6 +35,8 @@ export function App() {
   const [standalonePreview, setStandalonePreview] = useState(false);
   const [loading, setLoading] = useState(true);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
+  const [monitorQueueCollapsed, setMonitorQueueCollapsed] = useState(false);
   const [viewerTab, setViewerTab] = useState<ViewerTab>('summary');
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -92,8 +94,11 @@ export function App() {
         setState(next);
         if (!targetId && next.selected?.job_id) {
           setSelectedJobId(next.selected.job_id);
+          setExpandedJobId((prev) => prev ?? next.selected?.job_id ?? null);
         } else if (targetId && !next.jobs.some((j) => j.job_id === targetId)) {
-          setSelectedJobId(next.jobs[0]?.job_id ?? null);
+          const fallbackId = next.jobs[0]?.job_id ?? null;
+          setSelectedJobId(fallbackId);
+          setExpandedJobId(fallbackId);
         }
       } catch (err) {
         if (!silent) {
@@ -450,7 +455,7 @@ export function App() {
         </header>
 
         {/* Main Workspace */}
-        <main className="flex-1 w-full max-w-7xl mx-auto p-3 sm:p-5 space-y-3 sm:space-y-4">
+        <main className="flex-1 w-full max-w-7xl mx-auto px-3 py-3 sm:px-5 sm:py-4 space-y-4">
           {loading && !state ? (
             <div className="rounded-opt-lg bg-surface-1 p-4 space-y-2.5">
               <div className="optical-shimmer h-4 w-1/3 rounded-opt-sm" />
@@ -459,34 +464,28 @@ export function App() {
             </div>
           ) : state ? (
             <>
-              {/* Control & Telemetry Strip */}
-              <section className="optical-prism prism-hover rounded-opt-lg bg-surface-1 p-3 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="text-[11px] font-mono uppercase tracking-wider text-ink-muted">
-                      ZERO-TOKEN DELEGATION
-                    </div>
-                    <div className="text-xs text-ink-secondary truncate" title={activeBackendLabel}>
+              {/* Compact Control & Telemetry Strip */}
+              <section className="optical-prism prism-hover rounded-opt-lg bg-surface-1 px-3.5 py-2.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-ink-subtle shrink-0">
+                      TURNOUT
+                    </span>
+                    <span className="text-xs text-ink-secondary truncate" title={activeBackendLabel}>
                       {activeBackendLabel}
-                    </div>
+                    </span>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <div className="text-right">
-                      <div className="text-[10px] text-ink-muted">任务数</div>
-                      <div className="text-xs font-semibold text-ink-primary optical-tabular">
-                        {state.jobs.length}
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-[10px] text-ink-muted">外包 Token</div>
-                      <div className="text-xs font-semibold text-accent-fg optical-tabular">
-                        {formatTokens(totalOffloadedTokens)}
-                      </div>
-                    </div>
+                  <div className="flex items-center gap-3 shrink-0 text-[11px]">
+                    <span className="text-ink-muted">
+                      任务 <strong className="font-semibold text-ink-primary optical-tabular">{state.jobs.length}</strong>
+                    </span>
+                    <span className="text-ink-muted">
+                      Token <strong className="font-semibold text-accent-fg optical-tabular">{formatTokens(totalOffloadedTokens)}</strong>
+                    </span>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-divider">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-divider">
                   <OpticalSegmentedControl
                     ariaLabel="委派模式"
                     options={DISPATCH_OPTIONS}
@@ -502,43 +501,123 @@ export function App() {
                 </div>
               </section>
 
-              {/* Responsive Layout: stacked in narrow aux_pane, 2-col in wide view */}
-              <div
-                className={
-                  state.view_mode === 'monitor'
-                    ? 'grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-4 items-start'
-                    : 'space-y-3'
-                }
-              >
-                <div className={state.view_mode === 'monitor' ? 'lg:col-span-5 space-y-2' : 'space-y-2'}>
-                  <div className="flex items-center justify-between px-0.5">
-                    <h2 className="text-xs font-medium text-ink-muted">
-                      后台任务队列（<span className="optical-tabular">{state.jobs.length}</span>）
-                    </h2>
+              {/* Minimal Mode: Expandable In-Card Accordion Flow (Zero separate bottom panel) */}
+              {state.view_mode === 'minimal' ? (
+                <section className="space-y-2">
+                  <div className="flex items-center justify-between px-1">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                      任务卡片 · <span className="optical-tabular">{Math.min(state.jobs.length, 8)}</span> /{' '}
+                      <span className="optical-tabular">{state.jobs.length}</span>
+                    </div>
                     {hasRunningJobs ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-status-info">
                         <span className="w-1.5 h-1.5 rounded-full bg-status-info" />
-                        实时轮询中
+                        执行中
                       </span>
+                    ) : state.jobs.length > 8 ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleSetModes({ view_mode: 'monitor' })}
+                        className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] cursor-pointer"
+                      >
+                        全部任务
+                      </button>
                     ) : null}
                   </div>
+
                   <JobListPanel
-                    jobs={state.view_mode === 'minimal' ? state.jobs.slice(0, 5) : state.jobs}
+                    mode="accordion"
+                    jobs={state.jobs.slice(0, 8)}
                     selectedJobId={selectedJob?.job_id ?? null}
+                    expandedJobId={expandedJobId}
                     busyJobId={busyJobId}
                     onSelect={(id) => {
                       setSelectedJobId(id);
+                      setExpandedJobId(id);
                       void refreshState(id, true);
                     }}
+                    onToggleExpand={(id) => {
+                      if (expandedJobId === id) {
+                        setExpandedJobId(null);
+                      } else {
+                        setSelectedJobId(id);
+                        setExpandedJobId(id);
+                        void refreshState(id, true);
+                      }
+                    }}
+                    renderExpandedBody={(job) => (
+                      <LogDiffViewer
+                        embedded
+                        job={selectedJob?.job_id === job.job_id ? selectedJob : job}
+                        activeTab={viewerTab}
+                        onTabChange={handleTabChange}
+                        logText={selectedJob?.job_id === job.job_id ? logText : ''}
+                        logLoading={logLoading}
+                        diffData={selectedJob?.job_id === job.job_id ? diffData : null}
+                        diffLoading={diffLoading}
+                        onRefreshLogs={() => void loadLogs(job.job_id, false)}
+                        onRefreshDiff={() => void loadDiff(job.job_id)}
+                        onToast={pushToast}
+                        busy={busyJobId === job.job_id}
+                        onStop={(id) => void handleStopJob(id)}
+                        onApply={(id) => void handleApplyJob(id, false)}
+                        onUndo={(id) => void handleUndoJob(id, false)}
+                        onDiscard={(id) => void handleDiscardJob(id)}
+                      />
+                    )}
                     onStop={(id) => void handleStopJob(id)}
                     onApply={(id) => void handleApplyJob(id, false)}
                     onUndo={(id) => void handleUndoJob(id, false)}
                     onDiscard={(id) => void handleDiscardJob(id)}
                   />
-                </div>
+                </section>
+              ) : (
+                /* Monitor Mode: Bounded Collapsible Queue + Dedicated Always-On Inspector */
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  <section className="lg:col-span-5 space-y-2">
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                        01 / 任务队列（<span className="optical-tabular">{state.jobs.length}</span>）
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {hasRunningJobs ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-status-info">
+                            <span className="w-1.5 h-1.5 rounded-full bg-status-info" />
+                            轮询中
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => setMonitorQueueCollapsed((prev) => !prev)}
+                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] min-w-[56px] whitespace-nowrap cursor-pointer"
+                        >
+                          {monitorQueueCollapsed ? '展开队列' : '收起队列'}
+                        </button>
+                      </div>
+                    </div>
 
-                {state.view_mode === 'monitor' || selectedJob ? (
-                  <div className={state.view_mode === 'monitor' ? 'lg:col-span-7' : ''}>
+                    {!monitorQueueCollapsed ? (
+                      <JobListPanel
+                        mode="compact"
+                        jobs={state.jobs}
+                        selectedJobId={selectedJob?.job_id ?? null}
+                        busyJobId={busyJobId}
+                        onSelect={(id) => {
+                          setSelectedJobId(id);
+                          void refreshState(id, true);
+                        }}
+                        onStop={(id) => void handleStopJob(id)}
+                        onApply={(id) => void handleApplyJob(id, false)}
+                        onUndo={(id) => void handleUndoJob(id, false)}
+                        onDiscard={(id) => void handleDiscardJob(id)}
+                      />
+                    ) : null}
+                  </section>
+
+                  <section className="lg:col-span-7 space-y-2">
+                    <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                      02 / 实时监控检视
+                    </div>
                     <LogDiffViewer
                       job={selectedJob}
                       activeTab={viewerTab}
@@ -554,10 +633,15 @@ export function App() {
                         if (selectedJob) void loadDiff(selectedJob.job_id);
                       }}
                       onToast={pushToast}
+                      busy={Boolean(selectedJob && busyJobId === selectedJob.job_id)}
+                      onStop={(id) => void handleStopJob(id)}
+                      onApply={(id) => void handleApplyJob(id, false)}
+                      onUndo={(id) => void handleUndoJob(id, false)}
+                      onDiscard={(id) => void handleDiscardJob(id)}
                     />
-                  </div>
-                ) : null}
-              </div>
+                  </section>
+                </div>
+              )}
             </>
           ) : null}
         </main>

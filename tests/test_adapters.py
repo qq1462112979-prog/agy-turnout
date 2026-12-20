@@ -153,6 +153,19 @@ class TestAdapters(unittest.TestCase):
             self.assertEqual(parsed.usage["cache_read_tokens"], 400)
             self.assertEqual(parsed.usage["total_tokens"], 1650)
 
+    def test_dsh_live_model_probing_merges_api_cli_and_bundle(self) -> None:
+        from server.adapters import dsh as dsh_mod
+
+        adapter = dsh_mod.DshAdapter()
+        with (
+            mock.patch.object(dsh_mod, "_probe_deepseek_api_models", return_value=["deepseek-chat", "deepseek-reasoner"]),
+            mock.patch.object(dsh_mod, "_probe_dsh_dump_config_models", return_value=["deepseek-flash"]),
+            mock.patch.object(dsh_mod, "_probe_dsh_installed_bundle_models", return_value=["deepseek-flash", "deepseek-v4-pro"]),
+        ):
+            res = adapter.list_models("dsh", {"profile": "headless"}, exe="Z:/npm-global/dsh.cmd", env={"DEEPSEEK_API_KEY": "sk-test"})
+        self.assertEqual(res["models"], ["deepseek-chat", "deepseek-reasoner", "deepseek-flash", "deepseek-v4-pro"])
+        self.assertEqual(res["source"], "api+cli+bundle")
+
     def test_custom_adapter_registration_decoupling(self) -> None:
         class DummyCodexAdapter(adapters.BackendAdapter):
             adapter_type = "dummy_codex"

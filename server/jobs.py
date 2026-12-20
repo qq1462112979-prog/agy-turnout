@@ -78,9 +78,17 @@ def list_jobs(limit: int = 30, data_dir: Path | None = None) -> list[dict[str, A
     items: list[dict[str, Any]] = []
     for p in jdir.glob("job_*.json"):
         try:
-            items.append(json.loads(p.read_text(encoding="utf-8")))
+            job = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        if isinstance(job, dict):
+            job["can_apply"] = bool(job.get("status") == "completed" and job.get("worktree_path"))
+            job["can_undo"] = bool(job.get("status") == "applied")
+            job["can_discard"] = bool(
+                job.get("status") in ("completed", "stopped", "failed", "timed_out")
+                and job.get("worktree_path")
+            )
+            items.append(job)
     items.sort(key=lambda x: float(x.get("created_at", 0.0)), reverse=True)
     return items[:limit]
 
