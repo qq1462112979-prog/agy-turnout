@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { OpticalCollapse } from '../optical/react/index';
 import type { JobRecord } from '../types';
 import {
   canApplyJob,
@@ -10,8 +11,8 @@ import {
   formatTimestamp,
   formatTokens,
   getStatusMeta,
+  isReapplyJob,
 } from '../utils/format';
-import { OpticalCollapse } from './OpticalCollapse';
 
 export interface JobListPanelProps {
   jobs: JobRecord[];
@@ -53,13 +54,12 @@ function formatJobTokens(job: JobRecord): string {
   return total != null ? formatTokens(total) : '—';
 }
 
-function jobTimestamp(job: JobRecord): { short: string; full: string; label: string } {
+function jobTimestamp(job: JobRecord): { short: string; full: string } {
   const ts = job.finished_at ?? job.created_at;
   const label = job.finished_at ? '完成于' : '开始于';
   return {
     short: formatTimestamp(ts),
     full: ts ? `${label} ${formatFullTimestamp(ts)}` : '',
-    label,
   };
 }
 
@@ -106,6 +106,7 @@ export function JobListPanel({
   const renderQuickActions = (job: JobRecord, includeDiscard: boolean) => {
     const isBusy = busyJobId === job.job_id;
     const isRunning = job.status === 'running';
+    const applyLabel = isReapplyJob(job) ? '重新应用' : '应用';
 
     return (
       <>
@@ -132,7 +133,7 @@ export function JobListPanel({
             }}
             className="optical-btn-primary whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
           >
-            应用
+            {applyLabel}
           </button>
         ) : null}
         {canUndoJob(job) ? (
@@ -191,7 +192,7 @@ export function JobListPanel({
     );
   };
 
-  /* Accordion mode (Minimal / Side-pane daily mode): smooth OpticalCollapse expandable cards */
+  /* Accordion mode (Minimal / Side-pane daily mode) */
   if (mode === 'accordion') {
     return (
       <div className="space-y-2.5">
@@ -232,7 +233,7 @@ export function JobListPanel({
                 }}
                 className="cursor-pointer px-3.5 py-2.5 space-y-1.5"
               >
-                {/* Row 1: Status + Backend + Timestamp + Inline Action + Chevron */}
+                {/* Row 1: Status + Backend + Timestamp + Collapsed-only Quick Action + Chevron */}
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span
@@ -261,7 +262,8 @@ export function JobListPanel({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {renderQuickActions(job, false)}
+                    {/* Only show header quick actions when collapsed; expanded card shows unified footer bar */}
+                    {!isExpanded ? renderQuickActions(job, false) : null}
                     <svg
                       width="13"
                       height="13"
@@ -284,7 +286,7 @@ export function JobListPanel({
                   </div>
                 </div>
 
-                {/* Row 2: 1-line task prompt / summary preview + duration/files badge */}
+                {/* Row 2: 1-line task prompt / summary preview + file count & short ID */}
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-[11px] text-ink-muted truncate min-w-0" title={jobHeadline(job)}>
                     {jobHeadline(job)}
@@ -302,7 +304,7 @@ export function JobListPanel({
                 </div>
               </div>
 
-              {/* Smooth OpticalCollapse expanded body */}
+              {/* Zero-overshoot OpticalCollapse expanded detail body */}
               {renderExpandedBody ? (
                 <OpticalCollapse open={isExpanded}>
                   <div className="px-2.5 pb-2.5">{renderExpandedBody(job)}</div>
@@ -371,8 +373,13 @@ export function JobListPanel({
                     #{formatShortId(job.job_id)}
                   </span>
                 </div>
+                {/* Hide action buttons on the selected row so they don't duplicate the Live Inspector header */}
                 <div className="flex items-center gap-1 shrink-0">
-                  {renderQuickActions(job, true)}
+                  {isSelected ? (
+                    <span className="text-[10px] text-ink-subtle whitespace-nowrap">检视中</span>
+                  ) : (
+                    renderQuickActions(job, true)
+                  )}
                 </div>
               </div>
 

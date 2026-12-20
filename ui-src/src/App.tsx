@@ -6,11 +6,17 @@ import { LogDiffViewer, type ViewerTab } from './components/LogDiffViewer';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import {
   createToastStackController,
+  syncOpticalSlider,
   type OpticalToastController,
   type OpticalToastType,
 } from './optical/core/optical-engine';
-import { OpticalSegmentedControl, useOpticalConfig } from './optical/react/index';
+import {
+  OpticalCollapse,
+  OpticalSegmentedControl,
+  useOpticalConfig,
+} from './optical/react/index';
 import type {
+  DelegationLevel,
   DiffResponse,
   DispatchMode,
   SaveSettingsArgs,
@@ -29,6 +35,53 @@ const VIEW_OPTIONS = [
   { value: 'monitor', label: '监控' },
 ] as const;
 
+interface DelegationTierMeta {
+  level: DelegationLevel;
+  step: number;
+  label: string;
+  short: string;
+  desc: string;
+}
+
+const DELEGATION_TIERS: readonly DelegationTierMeta[] = [
+  {
+    level: 'conservative',
+    step: 1,
+    label: '保守',
+    short: '保守',
+    desc: '仅外包只读探索、文档或低风险单文件小改动',
+  },
+  {
+    level: 'balanced',
+    step: 2,
+    label: '均衡',
+    short: '均衡',
+    desc: '常规检索、1–2 文件实现、测试循环与审查交由子代理',
+  },
+  {
+    level: 'aggressive',
+    step: 3,
+    label: '积极',
+    short: '积极',
+    desc: '主动拆分大部分编码、测试与文档任务并行外包',
+  },
+  {
+    level: 'max',
+    step: 4,
+    label: '全力外包',
+    short: '全力',
+    desc: '除规划、高危确认与终验外，其余任务一律拆分外包',
+  },
+];
+
+function tierFromLevel(level?: DelegationLevel): DelegationTierMeta {
+  return DELEGATION_TIERS.find((t) => t.level === level) ?? DELEGATION_TIERS[1]!;
+}
+
+function tierFromStep(step: number): DelegationTierMeta {
+  return DELEGATION_TIERS.find((t) => t.step === step) ?? DELEGATION_TIERS[1]!;
+}
+
 const PAGE_STEP = 10;
 
 export function App() {
@@ -42,13 +95,13 @@ export function App() {
   const [viewerTab, setViewerTab] = useState<ViewerTab>('summary');
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const [logText, setLogText] = useState('');
-  const [logOffset, setLogOffset] = useState(0);
-  const [logLoading, setLogLoading] = useState(false);
+  // Per-job caches so collapsing accordion cards keep stable content mid-close (zero jump)
+  const [logsByJob, setLogsByJob] = useState<Record<string, { text: string; offset: number }>>({});
+  const [logLoadingId, setLogLoadingId] = useState<string | null>(null);
+  const [diffsByJob, setDiffsByJob] = useState<Record<string, DiffResponse>>({});
+  const [diffLoadingId, setDiffLoadingId] = useState<string | null>(null);
 
-  const [diffData, setDiffData] = useState<DiffResponse | null>(null);
-  const [diffLoading, setDiffLoading] = useState(false);
-
+  const [sliderDraftStep, setSliderDraftStep] = useState<number | null>(null);
   const [modelChoices, setModelChoices] = useState<Record<string, string[]>>({});
   const [modelsLoading, setModelsLoading] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -59,11 +112,14 @@ export function App() {
 
   const toastHostRef = useRef<HTMLDivElement | null>(null);
   const toastCtrlRef = useRef<OpticalToastController | null>(null);
+  const sliderRef = useRef<HTMLInputElement | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const userTouchedThemeRef = useRef(false);
   const knownJobIdsRef = useRef<Set<string>>(new Set());
+  const logsByJobRef = useRef(logsByJob);
 
   selectedIdRef.current = selectedJobId;
+  logsByJobRef.current = logsByJob;
 
   useEffect(() => {
     const el = toastHostRef.current;
@@ -85,7 +141,7 @@ export function App() {
     (type: OpticalToastType, title: string, description?: string) => {
       toastCtrlRef.current?.push({ type, title, description });
     },
-    []
+    [],
   );
 
   const refreshState = useCallback(
@@ -124,7 +180,7 @@ export function App() {
         setLoading(false);
       }
     },
-    [pushToast]
+    [pushToast],
   );
 
   // Connect MCP Apps bridge & sync host theme
@@ -163,12 +219,11 @@ export function App() {
 
   const hasRunningJobs = useMemo(
     () => Boolean(state?.jobs.some((j) => j.status === 'running' || j.status === 'queued')),
-    [state]
+    [state],
   );
 
   // Visibility-aware zero-token background polling:
-  // - 1.8s while any job is running/queued (live progress)
-  // - 4.0s while visible & idle (auto-discovers newly dispatched running jobs)
+  // - 1.8s while running/queued; 4.0s while visible & idle; paused when hidden
   useEffect(() => {
     const intervalMs = hasRunningJobs ? 1800 : 4000;
     const poll = () => {
@@ -192,66 +247,69 @@ export function App() {
 
   const loadLogs = useCallback(
     async (jobId: string, reset: boolean) => {
-      setLogLoading(true);
+      setLogLoadingId(jobId);
       try {
-        const res = await turnoutApi.tailLog(jobId, reset ? 0 : logOffset);
-        if (reset) {
-          setLogText(res.chunk || '');
-        } else if (res.chunk) {
-          setLogText((prev) => prev + res.chunk);
-        }
-        setLogOffset(res.next_offset);
+        const currentOffset = reset ? 0 : (logsByJobRef.current[jobId]?.offset ?? 0);
+        const res = await turnoutApi.tailLog(jobId, currentOffset);
+        setLogsByJob((prev) => {
+          const existing = prev[jobId]?.text ?? '';
+          return {
+            ...prev,
+            [jobId]: {
+              text: reset ? (res.chunk || '') : existing + (res.chunk || ''),
+              offset: res.next_offset,
+            },
+          };
+        });
       } catch (err) {
         pushToast('error', '读取日志失败', err instanceof Error ? err.message : String(err));
       } finally {
-        setLogLoading(false);
+        setLogLoadingId((cur) => (cur === jobId ? null : cur));
       }
     },
-    [logOffset, pushToast]
+    [pushToast],
   );
 
   const loadDiff = useCallback(
     async (jobId: string) => {
-      setDiffLoading(true);
+      setDiffLoadingId(jobId);
       try {
         const res = await turnoutApi.getDiff(jobId);
-        setDiffData(res);
+        setDiffsByJob((prev) => ({ ...prev, [jobId]: res }));
       } catch (err) {
         pushToast('error', '读取 Diff 失败', err instanceof Error ? err.message : String(err));
       } finally {
-        setDiffLoading(false);
+        setDiffLoadingId((cur) => (cur === jobId ? null : cur));
       }
     },
-    [pushToast]
+    [pushToast],
   );
 
-  // Reset log & diff cache when switching selected job; prefetch diff stats for changed files
+  // Lazily populate logs/diff when selected job changes
   useEffect(() => {
-    setLogText('');
-    setLogOffset(0);
-    setDiffData(null);
     if (!selectedJob?.job_id) return;
-    if (viewerTab === 'logs') {
-      void loadLogs(selectedJob.job_id, true);
+    const jid = selectedJob.job_id;
+    if (viewerTab === 'logs' && !logsByJobRef.current[jid]) {
+      void loadLogs(jid, true);
     }
-    if (viewerTab === 'diff' || (selectedJob.changed_files?.length ?? 0) > 0) {
-      void loadDiff(selectedJob.job_id);
+    if ((viewerTab === 'diff' || (selectedJob.changed_files?.length ?? 0) > 0) && !diffsByJob[jid]) {
+      void loadDiff(jid);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedJob?.job_id]);
 
-  // Load tab payload lazily on tab switch
   const handleTabChange = useCallback(
     (tab: ViewerTab) => {
       setViewerTab(tab);
       if (!selectedJob?.job_id) return;
-      if (tab === 'logs' && logOffset === 0 && !logText) {
-        void loadLogs(selectedJob.job_id, true);
-      } else if (tab === 'diff' && !diffData) {
-        void loadDiff(selectedJob.job_id);
+      const jid = selectedJob.job_id;
+      if (tab === 'logs' && !logsByJobRef.current[jid]) {
+        void loadLogs(jid, true);
+      } else if (tab === 'diff' && !diffsByJob[jid]) {
+        void loadDiff(jid);
       }
     },
-    [diffData, loadDiff, loadLogs, logOffset, logText, selectedJob?.job_id]
+    [diffsByJob, loadDiff, loadLogs, selectedJob?.job_id],
   );
 
   // Incremental log streaming while viewing logs of a running job
@@ -265,21 +323,45 @@ export function App() {
   }, [loadLogs, selectedJob, viewerTab]);
 
   const handleSetModes = useCallback(
-    async (params: { dispatch_mode?: DispatchMode; view_mode?: ViewMode }) => {
+    async (params: {
+      dispatch_mode?: DispatchMode;
+      delegation_level?: DelegationLevel;
+      view_mode?: ViewMode;
+    }) => {
       try {
         const res = await turnoutApi.setModes(params);
         setState((prev) =>
           prev
-            ? { ...prev, dispatch_mode: res.dispatch_mode, view_mode: res.view_mode }
-            : prev
+            ? {
+                ...prev,
+                dispatch_mode: res.dispatch_mode,
+                delegation_level: res.delegation_level ?? prev.delegation_level,
+                view_mode: res.view_mode,
+              }
+            : prev,
         );
-        pushToast('success', '模式已更新');
+        if (params.delegation_level) {
+          const tier = tierFromLevel(params.delegation_level);
+          pushToast('success', `委派意愿已设为「${tier.label}」`);
+        } else {
+          pushToast('success', '模式已更新');
+        }
       } catch (err) {
         pushToast('error', '切换模式失败', err instanceof Error ? err.message : String(err));
       }
     },
-    [pushToast]
+    [pushToast],
   );
+
+  // Keep `.optical-slider` CSS --opt-slider-ratio synced whenever tier changes
+  const persistedTier = tierFromLevel(state?.delegation_level);
+  const activeTier = sliderDraftStep !== null ? tierFromStep(sliderDraftStep) : persistedTier;
+
+  useEffect(() => {
+    if (sliderRef.current) {
+      syncOpticalSlider(sliderRef.current);
+    }
+  }, [activeTier.step, state?.dispatch_mode]);
 
   const handleRefreshModels = useCallback(
     async (backend: string) => {
@@ -293,7 +375,7 @@ export function App() {
         pushToast(
           'success',
           `已刷新 ${backend} 模型`,
-          res.models.length > 0 ? `发现 ${res.models.length} 个可用模型` : res.note ?? '无新增模型'
+          res.models.length > 0 ? `发现 ${res.models.length} 个可用模型` : (res.note ?? '无新增模型'),
         );
       } catch (err) {
         pushToast('error', '刷新模型失败', err instanceof Error ? err.message : String(err));
@@ -301,7 +383,7 @@ export function App() {
         setModelsLoading(false);
       }
     },
-    [pushToast]
+    [pushToast],
   );
 
   const handleSaveSettings = useCallback(
@@ -315,7 +397,7 @@ export function App() {
         } else if (args.secret_key) {
           pushToast('success', '已安全写入本地保险箱', args.secret_key);
         } else {
-          pushToast('success', '后端设置已保存');
+          pushToast('success', '设置已保存');
         }
       } catch (err) {
         pushToast('error', '保存设置失败', err instanceof Error ? err.message : String(err));
@@ -324,7 +406,7 @@ export function App() {
         setSavingSettings(false);
       }
     },
-    [pushToast, refreshState]
+    [pushToast, refreshState],
   );
 
   const handleStopJob = useCallback(
@@ -340,19 +422,25 @@ export function App() {
         setBusyJobId(null);
       }
     },
-    [pushToast, refreshState]
+    [pushToast, refreshState],
   );
 
   const handleApplyJob = useCallback(
     async (jobId: string, force = false) => {
       setBusyJobId(jobId);
       try {
+        const wasReverted =
+          state?.jobs.find((j) => j.job_id === jobId)?.status === 'reverted';
         await turnoutApi.applyJob(jobId, force);
         setConflictDialog(null);
-        pushToast('success', '已应用变更到主工作区', '已自动创建 SHA-256 快照支持随时撤销');
+        pushToast(
+          'success',
+          wasReverted ? '已重新应用变更到工作区' : '已应用变更到主工作区',
+          '已创建最新 SHA-256 快照，可随时撤回',
+        );
         await refreshState(jobId, true);
       } catch (err) {
-        if (err instanceof TurnoutApiError && err.code.includes('CONFLICT') && !force) {
+        if (err instanceof TurnoutApiError && err.code === 'APPLY_CONFLICT') {
           setConflictDialog({
             action: 'apply',
             jobId,
@@ -360,13 +448,13 @@ export function App() {
             conflicts: err.conflicts ?? [],
           });
         } else {
-          pushToast('error', '应用变更失败', err instanceof Error ? err.message : String(err));
+          pushToast('error', '应用失败', err instanceof Error ? err.message : String(err));
         }
       } finally {
         setBusyJobId(null);
       }
     },
-    [pushToast, refreshState]
+    [pushToast, refreshState, state?.jobs],
   );
 
   const handleUndoJob = useCallback(
@@ -375,10 +463,10 @@ export function App() {
       try {
         await turnoutApi.undoJob(jobId, force);
         setConflictDialog(null);
-        pushToast('success', '已撤销并恢复主工作区');
+        pushToast('success', '已撤回本次应用', '原工作树仍保留，可随时重新应用');
         await refreshState(jobId, true);
       } catch (err) {
-        if (err instanceof TurnoutApiError && err.code.includes('CONFLICT') && !force) {
+        if (err instanceof TurnoutApiError && err.code === 'UNDO_CONFLICT') {
           setConflictDialog({
             action: 'undo',
             jobId,
@@ -386,13 +474,13 @@ export function App() {
             conflicts: err.conflicts ?? [],
           });
         } else {
-          pushToast('error', '撤销失败', err instanceof Error ? err.message : String(err));
+          pushToast('error', '撤回失败', err instanceof Error ? err.message : String(err));
         }
       } finally {
         setBusyJobId(null);
       }
     },
-    [pushToast, refreshState]
+    [pushToast, refreshState],
   );
 
   const handleDiscardJob = useCallback(
@@ -400,7 +488,7 @@ export function App() {
       setBusyJobId(jobId);
       try {
         await turnoutApi.discardJob(jobId);
-        pushToast('info', '已丢弃工作树变更');
+        pushToast('info', '已丢弃隔离工作树');
         await refreshState(jobId, true);
       } catch (err) {
         pushToast('error', '丢弃失败', err instanceof Error ? err.message : String(err));
@@ -408,7 +496,7 @@ export function App() {
         setBusyJobId(null);
       }
     },
-    [pushToast, refreshState]
+    [pushToast, refreshState],
   );
 
   const handleConfirmForce = useCallback(async () => {
@@ -427,7 +515,7 @@ export function App() {
 
   const readyBackends = useMemo(
     () => (state?.backends ?? []).filter((b) => b.enabled && b.available),
-    [state]
+    [state],
   );
 
   const totalOffloadedTokens = useMemo(() => {
@@ -509,7 +597,7 @@ export function App() {
             </div>
           ) : state ? (
             <>
-              {/* Active Subagent & Dispatch Control Card */}
+              {/* Active Subagent, Dispatch Mode & Delegation Willingness Slider */}
               <section className="optical-prism prism-hover rounded-opt-lg bg-surface-1 px-3.5 py-3 space-y-2.5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1">
@@ -535,9 +623,13 @@ export function App() {
                     </div>
                     <div
                       className="text-xs font-mono text-ink-secondary truncate"
-                      title={activeBackendInfo ? `${activeBackendInfo.name} · ${activeBackendModel}` : '请在右上角「配置」中启用子代理'}
+                      title={
+                        activeBackendInfo
+                          ? `${activeBackendInfo.name} · ${activeBackendModel}`
+                          : '请在右上角「配置」中启用子代理'
+                      }
                     >
-                      {activeBackendInfo ? activeBackendModel : '请在右上角「配置」中启用至少一个子代理'}
+                      {activeBackendInfo ? activeBackendModel : '请在「配置」中启用至少一个子代理'}
                     </div>
                   </div>
 
@@ -552,36 +644,102 @@ export function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-divider">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <OpticalSegmentedControl
-                      ariaLabel="委派模式"
-                      options={DISPATCH_OPTIONS}
-                      value={state.dispatch_mode}
-                      onChange={(v) => void handleSetModes({ dispatch_mode: v })}
-                    />
-                  </div>
-                  <span className="text-[11px] text-ink-subtle truncate">
-                    {state.dispatch_mode === 'auto'
-                      ? '重任务自动外包至当前子代理'
-                      : '仅在你手动确认时触发外包'}
-                  </span>
+                  <OpticalSegmentedControl
+                    ariaLabel="委派模式"
+                    options={DISPATCH_OPTIONS}
+                    value={state.dispatch_mode}
+                    onChange={(v) => void handleSetModes({ dispatch_mode: v })}
+                  />
+                  {state.dispatch_mode === 'manual' ? (
+                    <span className="text-[11px] text-ink-subtle truncate">
+                      仅在你手动确认时委派
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-ink-muted truncate">
+                      意愿档位：<strong className="font-medium text-ink-primary">{activeTier.label}</strong>
+                    </span>
+                  )}
                 </div>
+
+                {/* Smoothly disclosed Delegation Willingness Optical Slider (only when auto dispatch is enabled) */}
+                <OpticalCollapse open={state.dispatch_mode === 'auto'}>
+                  <div className="pt-2 border-t border-divider space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-ink-secondary whitespace-nowrap">
+                        委派意愿
+                      </span>
+                      <span className="text-[11px] text-ink-muted truncate" title={activeTier.desc}>
+                        {activeTier.desc}
+                      </span>
+                    </div>
+
+                    <input
+                      ref={sliderRef}
+                      type="range"
+                      min={1}
+                      max={4}
+                      step={1}
+                      value={activeTier.step}
+                      aria-label="委派意愿档位"
+                      aria-valuetext={`${activeTier.label}：${activeTier.desc}`}
+                      onInput={(event) => {
+                        const target = event.currentTarget;
+                        syncOpticalSlider(target);
+                        setSliderDraftStep(Number(target.value));
+                      }}
+                      onChange={(event) => {
+                        const step = Number(event.currentTarget.value);
+                        const nextTier = tierFromStep(step);
+                        setSliderDraftStep(null);
+                        if (nextTier.level !== persistedTier.level) {
+                          void handleSetModes({ delegation_level: nextTier.level });
+                        }
+                      }}
+                      className="optical-slider w-full"
+                    />
+
+                    <div className="grid grid-cols-4 text-[10px]">
+                      {DELEGATION_TIERS.map((tier, idx) => {
+                        const isActive = tier.step === activeTier.step;
+                        const align =
+                          idx === 0
+                            ? 'text-left'
+                            : idx === DELEGATION_TIERS.length - 1
+                              ? 'text-right'
+                              : 'text-center';
+                        return (
+                          <button
+                            key={tier.level}
+                            type="button"
+                            onClick={() => {
+                              setSliderDraftStep(null);
+                              if (tier.level !== persistedTier.level) {
+                                void handleSetModes({ delegation_level: tier.level });
+                              }
+                            }}
+                            className={`${align} cursor-pointer transition-colors ${
+                              isActive
+                                ? 'text-ink-primary font-medium'
+                                : 'text-ink-subtle hover:text-ink-secondary'
+                            }`}
+                          >
+                            {tier.short}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </OpticalCollapse>
               </section>
 
-              {/* Minimal Mode: Expandable In-Card Accordion Flow */}
+              {/* Main View Area (Minimal Accordion vs Monitor Split) */}
               {state.view_mode === 'minimal' ? (
-                <section className="space-y-2 transition-opacity duration-200">
+                <section className="space-y-2">
                   <div className="flex items-center justify-between px-1">
                     <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                      任务卡片 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
+                      任务列表 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
                       <span className="optical-tabular">{state.jobs.length}</span>
                     </div>
-                    {hasRunningJobs ? (
-                      <span className="inline-flex items-center gap-1.5 text-[11px] text-status-info">
-                        <span className="w-1.5 h-1.5 rounded-full bg-status-info animate-pulse" />
-                        实时同步中
-                      </span>
-                    ) : null}
                   </div>
 
                   <JobListPanel
@@ -612,10 +770,10 @@ export function App() {
                         job={selectedJob?.job_id === job.job_id ? selectedJob : job}
                         activeTab={viewerTab}
                         onTabChange={handleTabChange}
-                        logText={selectedJob?.job_id === job.job_id ? logText : ''}
-                        logLoading={logLoading}
-                        diffData={selectedJob?.job_id === job.job_id ? diffData : null}
-                        diffLoading={diffLoading}
+                        logText={logsByJob[job.job_id]?.text ?? ''}
+                        logLoading={logLoadingId === job.job_id}
+                        diffData={diffsByJob[job.job_id] ?? null}
+                        diffLoading={diffLoadingId === job.job_id}
                         onRefreshLogs={() => void loadLogs(job.job_id, false)}
                         onRefreshDiff={() => void loadDiff(job.job_id)}
                         onToast={pushToast}
@@ -644,27 +802,19 @@ export function App() {
                 </section>
               ) : (
                 /* Monitor Mode: 01 Live Inspector ON TOP -> 02 Stepped Queue (+10) BELOW */
-                <div className="space-y-5 transition-opacity duration-200">
+                <div className="space-y-5">
                   <section className="space-y-2">
-                    <div className="flex items-center justify-between gap-2 px-1">
-                      <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                        01 / 实时监控检视
-                      </div>
-                      {hasRunningJobs ? (
-                        <span className="inline-flex items-center gap-1.5 text-[11px] text-status-info">
-                          <span className="w-1.5 h-1.5 rounded-full bg-status-info animate-pulse" />
-                          实时轮询中
-                        </span>
-                      ) : null}
+                    <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                      01 / 实时监控检视
                     </div>
                     <LogDiffViewer
                       job={selectedJob}
                       activeTab={viewerTab}
                       onTabChange={handleTabChange}
-                      logText={logText}
-                      logLoading={logLoading}
-                      diffData={diffData}
-                      diffLoading={diffLoading}
+                      logText={selectedJob ? (logsByJob[selectedJob.job_id]?.text ?? '') : ''}
+                      logLoading={Boolean(selectedJob && logLoadingId === selectedJob.job_id)}
+                      diffData={selectedJob ? (diffsByJob[selectedJob.job_id] ?? null) : null}
+                      diffLoading={Boolean(selectedJob && diffLoadingId === selectedJob.job_id)}
                       onRefreshLogs={() => {
                         if (selectedJob) void loadLogs(selectedJob.job_id, false);
                       }}
@@ -681,14 +831,9 @@ export function App() {
                   </section>
 
                   <section className="space-y-2">
-                    <div className="flex items-center justify-between gap-2 px-1">
-                      <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                        02 / 任务队列 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
-                        <span className="optical-tabular">{state.jobs.length}</span>
-                      </div>
-                      <span className="text-[11px] text-ink-subtle">
-                        点击任务切换上方检视
-                      </span>
+                    <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+                      02 / 任务队列 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
+                      <span className="optical-tabular">{state.jobs.length}</span>
                     </div>
 
                     <JobListPanel
@@ -725,21 +870,17 @@ export function App() {
         </main>
       </div>
 
-      {/* Slide-over Settings & 4D Optical Theme Drawer */}
+      {/* Slide-over Settings & 4D Optical Theme Drawer (Zero duplicated top-bar controls) */}
       <SettingsDrawer
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        dispatchMode={state?.dispatch_mode ?? 'auto'}
-        viewMode={state?.view_mode ?? 'minimal'}
         defaultBackend={state?.default_backend ?? 'auto'}
         backends={state?.backends ?? []}
         secrets={state?.secrets ?? {}}
         adapterSchemas={state?.adapter_schemas ?? {}}
-        secretSpecs={state?.secret_specs ?? []}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}
         saving={savingSettings}
-        onSetModes={(p) => void handleSetModes(p)}
         onRefreshModels={(b) => void handleRefreshModels(b)}
         onSaveSettings={handleSaveSettings}
       />

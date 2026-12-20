@@ -1,4 +1,5 @@
 export { OpticalProvider, type OpticalProviderProps, type OpticalContextValue } from './OpticalProvider.js';
+export { OpticalCollapse, type OpticalCollapseProps } from './OpticalCollapse.js';
 export { OpticalScrollArea, type OpticalScrollAreaProps } from './OpticalScrollArea.js';
 export {
   OpticalSegmentedControl,

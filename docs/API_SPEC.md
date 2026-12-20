@@ -119,10 +119,10 @@
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
-| `turnout_ui_apply` | `job_id`, `force?` | 前置冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动 -> 标记 `applied`。 |
+| `turnout_ui_apply` | `job_id`, `force?` | 前置冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动（支持 `completed` 及保留工作树的 `reverted` 任务重新应用） -> 标记 `applied`。 |
 | `turnout_ui_undo` | `job_id`, `force?` | 校验合入后 SHA-256 -> 无冲突时恢复快照并删除新增文件 -> 标记 `reverted`。 |
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
-| `turnout_ui_set_modes` | `dispatch_mode?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（规则文件同步策略见 `docs/PRD.md` ADR-05）。 |
+| `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪布尔态（不返回密钥明文）。 |
 | `turnout_ui_save_settings` | `default_backend?`, `backend?`, `enabled?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置到 `config.json`，并安全写入/清空本地 `${PLUGIN_DATA}/.env` 密钥库（不回显）。 |
 

@@ -185,11 +185,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "turnout_ui_set_modes",
-        "description": "Update dispatch_mode and/or view_mode in config.json.",
+        "description": "Update dispatch_mode, delegation_level, and/or view_mode in config.json.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "dispatch_mode": {"type": "string", "enum": ["auto", "manual"]},
+                "delegation_level": {"type": "string", "enum": ["conservative", "balanced", "aggressive", "max"]},
                 "view_mode": {"type": "string", "enum": ["minimal", "monitor"]},
             },
             "additionalProperties": False,
@@ -233,10 +234,13 @@ def _compact_list_text(summary: dict[str, Any]) -> str:
     backends = summary.get("backends") or []
     ready = [b["name"] for b in backends if b.get("enabled") and b.get("available")]
     off = [b["name"] for b in backends if not (b.get("enabled") and b.get("available"))]
+    level = summary.get("delegation_level", "balanced")
     lines = [
-        f"modes: dispatch={summary['dispatch_mode']} view={summary['view_mode']}",
+        f"modes: dispatch={summary['dispatch_mode']} delegation={level} view={summary['view_mode']}",
         f"ready: {', '.join(ready) if ready else 'none'}",
     ]
+    if summary.get("dispatch_mode") == "auto" and summary.get("delegation_policy"):
+        lines.append(f"policy: {summary['delegation_policy']}")
     if off:
         lines.append(f"unavailable_or_disabled: {', '.join(off)}")
     if summary.get("setup_hint"):
@@ -295,6 +299,7 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
         selected = get_job_status(jobs[0]["job_id"])
     return {
         "dispatch_mode": summary["dispatch_mode"],
+        "delegation_level": summary.get("delegation_level", "balanced"),
         "view_mode": summary["view_mode"],
         "default_backend": summary.get("default_backend", "auto"),
         "backends": summary["backends"],
@@ -373,6 +378,7 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
             res = set_modes(
                 dispatch_mode=params.get("dispatch_mode"),
                 view_mode=params.get("view_mode"),
+                delegation_level=params.get("delegation_level"),
             )
             return _ok_result("ok", res)
 

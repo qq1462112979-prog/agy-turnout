@@ -82,10 +82,14 @@ def list_jobs(limit: int = 30, data_dir: Path | None = None) -> list[dict[str, A
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(job, dict):
-            job["can_apply"] = bool(job.get("status") == "completed" and job.get("worktree_path"))
+            summary = job.get("summary")
+            if isinstance(summary, str) and len(summary) > 1500:
+                job["summary"] = summary[-1500:]
+            has_wt = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
+            job["can_apply"] = bool(job.get("status") in ("completed", "reverted") and has_wt)
             job["can_undo"] = bool(job.get("status") == "applied")
             job["can_discard"] = bool(
-                job.get("status") in ("completed", "stopped", "failed", "timed_out")
+                job.get("status") in ("completed", "reverted", "stopped", "failed", "timed_out")
                 and job.get("worktree_path")
             )
             items.append(job)
@@ -244,9 +248,16 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         "ctl_hint": f"turnoutctl watch {job['job_id']}",
         "warning": job.get("warning"),
         "error": job.get("error"),
-        "can_apply": bool(job["status"] == "completed" and job.get("worktree_path")),
+        "can_apply": bool(
+            job["status"] in ("completed", "reverted")
+            and job.get("worktree_path")
+            and Path(str(job["worktree_path"])).exists()
+        ),
         "can_undo": bool(job["status"] == "applied"),
-        "can_discard": bool(job["status"] in ("completed", "stopped", "failed", "timed_out") and job.get("worktree_path")),
+        "can_discard": bool(
+            job["status"] in ("completed", "reverted", "stopped", "failed", "timed_out")
+            and job.get("worktree_path")
+        ),
     }
 
 
@@ -525,8 +536,10 @@ def diff_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
 def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> dict[str, Any]:
     cfg, _, _ = load_config(data_dir)
     job = load_job(job_id, data_dir)
-    if job["status"] != "completed" or not job.get("worktree_path") or not job.get("repo_root"):
+    if job["status"] not in ("completed", "reverted") or not job.get("worktree_path") or not job.get("repo_root"):
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+    if not Path(str(job["worktree_path"])).exists():
+        raise TurnoutError("INVALID_STATE", f"任务 {job_id} 关联的隔离工作树已不存在，无法重新应用。")
     max_snap = int(cfg.get("limits", {}).get("max_snapshot_file_bytes", 10485760))
     res = apply_worktree_changes(
         job_id=job_id,
@@ -538,6 +551,7 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
         data_dir=data_dir,
     )
     job["status"] = "applied"
+    job["applied_at"] = time.time()
     job["snapshot_path"] = res.get("snapshot_path")
     save_job(job, data_dir)
     return {"job_id": job_id, "status": "applied", **res}
@@ -549,6 +563,7 @@ def undo_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> 
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，无法撤回。")
     res = undo_snapshot(job_id, force=force, data_dir=data_dir)
     job["status"] = "reverted"
+    job["reverted_at"] = time.time()
     save_job(job, data_dir)
     return {"job_id": job_id, "status": "reverted", **res}
 

@@ -114,6 +114,55 @@ class TestSnapshot(unittest.TestCase):
             finally:
                 remove_worktree(repo, wt)
 
+    def test_reapply_after_undo_roundtrip(self) -> None:
+        from server.jobs import apply_job, list_jobs, save_job, undo_job
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_reapply", repo, data_dir=data)
+            try:
+                (wt / "reapply_probe.txt").write_bytes(b"hello reapply\n")
+                save_job(
+                    {
+                        "job_id": "job_snap_reapply",
+                        "status": "completed",
+                        "backend": "opencode",
+                        "repo_root": str(repo_root),
+                        "base_commit": commit,
+                        "worktree_path": str(wt),
+                        "log_path": str(data / "logs" / "job_snap_reapply.log"),
+                        "created_at": 1000.0,
+                        "changed_files": ["reapply_probe.txt"],
+                    },
+                    data_dir=data,
+                )
+
+                # 1. Apply
+                apply_job("job_snap_reapply", data_dir=data)
+                self.assertTrue((repo / "reapply_probe.txt").exists())
+
+                # 2. Undo (reverted, worktree still alive -> can_apply must be True!)
+                undo_job("job_snap_reapply", data_dir=data)
+                self.assertFalse((repo / "reapply_probe.txt").exists())
+                listed = list_jobs(data_dir=data)
+                self.assertEqual(listed[0]["status"], "reverted")
+                self.assertTrue(listed[0]["can_apply"])
+
+                # 3. Re-apply (cancel undo / redo)
+                apply_job("job_snap_reapply", data_dir=data)
+                self.assertEqual((repo / "reapply_probe.txt").read_bytes(), b"hello reapply\n")
+                listed2 = list_jobs(data_dir=data)
+                self.assertEqual(listed2[0]["status"], "applied")
+                self.assertTrue(listed2[0]["can_undo"])
+            finally:
+                remove_worktree(repo, wt)
+
 
 if __name__ == "__main__":
     unittest.main()

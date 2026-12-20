@@ -15,6 +15,13 @@ from typing import Any
 
 VALID_DISPATCH_MODES = ("auto", "manual")
 VALID_VIEW_MODES = ("minimal", "monitor")
+VALID_DELEGATION_LEVELS = ("conservative", "balanced", "aggressive", "max")
+DELEGATION_LEVEL_POLICIES: dict[str, str] = {
+    "conservative": "only delegate simple read-only exploration, docs, or isolated trivial edits; keep core/multi-file edits in main session",
+    "balanced": "delegate routine exploration, scoped 1-2 file edits, test loops, and independent reviews; keep planning & verification in main session",
+    "aggressive": "proactively split and delegate most coding, exploration, test, and doc tasks into small scoped subtasks; main session coordinates & reviews",
+    "max": "delegate every delegatable read/write/test/review task as small focused subtasks; reserve main session strictly for planning, high-risk confirmation, and final verification",
+}
 ALLOWED_SECRET_KEYS = frozenset({"DEEPSEEK_API_KEY", "OPENCODE_API_KEY"})
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
@@ -34,6 +41,7 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
     "dispatch_mode": "auto",
+    "delegation_level": "balanced",
     "view_mode": "minimal",
     "default_backend": "auto",
     "priority": ["opencode", "dsh"],
@@ -314,6 +322,8 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     cfg = _deep_merge(DEFAULT_CONFIG, raw)
     if cfg.get("dispatch_mode") not in VALID_DISPATCH_MODES:
         cfg["dispatch_mode"] = DEFAULT_CONFIG["dispatch_mode"]
+    if cfg.get("delegation_level") not in VALID_DELEGATION_LEVELS:
+        cfg["delegation_level"] = DEFAULT_CONFIG["delegation_level"]
     if cfg.get("view_mode") not in VALID_VIEW_MODES:
         cfg["view_mode"] = DEFAULT_CONFIG["view_mode"]
     return cfg, True, path
@@ -328,6 +338,7 @@ def save_config(cfg: dict[str, Any], data_dir: Path | None = None) -> Path:
 def set_modes(
     dispatch_mode: str | None = None,
     view_mode: str | None = None,
+    delegation_level: str | None = None,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
     cfg, _, path = load_config(data_dir)
@@ -339,9 +350,14 @@ def set_modes(
         if view_mode not in VALID_VIEW_MODES:
             raise TurnoutError("INVALID_ARGUMENT", f"不支持的 view_mode：{view_mode}")
         cfg["view_mode"] = view_mode
+    if delegation_level is not None:
+        if delegation_level not in VALID_DELEGATION_LEVELS:
+            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 delegation_level：{delegation_level}")
+        cfg["delegation_level"] = delegation_level
     save_config(cfg, data_dir)
     return {
         "dispatch_mode": cfg["dispatch_mode"],
+        "delegation_level": cfg["delegation_level"],
         "view_mode": cfg["view_mode"],
         "config_path": str(path),
         "rules_sync": "skipped_pending_poc",
@@ -531,8 +547,11 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
         setup_hint = f"尚未初始化配置文件，请参考 config.example.json 创建 {path}"
     elif not any_ready:
         setup_hint = "当前没有已启用且可用的后端；请编辑 config.json 或运行 turnoutctl doctor 检查。"
+    level = cfg.get("delegation_level", "balanced")
     return {
         "dispatch_mode": cfg["dispatch_mode"],
+        "delegation_level": level,
+        "delegation_policy": DELEGATION_LEVEL_POLICIES.get(level, DELEGATION_LEVEL_POLICIES["balanced"]),
         "view_mode": cfg["view_mode"],
         "default_backend": cfg.get("default_backend", "auto"),
         "config_path": str(path),

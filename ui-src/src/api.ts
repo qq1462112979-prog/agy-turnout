@@ -2,6 +2,7 @@ import { App } from '@modelcontextprotocol/ext-apps';
 import type {
   ActionConflictError,
   DiffResponse,
+  DelegationLevel,
   DispatchMode,
   ModelsResponse,
   SaveSettingsArgs,
@@ -38,6 +39,7 @@ interface RawToolResult {
 // Standalone preview mock state (only used when opened outside Antigravity iframe)
 const MOCK_STATE: UiStateResponse = {
   dispatch_mode: 'auto',
+  delegation_level: 'balanced',
   view_mode: 'monitor',
   default_backend: 'opencode',
   backends: [
@@ -272,8 +274,17 @@ class TurnoutBridge {
       if (args.view_mode === 'minimal' || args.view_mode === 'monitor') {
         MOCK_STATE.view_mode = args.view_mode;
       }
+      if (
+        args.delegation_level === 'conservative' ||
+        args.delegation_level === 'balanced' ||
+        args.delegation_level === 'aggressive' ||
+        args.delegation_level === 'max'
+      ) {
+        MOCK_STATE.delegation_level = args.delegation_level;
+      }
       return {
         dispatch_mode: MOCK_STATE.dispatch_mode,
+        delegation_level: MOCK_STATE.delegation_level ?? 'balanced',
         view_mode: MOCK_STATE.view_mode,
       } as T;
     }
@@ -351,8 +362,13 @@ class TurnoutBridge {
 
   setModes(params: {
     dispatch_mode?: DispatchMode;
+    delegation_level?: DelegationLevel;
     view_mode?: ViewMode;
-  }): Promise<{ dispatch_mode: DispatchMode; view_mode: ViewMode }> {
+  }): Promise<{
+    dispatch_mode: DispatchMode;
+    delegation_level?: DelegationLevel;
+    view_mode: ViewMode;
+  }> {
     return this.callTool('turnout_ui_set_modes', params);
   }
 

@@ -1,6 +1,7 @@
 {
   "version": 1,
   "dispatch_mode": "auto",
+  "delegation_level": "balanced",
   "view_mode": "minimal",
   "default_backend": "auto",
   "priority": ["opencode", "dsh"],

@@ -1,4 +1,5 @@
 export type DispatchMode = 'auto' | 'manual';
+export type DelegationLevel = 'conservative' | 'balanced' | 'aggressive' | 'max';
 export type ViewMode = 'minimal' | 'monitor';
 export type JobStatus =
   | 'queued'
@@ -112,6 +113,7 @@ export interface JobRecord {
 
 export interface UiStateResponse {
   dispatch_mode: DispatchMode;
+  delegation_level?: DelegationLevel;
   view_mode: ViewMode;
   default_backend: string;
   backends: BackendSummary[];

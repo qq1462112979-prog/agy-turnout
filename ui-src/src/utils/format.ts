@@ -86,7 +86,11 @@ export function formatFullTimestamp(epochSec?: number | null): string {
 export function canApplyJob(job: JobRecord): boolean {
   if (typeof job.can_apply === 'boolean') return job.can_apply;
   const hasWorktree = Boolean(job.worktree_path || job.use_worktree);
-  return hasWorktree && job.status === 'completed';
+  return hasWorktree && (job.status === 'completed' || job.status === 'reverted');
+}
+
+export function isReapplyJob(job: JobRecord): boolean {
+  return job.status === 'reverted' && canApplyJob(job);
 }
 
 export function canUndoJob(job: JobRecord): boolean {
@@ -97,7 +101,10 @@ export function canUndoJob(job: JobRecord): boolean {
 export function canDiscardJob(job: JobRecord): boolean {
   if (typeof job.can_discard === 'boolean') return job.can_discard;
   const hasWorktree = Boolean(job.worktree_path || job.use_worktree);
-  return hasWorktree && ['completed', 'timed_out', 'stopped', 'failed'].includes(job.status);
+  return (
+    hasWorktree &&
+    ['completed', 'reverted', 'timed_out', 'stopped', 'failed'].includes(job.status)
+  );
 }
 
 export async function copyTextSafe(text: string): Promise<boolean> {
