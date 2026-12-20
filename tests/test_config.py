@@ -78,6 +78,39 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(probed[0]["env_present"], {"MY_TEST_SECRET_KEY": True, "MISSING_KEY_XYZ": False})
             self.assertNotIn("top-secret-value", str(probed))
 
+    def test_default_dsh_models_and_compact_list_tiers(self) -> None:
+        from server import turnout_mcp
+
+        self.assertEqual(config.DEFAULT_CONFIG["backends"]["dsh"]["models"], {"cheap": "", "strong": ""})
+
+        summary = {
+            "dispatch_mode": "auto",
+            "delegation_level": "balanced",
+            "delegation_policy": "route simple tasks to tier='cheap' and complex tasks to tier='strong'",
+            "view_mode": "minimal",
+            "default_backend": "dsh",
+            "backends": [
+                {
+                    "name": "dsh",
+                    "enabled": True,
+                    "available": True,
+                    "models": {"cheap": "opaque-model-v9", "strong": "opaque-model-v10"},
+                },
+                {
+                    "name": "opencode",
+                    "enabled": True,
+                    "available": True,
+                    "models": {"cheap": "", "strong": ""},
+                },
+            ],
+        }
+        text = turnout_mcp._compact_list_text(summary)
+        self.assertIn("default=dsh", text)
+        self.assertIn("dsh[cheap,strong]", text)
+        self.assertIn("opencode[default]", text)
+        self.assertNotIn("opaque-model-v9", text)
+        self.assertNotIn("opaque-model-v10", text)
+
     def test_multi_slot_and_custom_env_secret_vault(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             data = Path(td)

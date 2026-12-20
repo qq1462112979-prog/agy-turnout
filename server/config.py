@@ -17,10 +17,10 @@ VALID_DISPATCH_MODES = ("auto", "manual")
 VALID_VIEW_MODES = ("minimal", "monitor")
 VALID_DELEGATION_LEVELS = ("conservative", "balanced", "aggressive", "max")
 DELEGATION_LEVEL_POLICIES: dict[str, str] = {
-    "conservative": "only delegate simple read-only exploration, docs, or isolated trivial edits; keep core/multi-file edits in main session",
-    "balanced": "delegate routine exploration, scoped 1-2 file edits, test loops, and independent reviews; keep planning & verification in main session",
-    "aggressive": "proactively split and delegate most coding, exploration, test, and doc tasks into small scoped subtasks; main session coordinates & reviews",
-    "max": "delegate every delegatable read/write/test/review task as small focused subtasks; reserve main session strictly for planning, high-risk confirmation, and final verification",
+    "conservative": "delegate only simple read-only exploration, docs, or isolated trivial edits (tier='cheap'); keep core/multi-file edits in main session; trust user's cheap/strong tier config without judging model names",
+    "balanced": "delegate routine exploration, scoped edits, test loops, and reviews; route simple tasks to tier='cheap' and complex/multi-file tasks to tier='strong' per user config; keep planning & verification in main session",
+    "aggressive": "proactively split and delegate most coding, exploration, test, and doc tasks via tier='cheap' (routine) or tier='strong' (complex) per user config; do not judge model capability by name; main session coordinates & reviews",
+    "max": "delegate every delegatable read/write/test/review task via tier='cheap' (routine) or tier='strong' (complex) per user config; do not judge model capability by name; reserve main session strictly for planning, high-risk confirmation, fallback on failure, and final verification",
 }
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
@@ -69,7 +69,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "permission_mode": "workspace-write",
             "approval_policy": "never",
             "provider": "deepseek-official",
-            "models": {"cheap": "deepseek-flash", "strong": "deepseek-v4-pro"},
+            "models": {"cheap": "", "strong": ""},
             "env_passthrough": ["DEEPSEEK_API_KEY"],
             "extra_args": [],
         },

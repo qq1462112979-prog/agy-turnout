@@ -1112,7 +1112,7 @@
   .optical-luma-item[data-selected="true"] {
     background-color: var(--opt-surface-hover);
   }
-  .optical-luma-list:has(.optical-luma-item[data-selected="true"]) .optical-luma-item:not([data-selected="true"]) > * {
+  :where(.optical-luma-list:has(.optical-luma-item[data-selected="true"]) .optical-luma-item:not([data-selected="true"])) > * {
     opacity: 0.36;
   }
 
@@ -1122,7 +1122,7 @@
     }
     .optical-table:has(tbody tr:hover) tbody tr:not(:hover) td { opacity: 0.36; }
     .optical-table tbody tr:hover { background-color: var(--opt-surface-hover); }
-    .optical-luma-list:has(.optical-luma-item:hover) .optical-luma-item:not(:hover):not([data-selected="true"]) > * {
+    :where(.optical-luma-list:has(.optical-luma-item:hover) .optical-luma-item:not(:hover):not([data-selected="true"])) > * {
       opacity: 0.36;
     }
     .optical-luma-item:hover {
@@ -1719,4 +1719,3 @@ html[data-optical-reduced="true"] input[type="range"].optical-slider::-moz-range
     transition: none !important;
   }
 }
-

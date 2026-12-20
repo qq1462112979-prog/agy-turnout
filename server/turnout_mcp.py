@@ -241,11 +241,24 @@ TOOLS: list[dict[str, Any]] = [
 
 def _compact_list_text(summary: dict[str, Any]) -> str:
     backends = summary.get("backends") or []
-    ready = [b["name"] for b in backends if b.get("enabled") and b.get("available")]
-    off = [b["name"] for b in backends if not (b.get("enabled") and b.get("available"))]
+    ready: list[str] = []
+    off: list[str] = []
+    for b in backends:
+        name = str(b.get("name"))
+        if not (b.get("enabled") and b.get("available")):
+            off.append(name)
+            continue
+        models = b.get("models") if isinstance(b.get("models"), dict) else {}
+        tiers: list[str] = []
+        if models.get("cheap"):
+            tiers.append("cheap")
+        if models.get("strong"):
+            tiers.append("strong")
+        ready.append(f"{name}[{','.join(tiers) if tiers else 'default'}]")
     level = summary.get("delegation_level", "balanced")
+    default_backend = summary.get("default_backend", "auto")
     lines = [
-        f"modes: dispatch={summary['dispatch_mode']} delegation={level} view={summary['view_mode']}",
+        f"modes: dispatch={summary['dispatch_mode']} delegation={level} view={summary['view_mode']} default={default_backend}",
         f"ready: {', '.join(ready) if ready else 'none'}",
     ]
     if summary.get("dispatch_mode") == "auto" and summary.get("delegation_policy"):

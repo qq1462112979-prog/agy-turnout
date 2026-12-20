@@ -77,7 +77,7 @@
   "setup_hint": null
 }
 ```
-- **`content`**：精简可读摘要（仅列出当前模式及可用后端名称与档位状态）。
+- **`content`**：精简可读摘要，回传 `default_backend` 与抽象档位标签（`[cheap,strong]` / `[default]`），仅列出当前模式及可用后端名称与档位状态；不向主控 LLM 暴露后端具体模型名。
 
 ### 3.2 `turnout_run`
 发起一次异步外部委派任务。
@@ -193,7 +193,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
       "permission_mode": "workspace-write",
       "approval_policy": "never",
       "provider": "deepseek-official",
-      "models": { "cheap": "deepseek-flash", "strong": "deepseek-v4-pro" },
+      "models": { "cheap": "", "strong": "" },
       "env_passthrough": ["DEEPSEEK_API_KEY"],
       "extra_args": []
     }

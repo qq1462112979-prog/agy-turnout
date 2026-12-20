@@ -4,9 +4,9 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.0 修复 `server/secrets.py` 遮蔽 Python 标准库 `secrets` 导致 MCP `turnout_run` 报错问题（重命名为 `server/secret_vault.py` 并加防遮蔽单测）、双路并行跑通 `dsh` (`deepseek-v4-pro`) 真实 `rw` Worktree 改码、落地单行「主题色板」与卡片外框底色操作栏 + `.optical-spatial-dock` 连续滑移过渡，并同步回写前端模板（34/34 单测 + 单文件面板 + 0 SSOT 违规 + 模板 11/11 测试与构建全过）
+- **当前阶段**：v1.0 修复 `.optical-luma-list` `:has()` 压暗选择器特异性 `(0,5,0)` 覆盖 `.optical-luma-item:hover > *` `(0,2,0)` 的视觉缺陷（压暗选择器改用 `:where(...)` 归零特异性，悬停行与选中行在背景与文字亮度上完全一致）；同步澄清 `docs/API_SPEC.md` 3.1 `turnout_list.content` 仅回传 `default_backend` 与抽象档位标签（`[cheap,strong]` / `[default]`）、不暴露具体模型名，并将 5 章 `dsh.models` 默认值清零（零硬编码）
 - **下一步动作**：
-  1. 重启 Antigravity 释放缓存了旧 `secrets` 模块的常驻 MCP 进程后，即可直接经 `turnout_run` 调用 `dsh`（`deepseek-v4-pro`），并体验单行主题色板与卡片展开/收起按钮连续滑移动画。
+  1. 刷新或重启 Antigravity 面板与常驻 MCP 进程后，体验监控队列悬停行与选中行 100% 一致的背景与文字亮度聚焦，以及 `turnout_list` 纯抽象档位（`default_backend` + `[cheap,strong]`/`[default]`）无硬编码路由。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
 - **待用户决策**：无。
 
@@ -39,7 +39,7 @@
 | 回包分层与快照 | 全量 JSON 塞 `content` 膨胀 Token；CRLF 影响哈希 | `content` 仅回精简摘要；快照 SHA-256 严格基于工作区原始字节 |
 | Windows 插件目录联接 | Antigravity 插件扫描器跳过 Junction / ReparsePoint，导致插件不出现 | 必须以**真实目录拷贝**部署至 `%USERPROFILE%\.gemini\config\plugins\agy-turnout`（已实测 `GetAllPlugins` 识别 `agy-turnout_turnout`） |
 | 零终端交互偏好 | 用户明确不希望在终端敲命令做配置或查看状态 | 全部模型切换、模式选择、API Key 填写、应用/撤销最终必须收口至图形面板；CLI 仅作开发排错备选 |
-| `turnout_run` 防超时铁律 | 粗粒度单任务（兼改 CSS/HTML/JS + 自己翻后端源码）会触发 90s/8k 思考 Token 死循环；实测免费模型本身 TPS 为 92~211 tok/s 并不慢 | 委派按「单文件小粒度（150~300 行）」拆分，并在提示词内直接内联类型/接口/SSOT 规范，告知无需扫库即可一次性写完（实测 51s / 71s 一次通过） |
+| `turnout_run` 防超时铁律 | 粗粒度单任务（兼改 CSS/HTML/JS + 自己翻后端源码）会触发 90s/8k 思考 Token 死循环 | 委派按「单文件小粒度（150~300 行）」拆分，并在提示词内直接内联类型/接口/SSOT 规范（模型无关）；`tier="cheap"` vs `tier="strong"` 严格按用户 Settings 配置路由，严禁硬编码或猜测模型能力 |
 | Optical Lens SSOT 规则 | 弹层/抽屉与 Tab 若误用 `.open` 或漏按钮 padding 会失效或样式错位 | 严格原样复用 `ui-src/src/optical/` 零自写 CSS；弹层一律用 `data-open="true"` + `.optical-dialog-surface` + `setOverlayOpen`；小按钮禁止叠 `.optical-prism` |
 | DSH `--patch` 编码与顺序 | PowerShell 带 BOM YAML 报错；且 `--patch` 放在 `--json` 之后会被转发给 `headless` 应用并报 `unknown option '--patch'` | 由 Python 无 BOM UTF-8 生成 YAML，且 `--profile <name> --patch <file>` 必须严格置于 `--json` / `--permission-mode` 等应用参数之前 |
 
@@ -49,10 +49,12 @@
 | 卡片展开过冲与标签切高跳变 | 初始 `return null` 致首展无动画、JSX 写死 `data-animate="false"` 致重渲染打断过渡、父级 `space-y` 致收起残余空行跳变 | `OpticalCollapse` 保持外层常驻 + ref 管理 `data-animate` + 同步回流提交起点 + RO 展开防抢跑锁；所有折叠间距一律写在子元素内部 `pt-*`（同步回写模板） |
 | 通知被抽屉遮挡与展开间距不均 | 原模板 `--opt-z-toast: 60` 低于抽屉（`75`）且槽位写死 `height: 64px` 致单行通知空隙过大 | 提至最顶层 `--opt-z-toast: 90` 移出遮罩 `inert`；由 `ResizeObserver` 实测每卡高度按统一 `8px` 间距动态算 `--toast-expanded-y`（同步回写模板） |
 | 同一视图聚焦机制严禁叠加 | 精简卡片同时开流光棱镜与亮度压暗、监控队列叠加多层透明与竖条导致视觉混乱 | 同一视图容器三选一（流光 / 遥测亮底+`0.36` / 景深模糊）；精简仅留流光，监控齐平列表完全复刻模板数据表（常态选中=悬停聚焦，悬停他行=双行聚焦、其余 `0.36`），同步写回模板 |
+| `.optical-luma-list` `:has()` 选择器优先级 | 压暗选择器 `.optical-luma-list:has(...) .optical-luma-item:not([data-selected="true"]) > *` 特异性 `(0,5,0)` 覆盖 `.optical-luma-item:hover > *` `(0,2,0)`，悬停未选中行文字仍被压暗 0.36 于亮底之上 | 压暗选择器一律用 `:where(...)` 归零特异性至 `(0,0,0)`，使 `.optical-luma-item:hover > *` 与 `.optical-luma-item[data-selected="true"] > *` 恒胜，悬停行与选中行背景/文字亮度完全一致 |
 | 脚本入口遮蔽标准库 | 以 `python server/turnout_mcp.py` 启动时 `server/` 进入 `sys.path[0]`，导致 `server/secrets.py` 遮蔽标准库 `secrets.token_hex` | 严禁在 `server/` 下使用与 `sys.stdlib_module_names` 重名的文件（已改名为 `server/secret_vault.py` 并加 `test_server_modules_do_not_shadow_stdlib` 守卫） |
 | 卡片操作按钮层级与空间连续性 | 展开后把操作按钮塞入内嵌 `bg-surface-2` 灰框且无动画瞬移位置，破坏层级与视觉连续性 | 内嵌详情灰框仅放内容；底部操作栏回归外层 `bg-surface-1` 原生底色，持久按钮由单一 DOM 节点经 `.optical-spatial-dock` 与 `OpticalCollapse` 同步 `0.34s var(--opt-ease)` 连续位移（已回写模板规范） |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：修复 `.optical-luma-list` `:has()` 压暗选择器特异性 Bug（改用 `:where(...)` 归零，悬停行与选中行背景/文字亮度一致）；澄清 `API_SPEC` 3.1 `content` 仅回传 `default_backend` 与抽象档位标签、5 章 `dsh.models` 清零零硬编码。
 - `2026-12-21`：实测定位并修复 `server/secrets.py` 遮蔽 Python 标准库 `secrets` 导致 MCP `turnout_run` 失败的隐患（改名 `server/secret_vault.py` + 隔离测试 + 标准库防遮蔽单测）；并行调度 2 个真实 `dsh`（`deepseek-v4-pro`）`rw` Worktree 子任务（34s 全过并 `apply`）完成配置页「主题色板」单行化与剥离 `LogDiffViewer` 内嵌按钮；落地 `.optical-spatial-dock` 持久按钮滑移与外层 `bg-surface-1` 卡片操作栏，并将「0 意外跳变 + 空间连续性 + 动效预算」准则回写至前端模板。
 - `2026-12-21`：实测定位并修复 DSH `--patch` 参数顺序 Bug，首次跑通真实 `deepseek-v4-pro` 无头任务（13.3s）；落地对话流内嵌单任务卡片 `InlineJobCard`（不展示整页）、重写独立密钥库 `server/secret_vault.py` + 消除前端重名占位行并补齐旧进程版本提示、精简视图去重仅留流光、监控队列 100% 对齐模板遥测表聚焦逻辑，并在前端模板补充通透毛玻璃确认框交互演示与聚焦去重规范（33/33 单测 + 1016.6 KB 面板 + 模板 11/11 测试与构建全过）。
 - `2026-12-21`：完成重启实测 10 项反馈闭环（并行委派 3 个 `opencode` 免费子代理 18s–25s 一次全过）：改用 4 档滑动分段胶囊联动自动/手动委派、升级通透无框毛玻璃冲突框、根修 `OpticalCollapse` 三重动画缺陷并补齐精简↔监控视图切换动画、接入 `.optical-luma-list` 亮度阶梯焦点、落地顶层动态等距 Toast、后端升级多槽位+自定义环境变量密钥保险箱（`secrets_vault.json` 自动迁移并同步 `.env`）并撤回表格改精简行列表、补齐 `undo` 空父目录清理单测；全部核心规范已双向同步至前端模板仓库（33/33 单测 + 1011.6 KB 面板 + 模板 11/11 测试与构建全过）。
