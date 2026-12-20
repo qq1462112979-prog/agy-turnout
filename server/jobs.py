@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -82,6 +83,31 @@ def list_jobs(limit: int = 30, data_dir: Path | None = None) -> list[dict[str, A
             continue
     items.sort(key=lambda x: float(x.get("created_at", 0.0)), reverse=True)
     return items[:limit]
+
+
+_LIMIT_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("rate limit", re.compile(r"rate[\s_-]?limit", re.IGNORECASE)),
+    ("too many requests", re.compile(r"too many requests", re.IGNORECASE)),
+    ("429", re.compile(r"\b429\b", re.IGNORECASE)),
+    ("insufficient quota", re.compile(r"insufficient[_\s]?quota", re.IGNORECASE)),
+    ("quota exceeded", re.compile(r"quota exceeded", re.IGNORECASE)),
+    ("token limit", re.compile(r"token limit", re.IGNORECASE)),
+    ("context length exceeded", re.compile(r"context[_\s]?length[_\s]?exceeded", re.IGNORECASE)),
+    ("maximum context length", re.compile(r"maximum context length", re.IGNORECASE)),
+    ("credit balance", re.compile(r"credit balance", re.IGNORECASE)),
+    ("usage limit", re.compile(r"usage limit", re.IGNORECASE)),
+)
+
+
+def detect_limit_error(text: str) -> str | None:
+    """Return the matched short keyword if text indicates a token/quota/rate limit error."""
+    if not text:
+        return None
+    for keyword, pattern in _LIMIT_ERROR_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return match.group(0) or keyword
+    return None
 
 
 def read_log_tail(log_file: Path, tail_chars: int = 1500) -> str:
@@ -412,6 +438,8 @@ def start_job(
         current["finished_at"] = finished
         current["duration_ms"] = int((finished - started) * 1000)
 
+        parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=max_summary)
+
         if stopped:
             current["status"] = "stopped"
         elif timed_out:
@@ -422,6 +450,16 @@ def start_job(
         else:
             current["status"] = "failed"
             current["error"] = {"code": "ADAPTER_ERROR", "message": f"外部 CLI 退出码：{exit_code}"}
+            if not stopped and not timed_out and exit_code != 0:
+                hit = detect_limit_error(parsed["summary"])
+                if not hit:
+                    hit = detect_limit_error(read_log_tail(lpath, tail_chars=2000))
+                if hit:
+                    current["error"] = {
+                        "code": "SUBAGENT_LIMIT_REACHED",
+                        "message": f"子代理触发 Token/配额/限流限制（{hit}），建议由主控 AGY 直接接管。",
+                        "fallback_to_host": True,
+                    }
 
         if wt_path and wt_path.exists():
             try:
@@ -437,7 +475,6 @@ def start_job(
             except TurnoutError:
                 pass
 
-        parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=max_summary)
         current["summary"] = parsed["summary"]
         if parsed.get("session_id"):
             current["session_id"] = parsed["session_id"]

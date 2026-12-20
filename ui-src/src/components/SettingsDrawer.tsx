@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   OpticalScrollArea,
   OpticalSegmentedControl,
@@ -113,10 +113,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [strongModel, setStrongModel] = useState<string>('');
   const [standalone, setStandalone] = useState<boolean>(false);
   const [thinking, setThinking] = useState<boolean>(false);
+  const [agent, setAgent] = useState<string>('');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('read-only');
   const [secretKey, setSecretKey] = useState<SecretKey>('DEEPSEEK_API_KEY');
   const [secretValue, setSecretValue] = useState<string>('');
   const [secretBusy, setSecretBusy] = useState<boolean>(false);
+  const autoRequestedBackends = useRef<Set<string>>(new Set());
 
   const backend = backends.find((item) => item.name === activeBackend) ?? null;
 
@@ -129,6 +131,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         String(backend.mode_options['standalone']),
         String(backend.mode_options['thinking']),
         String(backend.mode_options['permission_mode']),
+        typeof backend.mode_options['agent'] === 'string' ? backend.mode_options['agent'] : '',
       ].join('|')
     : '';
 
@@ -155,6 +158,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     setStrongModel(backend.models.strong);
     setStandalone(backend.mode_options['standalone'] === true);
     setThinking(backend.mode_options['thinking'] === true);
+    const rawAgent = backend.mode_options['agent'];
+    setAgent(typeof rawAgent === 'string' ? rawAgent : '');
     setPermissionMode(
       backend.mode_options['permission_mode'] === 'workspace-write'
         ? 'workspace-write'
@@ -170,12 +175,22 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     }
   }, [activeBackend, backends]);
 
+  useEffect(() => {
+    if (!open || !activeBackend) return;
+    if (modelChoices[activeBackend] !== undefined) return;
+    if (modelsLoading) return;
+    if (autoRequestedBackends.current.has(activeBackend)) return;
+    autoRequestedBackends.current.add(activeBackend);
+    onRefreshModels(activeBackend);
+  }, [open, activeBackend, modelChoices, modelsLoading, onRefreshModels]);
+
   const handleSaveBackend = () => {
     if (!backend) return;
     const modeOptions: Record<string, unknown> = { ...backend.mode_options };
     if (backend.name === 'opencode') {
       modeOptions['standalone'] = standalone;
       modeOptions['thinking'] = thinking;
+      modeOptions['agent'] = agent.trim();
     } else if (backend.name === 'dsh') {
       modeOptions['permission_mode'] = permissionMode;
     }
@@ -422,19 +437,63 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                       checked={thinking}
                       onChange={setThinking}
                     />
+                    <div className="space-y-2">
+                      <div className="text-xs text-ink-secondary">Agent 角色（可选）</div>
+                      <div className="optical-prism prism-focus-within rounded-opt-md">
+                        <input
+                          type="text"
+                          value={agent}
+                          onChange={(event) => setAgent(event.target.value)}
+                          placeholder="留空使用默认，如 build / plan"
+                          className="w-full bg-surface-1 rounded-opt-md px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none"
+                          aria-label="Agent 角色（可选）"
+                          spellCheck={false}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                          onClick={() => setAgent('')}
+                        >
+                          默认
+                        </button>
+                        <button
+                          type="button"
+                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                          onClick={() => setAgent('build')}
+                        >
+                          build
+                        </button>
+                        <button
+                          type="button"
+                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                          onClick={() => setAgent('plan')}
+                        >
+                          plan
+                        </button>
+                      </div>
+                    </div>
                   </>
                 ) : null}
 
                 {backend.name === 'dsh' ? (
-                  <div className="space-y-2">
-                    <div className="text-xs text-ink-secondary">权限模式</div>
-                    <OpticalSegmentedControl
-                      options={DSH_PERMISSION_OPTIONS}
-                      value={permissionMode}
-                      onChange={setPermissionMode}
-                      ariaLabel="权限模式"
-                    />
-                  </div>
+                  <>
+                    <div className="space-y-2">
+                      <div className="text-xs text-ink-secondary">权限模式</div>
+                      <OpticalSegmentedControl
+                        options={DSH_PERMISSION_OPTIONS}
+                        value={permissionMode}
+                        onChange={setPermissionMode}
+                        ariaLabel="权限模式"
+                      />
+                    </div>
+                    {secrets['DEEPSEEK_API_KEY']?.configured !== true ? (
+                      <div className="rounded-opt-md bg-surface-1 px-2.5 py-2 text-[11px] text-status-warning">
+                        DSH 无头模式需先在下方「本地密钥保险箱」填入 DEEPSEEK_API_KEY 方可运行。
+                      </div>
+                    ) : null}
+                  </>
                 ) : null}
 
                 <button

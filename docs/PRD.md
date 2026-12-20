@@ -66,7 +66,7 @@
 | **FR-05** | 首期双后端适配器 | v1.0 聚焦 `opencode`（面向 OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）两类适配器；均使用参数数组执行，严禁 `shell=True`。具体参数以本机实测为准。 | P0 |
 | **FR-06** | 派活模式切换 | 支持零 Token 切换 `auto`/`manual`；持久化位置锁定为 `${PLUGIN_DATA}/config.json`（是否同步规则文件待 PoC 验证）。 | P0 |
 | **FR-07** | 零 Token 监控面板 | Desktop App 中提供单文件 HTML 交互面板（`ui://agy-turnout/panel.html`，MIME 须为 `text/html;profile=mcp-app`）；CLI 环境自动降级为纯文本 + `turnoutctl watch <job_id>` 提示。 | P0 |
-| **FR-08** | App 专属工具 | 8 个 `turnout_ui_*` 控制工具设为 `_meta.ui.visibility: ["app"]`，不进入主控模型工具定义列表。 | P0 |
+| **FR-08** | App 专属工具 | 10 个 `turnout_ui_*` 控制与配置工具设为 `_meta.ui.visibility: ["app"]`，不进入主控模型工具定义列表。 | P0 |
 | **FR-09** | 独立控制 CLI | 提供 `bin/turnoutctl`（及 Windows 包装脚本），与 MCP App 共享同一核心模块，覆盖 `list`/`watch`/`diff`/`apply`/`undo`/`stop`/`discard`/`mode`/`view`/`doctor`。 | P0 |
 | **FR-10** | 快照与无损撤回 | `apply` 执行前置冲突检查、原始字节级 SHA-256 快照与回滚保护，不篡改 Git 历史与 `git stash`。 | P0 |
 | **FR-11** | 小改动兼容模式 | 文档与技能指引中保留可选说明：极小单文件修改可由主控直接用原生编辑工具落盘，以保留宿主原生轮次撤回。 | P1 |
@@ -86,13 +86,13 @@
 - **平台兼容**：优先保障 Windows 原生环境（注意 `python` 命令名、CRLF 行尾与进程树回收），兼顾 macOS/Linux/WSL。
 
 ### 4.2 验收标准（AC）
-- [ ] **纯净安装**：无 `config.json`、无外部 CLI 登录态时通过 `agy plugin validate --strict` 与 `agy plugin install`，零报错启用。
-- [ ] **前置预算达标**：LLM 可见工具严格为 3 个，按实际序列化 Schema 核算 `auto`/`manual` 两种模式前置 Token 预算。
-- [ ] **零 Token 控制验证**：不调用任何大模型，通过 `turnoutctl`（及 mock 调用 `turnout_ui_*`）跑通 `watch` -> `diff` -> `apply` -> `undo` -> `discard` 与模式切换全流程。
-- [ ] **快照撤回完整性**：`created`/`modified`/`deleted` 混合变更在 `undo` 后字节级完全一致（原始字节 SHA-256 相等），无关脏文件不受影响；合入后人工改动同一文件时默认拒绝覆盖并列出冲突。
-- [ ] **只读与隔离**：`mode="ro"` 不传写授权标志（同时在文档中明确外部 CLI 沙箱能力边界）；`mode="rw"` + `use_worktree=true` 合入前主工作区干净。
-- [ ] **大输出与超时强杀**：100 KB 输出任务回传 `summary <= 1500` 字符且完整内容落盘；超时任务完整回收子进程树并标记 `timed_out`。
-- [ ] **双后端实测通过**：`opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harness）至少各通过 1 次只读与 1 次隔离写端到端验证。
+- [ ] **纯净安装**：无 `config.json`、无外部 CLI 登录态时通过 `agy plugin validate --strict` 与 `agy plugin install`，零报错启用（注：本机无 `agy` CLI，已通过结构化 manifest 断言与 Desktop 真实目录拷贝实测加载）。
+- [x] **前置预算达标**：LLM 可见工具严格为 3 个，按实际序列化 Schema 核算 `auto`/`manual` 前置 Token 预算（`test_token_budget.py` 实测 < 600 tokens）。
+- [x] **零 Token 控制验证**：不调用任何大模型，通过 `turnoutctl`（及 MCP App 面板调用 `turnout_ui_*`）跑通 `watch` -> `diff` -> `apply` -> `undo` -> `discard`、模型/密钥配置与模式切换全流程。
+- [x] **快照撤回完整性**：`created`/`modified`/`deleted` 混合变更在 `undo` 后字节级完全一致（原始字节 SHA-256 相等），无关脏文件不受影响；合入后人工改动同一文件时默认拒绝覆盖并列出冲突（`test_snapshot.py` 通过）。
+- [x] **只读与隔离**：`mode="ro"` 不传写授权标志（同时在文档中明确外部 CLI 沙箱能力边界）；`mode="rw"` + `use_worktree=true` 合入前主工作区干净。
+- [x] **大输出与超时强杀**：100 KB 输出任务回传 `summary <= 1500` 字符且完整内容落盘；超时任务完整回收子进程树并标记 `timed_out`；触发限流/配额错误返回 `SUBAGENT_LIMIT_REACHED` 提示主控接管。
+- [ ] **双后端实测通过**：`opencode` 已多次通过只读与隔离写端到端验证；`dsh` 已完成 `headless` 参数适配，待配置 `DEEPSEEK_API_KEY` 后真跑（当前按用户要求暂缓）。
 
 ---
 
@@ -130,7 +130,7 @@ agy-turnout/
 
 | 编号 | 决策 | 状态 | 说明与审查修正 |
 | :--- | :--- | :--- | :--- |
-| **ADR-01** | LLM 可见工具限定 3 个；8 个控制工具设 `_meta.ui.visibility: ["app"]` | 已采纳 | 防止工具定义膨胀与点击操作触发 LLM 轮次。 |
+| **ADR-01** | LLM 可见工具限定 3 个；10 个控制与配置工具设 `_meta.ui.visibility: ["app"]` | 已采纳 | 防止工具定义膨胀与点击操作触发 LLM 轮次。 |
 | **ADR-02** | 提供与面板等价的 `turnoutctl` 本地 CLI | 已采纳 | 覆盖纯终端、CLI 与 headless 场景。 |
 | **ADR-03** | 不打包 `agents/*.md` 自定义子代理包装外部 CLI | 已采纳 | 避免叠加宿主子代理系统提示词与推理开销。 |
 | **ADR-04** | 外置文件级原始字节快照（SHA-256）而非操作 Git 历史或 Stash | 已采纳 | 需补充二进制/大文件阈值、空目录清理与 `.gitignore` 文件规则。 |
@@ -138,9 +138,9 @@ agy-turnout/
 | **ADR-06** | 运行期配置与数据外置于 `${PLUGIN_DATA}` | 已采纳 | 升级不覆盖用户配置与快照，`mcp_config.json` 不设必填 `variables`。 |
 | **ADR-07** | `cwd` 作为 `turnout_run` 必填参数传入 | 已采纳 | 规避 `${workspaceFolder}` 缺失风险。 |
 | **ADR-08** | v1.0 后端范围收窄至 `opencode`（OpenCode Go）与 `dsh` | 已采纳 | 避免初期做 5 个半成品适配器；先跑通双后端闭环再扩展。 |
-| **ADR-09** | `ui/panel.html` 采用开发期预打包 SDK 还是纯手写协议桥 | `待决策` | 官方文档强烈建议用 `@modelcontextprotocol/ext-apps`；预打包单文件仍可保持用户端零构建零依赖。 |
-| **ADR-10** | `_meta.ui.resourceUri` 声明位置（工具定义级 vs 结果级） | `待 PoC 验证` | 规范明确写在工具定义级；需验证结果级动态挂载是否有效，并评估 `com.google.antigravity/ui.entrypoints` 侧边栏入口。 |
-| **ADR-11** | “禁止忙轮询”后的异步任务完成推进机制 | `待决策` | `wait_sec` 上限 30s 且无回叫机制；需在“用户看面板通知继续”与“允许有限次退避查询”间定案。 |
+| **ADR-09** | `ui/panel.html` 采用开发期预打包 `@modelcontextprotocol/ext-apps` + Optical Lens SSOT 模板 | 已采纳 | `ui-src/` 开发期用 React 19 + Tailwind v4 + `vite-plugin-singlefile` 编译为离线单文件 `ui/panel.html`，用户端仍保持零构建零运行时依赖。 |
+| **ADR-10** | `_meta.ui.resourceUri` 声明在工具定义级并启用 `aux_pane` 侧边栏入口 | 已验证 | 实测 Antigravity Desktop 通过 `com.google.antigravity/ui.entrypoints`（`aux_pane` + `hideFloatingComposer: true`）稳定加载面板。 |
+| **ADR-11** | “禁止忙轮询”后的异步任务完成推进机制 | 已采纳 | `wait_sec`（<=30s）+ 拆小任务一次完成为主；长任务由零 Token 面板实时跟进，遇到 `SUBAGENT_LIMIT_REACHED` 立即回退主控 AGY。 |
 
 ---
 

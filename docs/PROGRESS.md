@@ -4,10 +4,10 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.0 端到端闭环 + **Vercel × Optical Lens SSOT React 面板样板已落地并同步上线**（25/25 Python 单测 + `tsc --noEmit` + Vite 单文件打包 966.7 KB 全过；并通过 `turnout_run` 并行拆小任务实测彻底解决 180s 超时问题）
+- **当前阶段**：v1.0 核心需求与体验收尾全部就绪（27/27 Python 单测 + `tsc --noEmit` + Vite 单文件面板 968.4 KB 全通过，并已同步上线；新增子代理 Token/限流自动识别 `SUBAGENT_LIMIT_REACHED`、`turnoutctl cleanup`、`SettingsDrawer` 自动拉模型/Agent 角色/DSH 密钥引导）
 - **下一步动作**：
-  1. 用户重新打开 Antigravity 中的 Turnout 面板（无需重启宿主），验收 Optical Lens 样板的排版、四套光学主题切换、窄侧边栏适配与抽屉配置交互，反馈细节调整点。
-  2. 后续如启用 `dsh`，在配置抽屉填写 `DEEPSEEK_API_KEY`；若需指定 DSH 具体模型再核实 `dsh --patch` YAML 覆盖。
+  1. 用户打开新版 Optical Lens 面板验收视觉排版与交互细节，按反馈微调。
+  2. 待用户确认后决定是否处理暂缓项：`dsh --patch` 模型切换与配 Key 真跑、`undo` 删除新建文件后是否自动清理空父目录（涉及 `undo` 删文件逻辑，须先确认）。
 - **当前阻塞项**：`dsh`（`0.3.0-rc.4`）在 `Z:\npm-global` 且 `headless` 模式需 `DEEPSEEK_API_KEY`（用户已明确暂缓）；本机无 `agy` CLI。
 - **待用户决策**：对 Optical Lens 前端样板的排版与交互微调意见。
 
@@ -23,7 +23,7 @@
 - [x] 插件清单与入口：`plugin.json` / `mcp_config.json` / `config.example.json` / `rules/AGENTS.md` / `skills/turnout/SKILL.md` / `bin/turnoutctl(.cmd)` / `ui/panel.html`
 - [x] Optical Lens SSOT 面板样板：`ui-src/`（开发期 React 19 + Tailwind v4 + `@modelcontextprotocol/ext-apps` + `vite-plugin-singlefile`，100% 原样收敛模板 `src/core` & `src/react`，零自定义 CSS）编译为单文件离线 `ui/panel.html`（966.7 KB）
 - [x] 傻瓜式设置后端：`turnout_ui_models` / `turnout_ui_save_settings` + `turnoutctl models` / `config *` + `${PLUGIN_DATA}/.env` 受控密钥库（只进子进程环境，不回显不入库）
-- [x] 自动化测试矩阵（`tests/` 共 25 个测试全部通过，前置 Token 预算达标）
+- [x] 自动化测试矩阵（`tests/` 共 27 个测试全部通过，覆盖限额识别、过期清理、快照冲突与前置 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -44,6 +44,7 @@
 | Optical Lens SSOT 规则 | 弹层/抽屉与 Tab 若误用 `.open` 或漏按钮 padding 会失效或样式错位 | 严格原样复用 `ui-src/src/optical/` 零自写 CSS；弹层一律用 `data-open="true"` + `.optical-dialog-surface` + `setOverlayOpen`；小按钮禁止叠 `.optical-prism` |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-20`：完成全量需求梳理与收尾批次（并行委派 `opencode` 74.5s + 48.0s 零超时全过）：新增 `SUBAGENT_LIMIT_REACHED` 限额/限流识别与回退 AGY 规则、接通 `turnoutctl cleanup`、补齐配置抽屉自动拉模型 / `opencode agent` / `dsh` 密钥提示，同步 `PRD.md` / `API_SPEC.md` / `SKILL.md` 并通过 27/27 单测。
 - `2026-12-20`：落地 Vercel × Optical Lens SSOT React 面板样板（`ui-src/` 编译为 966.7 KB 单文件 `ui/panel.html` 并同步上线）；通过并行委派 `JobListPanel.tsx`（71.6s, 91.7 tok/s）与 `SettingsDrawer.tsx`（51.5s, 210.8 tok/s）实证拆小任务 + 内联契约彻底消除 180s 超时，`tsc --noEmit` 与 25/25 单测一次全过。
 - `2026-12-20`：提交 v1.0 基线 `7b9a01d`；完成 Antigravity 内 `turnout_run` 实战委派（`job_1797767879_3e96c545` 消耗 76.8k 外部免费 Token 完成设置面板 98% 代码，180s 超时强杀正常，人工补齐 6 个事件绑定并通过 JS 校验与 25/25 单测，已同步至运行插件目录）。
 - `2026-12-20`：定位并修复插件未显示根因——Antigravity 跳过 Windows Junction；改用真实目录拷贝后 `GetAllPlugins` 已完整识别 `agy-turnout`（`disabled: false`，含 `turnout` skill、`rules/AGENTS.md`、`agy-turnout_turnout` MCP）。

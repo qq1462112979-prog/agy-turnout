@@ -30,6 +30,7 @@ from server.config import (  # noqa: E402
 )
 from server.jobs import (  # noqa: E402
     apply_job,
+    cleanup_expired,
     diff_job,
     discard_job,
     get_job_status,
@@ -194,6 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_c_clr = cfg_sub.add_parser("clear-secret", help="清空本地 ${PLUGIN_DATA}/.env 中指定的 API Key")
     p_c_clr.add_argument("key")
 
+    sub.add_parser("cleanup", help="清理过期日志与快照（保护活跃 Worktree）")
     sub.add_parser("doctor", help="环境与配置自检")
     return parser
 
@@ -263,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
                 res = clear_secret(args.key)
                 _print_json({"key": res["key"], "configured": res["configured"], "source": res["source"]})
                 return 0
+        if cmd == "cleanup":
+            _print_json(cleanup_expired())
+            return 0
         if cmd == "doctor":
             return _cmd_doctor(args)
         parser.error(f"未知命令：{cmd}")

@@ -150,6 +150,7 @@ turnoutctl config enable <backend> <true|false>
 turnoutctl config set-mode <backend> <key> <value>
 turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
 turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
+turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
 turnoutctl doctor                        # 环境自检（Python、Git、配置、双后端探测、Token 预算）
 ```
 
@@ -248,6 +249,7 @@ running --(stop)--> stopped --(discard)--> discarded
 | `WORKTREE_ERROR` | 目标非 Git 仓库、无初始提交或 Worktree 创建失败。 |
 | `JOB_NOT_FOUND` | 指定的 `job_id` 不存在。 |
 | `INVALID_STATE` | 当前任务状态不允许执行该操作（如对 `ro` 任务执行 `apply`）。 |
+| `SUBAGENT_LIMIT_REACHED` | 子代理触发 Token/配额/限流限制（含 `fallback_to_host: true`），应由主控 AGY 直接接管。 |
 | `APPLY_CONFLICT` | 合入目标文件在主工作区存在未提交冲突改动。 |
 | `UNDO_CONFLICT` | 合入后文件已被人工修改，默认阻止覆盖式撤回。 |
 | `SNAPSHOT_MISSING` | 快照元数据缺失或已过期被清理。 |

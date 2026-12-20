@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.0 端到端闭环与 Optical Lens SSOT 面板样板已上线（25/25 单元测试与 `tsc`/Vite 单文件构建全通过）。
+> **当前状态**：v1.0 核心需求与 Optical Lens SSOT 面板已上线（27/27 单元测试与 `tsc`/Vite 单文件构建全通过）。
 
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
@@ -52,6 +52,7 @@ turnoutctl undo <job_id> [--force]       # 校验 SHA-256 后无损撤回
 turnoutctl discard <job_id>              # 丢弃临时 Worktree 副本
 turnoutctl mode <auto|manual>            # 切换派活模式
 turnoutctl view <minimal|monitor>        # 切换显示模式
+turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
 turnoutctl doctor                        # 环境自检
 ```
 
@@ -68,7 +69,7 @@ agy-turnout/
 ├── ui/panel.html              # 单文件离线 SEP-1865 MCP App 监控与控制面板
 ├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码
 ├── server/                    # config / adapters / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 7 组 unittest 自动化测试（25 用例）
+├── tests/                     # 7 组 unittest 自动化测试（27 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── README.md
 └── AGENTS.md
