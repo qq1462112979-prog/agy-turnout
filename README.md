@@ -2,7 +2,13 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.0.0 已开源发布 —— 可插拔适配器架构、DSH 实时模型探测与 Optical Lens SSOT 离线面板已上线（35/35 单元测试、`tsc` 与 903.8 KB 单文件构建全通过）。
+> **当前状态**：v1.0.0 已开源发布 —— 可插拔适配器架构、DSH 实时模型探测与 Optical Lens SSOT 离线面板已上线（36/36 单元测试、`tsc` 与 904.6 KB 单文件构建全通过）。
+
+### 面板预览
+
+| 精简视图（流光任务队列） | 监控视图（摘要 / Diff / 实时日志） | 子代理与密钥配置抽屉 |
+| :---: | :---: | :---: |
+| ![精简视图](assets/panel-minimal.jpg) | ![监控视图](assets/panel-monitor.jpg) | ![配置抽屉](assets/panel-settings.jpg) |
 
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
@@ -82,7 +88,7 @@ agy-turnout/
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   └── ...                    # config / secret_vault / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 7 组 unittest 自动化测试（35 用例）
+├── tests/                     # 7 组 unittest 自动化测试（36 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

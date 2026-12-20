@@ -558,7 +558,13 @@ export function App() {
     return readyBackends.find((b) => b.name === def) ?? readyBackends[0] ?? null;
   }, [readyBackends, state?.default_backend]);
 
-  const activeBackendModel = activeBackendInfo?.models.cheap || '默认模型';
+  const cheapModel = (activeBackendInfo?.models.cheap || '').trim();
+  const strongModel = (activeBackendInfo?.models.strong || '').trim();
+  const hasDistinctModels = Boolean(cheapModel && strongModel && cheapModel !== strongModel);
+  const singleModel = cheapModel || strongModel;
+  const modelSummary = hasDistinctModels
+    ? `轻 ${cheapModel} · 重 ${strongModel}`
+    : singleModel || '未配置模型';
   const visibleJobs = useMemo(
     () => (state?.jobs ?? []).slice(0, visibleJobCount),
     [state?.jobs, visibleJobCount],
@@ -700,14 +706,32 @@ export function App() {
                       ) : null}
                     </div>
                     <div
-                      className="text-xs font-mono text-ink-secondary truncate"
+                      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs font-mono text-ink-secondary"
                       title={
                         activeBackendInfo
-                          ? `${activeBackendInfo.name} · ${activeBackendModel}`
+                          ? `${activeBackendInfo.name} · ${modelSummary}`
                           : '请在右上角「配置」中启用子代理'
                       }
                     >
-                      {activeBackendInfo ? activeBackendModel : '请在「配置」中启用至少一个子代理'}
+                      {activeBackendInfo ? (
+                        hasDistinctModels ? (
+                          <>
+                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                              <span className="text-ink-subtle shrink-0">轻</span>
+                              <span className="truncate">{cheapModel}</span>
+                            </span>
+                            <span className="text-ink-subtle">·</span>
+                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                              <span className="text-ink-subtle shrink-0">重</span>
+                              <span className="truncate">{strongModel}</span>
+                            </span>
+                          </>
+                        ) : (
+                          <span className="min-w-0 truncate">{singleModel || '未配置模型'}</span>
+                        )
+                      ) : (
+                        '请在「配置」中启用至少一个子代理'
+                      )}
                     </div>
                   </div>
 

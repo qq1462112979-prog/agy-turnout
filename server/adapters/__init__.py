@@ -107,6 +107,9 @@ def select_backend(cfg: dict[str, Any], requested: str = "auto") -> tuple[str, d
         return requested, bcfg
 
     priority = list(cfg.get("priority") or list(backends.keys()))
+    default_backend = str(cfg.get("default_backend") or "").strip()
+    if default_backend and default_backend != "auto" and default_backend in backends:
+        priority = [default_backend] + [name for name in priority if name != default_backend]
     for name in backends:
         if name not in priority:
             priority.append(name)

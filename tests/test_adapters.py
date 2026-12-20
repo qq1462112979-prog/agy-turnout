@@ -209,6 +209,19 @@ class TestAdapters(unittest.TestCase):
                 adapters.build_command("codex", bcfg, prompt="hi")
         self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
 
+    def test_select_backend_honors_default_backend(self) -> None:
+        cfg = {
+            "default_backend": "dsh",
+            "priority": ["opencode", "dsh"],
+            "backends": {
+                "opencode": {"enabled": True, "type": "opencode", "command": "opencode"},
+                "dsh": {"enabled": True, "type": "dsh", "command": "dsh"},
+            },
+        }
+        with mock.patch("server.adapters.resolve_executable", side_effect=lambda cmd: (f"/bin/{cmd}", None)):
+            bname, _ = adapters.select_backend(cfg, requested="auto")
+        self.assertEqual(bname, "dsh")
+
 
 if __name__ == "__main__":
     unittest.main()
