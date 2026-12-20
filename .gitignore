@@ -9,6 +9,7 @@ venv/
 
 # Node (dev-only UI bundling, if adopted)
 node_modules/
+.tmp-build/
 
 # Runtime / Local state (never commit user config, jobs, logs, or snapshots)
 config.json

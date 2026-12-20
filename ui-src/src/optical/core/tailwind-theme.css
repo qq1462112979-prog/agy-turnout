@@ -1,0 +1,52 @@
+/**
+ * ============================================================================
+ * VERCEL × OPTICAL LENS — Tailwind CSS v4 Theme Mapping
+ *
+ * Usage in your app's main CSS entry:
+ *   @import "tailwindcss";
+ *   @import "@optical-lens/template/tailwind-theme.css";
+ *   @import "@optical-lens/template/tokens.css";
+ * ============================================================================
+ */
+
+/* Align Tailwind's `dark:` variant with Optical's multi-theme data attribute */
+@custom-variant dark (&:where([data-theme="oled"], [data-theme="oled"] *, [data-theme="deep-cyan"], [data-theme="deep-cyan"] *, [data-theme="eclipse-red"], [data-theme="eclipse-red"] *, :root:not([data-theme]), :root:not([data-theme]) *));
+
+@theme {
+  /* --- Font Families --- */
+  --font-sans: var(--opt-font-sans);
+  --font-mono: var(--opt-font-mono);
+
+  /* --- Tonal Surfaces (bg-canvas, bg-surface-1, bg-surface-2, bg-surface-3) --- */
+  --color-canvas: var(--opt-canvas);
+  --color-surface-1: var(--opt-surface-1);
+  --color-surface-2: var(--opt-surface-2);
+  --color-surface-3: var(--opt-surface-3);
+  --color-surface-hover: var(--opt-surface-hover);
+
+  /* --- Four-Tier Text Luminance (text-ink-primary / secondary / muted / subtle) --- */
+  --color-ink-primary: var(--opt-text-primary);
+  --color-ink-secondary: var(--opt-text-secondary);
+  --color-ink-muted: var(--opt-text-muted);
+  --color-ink-subtle: var(--opt-text-subtle);
+
+  /* --- Dividers & Semantic Accents --- */
+  --color-divider: var(--opt-divider);
+  --color-accent-bg: var(--opt-accent-bg);
+  --color-accent-fg: var(--opt-accent-fg);
+
+  --color-status-info: var(--opt-status-info);
+  --color-status-success: var(--opt-status-success);
+  --color-status-warning: var(--opt-status-warning);
+  --color-status-danger: var(--opt-status-danger);
+
+  /* --- Optical Radii --- */
+  --radius-opt-sm: var(--opt-radius-sm);
+  --radius-opt-md: var(--opt-radius-md);
+  --radius-opt-lg: var(--opt-radius-lg);
+  --radius-opt-xl: var(--opt-radius-xl);
+
+  /* --- Optical Motion Easing --- */
+  --ease-optical: var(--opt-ease);
+}
+

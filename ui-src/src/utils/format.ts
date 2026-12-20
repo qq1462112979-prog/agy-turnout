@@ -1,0 +1,95 @@
+import type { JobRecord, JobStatus } from '../types';
+
+export interface StatusMeta {
+  label: string;
+  dotClass: string;
+  textClass: string;
+}
+
+export const STATUS_META: Record<JobStatus, StatusMeta> = {
+  queued: { label: '排队中', dotClass: 'bg-status-info', textClass: 'text-status-info' },
+  running: { label: '运行中', dotClass: 'bg-status-info', textClass: 'text-status-info' },
+  completed: { label: '已完成', dotClass: 'bg-status-success', textClass: 'text-status-success' },
+  applied: { label: '已应用', dotClass: 'bg-status-success', textClass: 'text-status-success' },
+  reverted: { label: '已撤销', dotClass: 'bg-status-warning', textClass: 'text-status-warning' },
+  timed_out: { label: '已超时', dotClass: 'bg-status-warning', textClass: 'text-status-warning' },
+  stopped: { label: '已停止', dotClass: 'bg-ink-muted', textClass: 'text-ink-muted' },
+  discarded: { label: '已丢弃', dotClass: 'bg-ink-subtle', textClass: 'text-ink-subtle' },
+  failed: { label: '失败', dotClass: 'bg-status-danger', textClass: 'text-status-danger' },
+};
+
+export function getStatusMeta(status: string): StatusMeta {
+  return (
+    STATUS_META[status as JobStatus] ?? {
+      label: status,
+      dotClass: 'bg-ink-muted',
+      textClass: 'text-ink-muted',
+    }
+  );
+}
+
+export function formatDuration(ms?: number | null): string {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${min}m ${rem}s`;
+}
+
+export function formatTokens(n?: number | null): string {
+  if (n === null || n === undefined || Number.isNaN(n)) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+export function formatShortId(jobId: string): string {
+  const parts = jobId.split('_');
+  const tail = parts[parts.length - 1];
+  return tail && tail.length >= 6 ? tail.slice(0, 8) : jobId.slice(0, 12);
+}
+
+export function canApplyJob(job: JobRecord): boolean {
+  return (
+    Boolean(job.use_worktree) &&
+    ['completed', 'timed_out', 'stopped', 'failed'].includes(job.status) &&
+    (job.changed_files?.length ?? 0) > 0
+  );
+}
+
+export function canUndoJob(job: JobRecord): boolean {
+  return job.status === 'applied' && Boolean(job.snapshot_id);
+}
+
+export function canDiscardJob(job: JobRecord): boolean {
+  return (
+    Boolean(job.use_worktree) &&
+    ['completed', 'timed_out', 'stopped', 'failed'].includes(job.status)
+  );
+}
+
+export async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for restricted iframe sandboxes
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}

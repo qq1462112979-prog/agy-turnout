@@ -1,0 +1,132 @@
+export type DispatchMode = 'auto' | 'manual';
+export type ViewMode = 'minimal' | 'monitor';
+export type JobStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'timed_out'
+  | 'stopped'
+  | 'applied'
+  | 'reverted'
+  | 'discarded';
+
+export interface BackendModels {
+  cheap: string;
+  strong: string;
+}
+
+export interface BackendSummary {
+  name: string;
+  type: 'opencode' | 'dsh' | string;
+  enabled: boolean;
+  available: boolean;
+  resolved_command: string | null;
+  models: BackendModels;
+  mode_options: Record<string, unknown>;
+  env_present: Record<string, boolean>;
+  reason: string | null;
+}
+
+export interface SecretStatusItem {
+  configured: boolean;
+  source: 'env' | 'vault' | 'none' | string;
+}
+
+export interface JobUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  reasoning_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  total_tokens?: number;
+  cost?: number;
+}
+
+export interface TurnoutErrorPayload {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface JobRecord {
+  job_id: string;
+  status: JobStatus;
+  backend: string;
+  model?: string;
+  tier?: 'cheap' | 'strong' | string;
+  mode?: 'ro' | 'rw' | string;
+  cwd?: string;
+  prompt?: string;
+  session_id?: string | null;
+  created_at?: number;
+  started_at?: number;
+  finished_at?: number;
+  duration_ms?: number | null;
+  exit_code?: number | null;
+  use_worktree?: boolean;
+  worktree_path?: string | null;
+  changed_files?: string[];
+  summary?: string;
+  warning?: string | null;
+  error?: TurnoutErrorPayload | null;
+  usage?: JobUsage | null;
+  applied_at?: number | null;
+  reverted_at?: number | null;
+  snapshot_id?: string | null;
+}
+
+export interface UiStateResponse {
+  dispatch_mode: DispatchMode;
+  view_mode: ViewMode;
+  default_backend: string;
+  backends: BackendSummary[];
+  secrets: Record<string, SecretStatusItem>;
+  jobs: JobRecord[];
+  selected: JobRecord | null;
+}
+
+export interface TailChunkResponse {
+  job_id: string;
+  offset: number;
+  next_offset: number;
+  size: number;
+  eof?: boolean;
+  chunk: string;
+  status: JobStatus;
+}
+
+export interface DiffResponse {
+  job_id: string;
+  changed_files: string[];
+  diff: string;
+  truncated?: boolean;
+  worktree_active?: boolean;
+}
+
+export interface ModelsResponse {
+  backend: string;
+  models: string[];
+  source: string;
+  note?: string;
+  secrets?: Record<string, SecretStatusItem>;
+}
+
+export interface SaveSettingsArgs {
+  default_backend?: string;
+  backend?: string;
+  enabled?: boolean;
+  cheap_model?: string;
+  strong_model?: string;
+  mode_options?: Record<string, unknown>;
+  secret_key?: string;
+  secret_value?: string;
+  clear_secret_key?: string;
+}
+
+export interface ActionConflictError {
+  code: string;
+  message: string;
+  conflicts?: string[];
+  details?: Record<string, unknown>;
+}
