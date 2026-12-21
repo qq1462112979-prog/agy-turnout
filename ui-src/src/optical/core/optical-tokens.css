@@ -83,6 +83,7 @@
     --opt-z-backdrop: 70;
     --opt-z-drawer: 75;
     --opt-z-palette: 80;
+    --opt-z-popover: 85;
     --opt-z-toast: 90;
 
     --opt-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -1090,6 +1091,9 @@
   }
   .optical-dof-card[data-focused="true"]  { z-index: var(--opt-z-card-focused); filter: none; transform: translateY(0); }
   .optical-dof-card[data-focused="false"] { z-index: var(--opt-z-card-defocused); filter: var(--opt-dof-card-filter); transform: scale(0.985); }
+  .optical-dof-item {
+    transition: filter 0.35s var(--opt-ease);
+  }
 
   .optical-dof-grid:has(.optical-dof-item:focus-within) .optical-dof-item:not(:focus-within) {
     filter: var(--opt-dof-card-filter);
@@ -1150,6 +1154,42 @@
     transition:
       opacity 0.24s var(--opt-ease),
       transform 0.26s var(--opt-ease);
+  }
+
+  /* Zero-Gap Horizontal Inline Disclosure (Toolbar Conditional Controls)
+     0.3s matches .optical-seg-indicator so adjacent right-aligned segmented controls glide smoothly.
+     Spacing must live inside .optical-collapse-x-inner (`pl-*`), never as parent `gap-*`. */
+  .optical-collapse-x {
+    display: inline-grid;
+    grid-template-columns: 0fr;
+    align-items: center;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      grid-template-columns 0.3s var(--opt-ease),
+      opacity 0.22s var(--opt-ease);
+  }
+  .optical-collapse-x[data-open="true"] {
+    grid-template-columns: 1fr;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .optical-collapse-x[data-animate="false"] {
+    transition: none;
+  }
+  .optical-collapse-x-inner {
+    min-width: 0;
+    padding: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    transform: translate3d(-4px, 0, 0);
+    transition: transform 0.3s var(--opt-ease);
+  }
+  .optical-collapse-x[data-open="true"] > .optical-collapse-x-inner {
+    transform: translate3d(0, 0, 0);
+  }
+  .optical-collapse-x[data-animate="false"] > .optical-collapse-x-inner {
+    transition: none;
   }
 
   /* Spatial Continuity Dock: glides persistent action controls cleanly between collapsed & expanded anchors */
@@ -1501,6 +1541,40 @@
     transform: translateX(0);
   }
 
+  /* Anchored Floating Popover (Portal Dropdowns / Comboboxes)
+     NEVER transitions top, left, width, or all — only opacity + transform animate so
+     position updates from getBoundingClientRect() land instantly at the anchor. */
+  .optical-popover {
+    position: fixed;
+    z-index: var(--opt-z-popover);
+    border-radius: var(--opt-radius-lg);
+    background-color: var(--opt-surface-2);
+    box-shadow: var(--opt-toast-shadow);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform-origin: top center;
+    transform: translate3d(0, -4px, 0) scale(0.985);
+    transition:
+      opacity 0.18s var(--opt-ease),
+      transform 0.18s var(--opt-ease),
+      visibility 0s linear 0.18s;
+  }
+  .optical-popover[data-placement="top"] {
+    transform-origin: bottom center;
+    transform: translate3d(0, 4px, 0) scale(0.985);
+  }
+  .optical-popover[data-open="true"] {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition:
+      opacity 0.18s var(--opt-ease),
+      transform 0.18s var(--opt-ease),
+      visibility 0s linear 0s;
+  }
+
   /* --- Optical Shimmer Skeleton & Breathing Eclipse Loader --- */
   .optical-shimmer {
     position: relative;
@@ -1633,6 +1707,9 @@ html[data-optical-reduced="true"] .optical-flat-nav {
 
 html[data-optical-reduced="true"] .optical-collapse,
 html[data-optical-reduced="true"] .optical-collapse-content,
+html[data-optical-reduced="true"] .optical-collapse-x,
+html[data-optical-reduced="true"] .optical-collapse-x-inner,
+html[data-optical-reduced="true"] .optical-popover,
 html[data-optical-reduced="true"] .optical-spatial-dock {
   transition: none !important;
 }
@@ -1719,3 +1796,4 @@ html[data-optical-reduced="true"] input[type="range"].optical-slider::-moz-range
     transition: none !important;
   }
 }
+

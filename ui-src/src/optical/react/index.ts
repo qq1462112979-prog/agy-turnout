@@ -6,6 +6,11 @@ export {
   type OpticalSegmentedControlProps,
   type OpticalSegmentedOption,
 } from './OpticalSegmentedControl.js';
+export {
+  OpticalSelect,
+  type OpticalSelectProps,
+  type OpticalSelectOption,
+} from './OpticalSelect.js';
 export { useOpticalConfig } from './useOpticalConfig.js';
 export { usePrismSpotlight } from './usePrismSpotlight.js';
 export {

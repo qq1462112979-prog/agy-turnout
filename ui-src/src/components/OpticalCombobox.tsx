@@ -58,6 +58,7 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
   const [filterMode, setFilterMode] = useState(false);
   const [highlightIndex, setHighlightIndex] = useState(-1);
   const [menuPos, setMenuPos] = useState<MenuPosition | null>(null);
+  const isMenuVisible = open && menuPos !== null;
 
   const filtered = useMemo(() => {
     const query = filterMode ? value.trim().toLowerCase() : '';
@@ -115,6 +116,7 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
     const handleReposition = () => updateMenuPosition();
     window.addEventListener('resize', handleReposition);
     window.addEventListener('scroll', handleReposition, true);
+    document.addEventListener('transitionend', handleReposition, true);
     const observer =
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleReposition) : null;
     if (observer) {
@@ -124,9 +126,17 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
     return () => {
       window.removeEventListener('resize', handleReposition);
       window.removeEventListener('scroll', handleReposition, true);
+      document.removeEventListener('transitionend', handleReposition, true);
       observer?.disconnect();
     };
   }, [open, updateMenuPosition]);
+
+  useEffect(() => {
+    const el = menuRef.current;
+    if (el) {
+      el.inert = !isMenuVisible;
+    }
+  }, [isMenuVisible]);
 
   useEffect(() => {
     if (!open) {
@@ -295,23 +305,16 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
               id={listboxId}
               role="listbox"
               aria-label={`${ariaLabel}候选项`}
-              aria-hidden={!open}
+              aria-hidden={!isMenuVisible}
+              data-open={isMenuVisible ? 'true' : 'false'}
+              data-placement={menuPos?.placement ?? 'bottom'}
               onMouseDown={(event) => event.preventDefault()}
               style={{
-                position: 'fixed',
                 top: menuPos?.top ?? 0,
                 left: menuPos?.left ?? 0,
                 width: menuPos?.width,
-                boxShadow: 'var(--opt-toast-shadow)',
-                transitionTimingFunction: 'var(--opt-ease)',
               }}
-              className={`optical-prism prism-hover z-[var(--opt-z-toast)] rounded-opt-lg bg-surface-2 p-1.5 transition-all duration-200 ${
-                menuPos?.placement === 'top' ? 'origin-bottom' : 'origin-top'
-              } ${
-                open
-                  ? 'opacity-100 translate-y-0 scale-100 pointer-events-auto visible'
-                  : 'opacity-0 -translate-y-1 scale-[0.985] pointer-events-none invisible'
-              }`}
+              className="optical-popover optical-prism prism-hover p-1.5"
             >
         {onRefresh ? (
           <div className="flex items-center justify-between gap-2 px-2 pb-1.5 mb-1 border-b border-divider">

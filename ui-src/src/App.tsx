@@ -14,6 +14,7 @@ import {
 import {
   OpticalCollapse,
   OpticalSegmentedControl,
+  OpticalSelect,
   useOpticalConfig,
 } from './optical/react/index';
 import type {
@@ -952,13 +953,23 @@ export function App() {
     [scopedJobs, visibleJobCount],
   );
 
+  const showConvPicker = jobScope === 'conversation' && conversationOptions.length > 0;
+  const convSelectOptions = useMemo(
+    () =>
+      conversationOptions.map((c) => ({
+        value: c.conversation_id,
+        label: `${shortConvId(c.conversation_id)} (${c.count})`,
+      })),
+    [conversationOptions],
+  );
+
   const scopeFilterBar = (title: string) => (
     <div className="flex flex-wrap items-center justify-between gap-2 px-1">
       <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
         {title} · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
         <span className="optical-tabular">{scopedJobs.length}</span>
       </div>
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center">
         <OpticalSegmentedControl
           ariaLabel="任务作用域"
           options={SCOPE_OPTIONS}
@@ -969,25 +980,37 @@ export function App() {
           }}
           tabClassName="px-2 py-0.5 text-[10px]"
         />
-        {jobScope === 'conversation' && conversationOptions.length > 0 ? (
-          <select
-            aria-label="选择对话"
-            value={effectiveConvId ?? ''}
-            onChange={(e) => {
-              const nextConvId = e.target.value || null;
-              selectedConvIdRef.current = nextConvId;
-              setSelectedConvId(nextConvId);
-              void refreshState(undefined, true);
-            }}
-            className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-mono text-ink-secondary outline-none cursor-pointer"
-          >
-            {conversationOptions.map((c) => (
-              <option key={c.conversation_id} value={c.conversation_id}>
-                {shortConvId(c.conversation_id)} ({c.count})
-              </option>
-            ))}
-          </select>
-        ) : null}
+        <div
+          ref={(el) => {
+            if (el) el.inert = !showConvPicker;
+          }}
+          className="optical-collapse-x"
+          data-open={showConvPicker ? 'true' : 'false'}
+          aria-hidden={!showConvPicker}
+        >
+          <div className="optical-collapse-x-inner">
+            <div className="pl-1.5">
+              <OpticalSelect
+                ariaLabel="选择对话"
+                variant="pill"
+                size="xs"
+                mono
+                align="right"
+                minMenuWidth={156}
+                disabled={!showConvPicker}
+                options={convSelectOptions}
+                value={effectiveConvId ?? ''}
+                triggerClassName="py-1 px-2.5 text-ink-secondary hover:text-ink-primary"
+                onChange={(nextConvId) => {
+                  const resolved = nextConvId || null;
+                  selectedConvIdRef.current = resolved;
+                  setSelectedConvId(resolved);
+                  void refreshState(undefined, true);
+                }}
+              />
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );
