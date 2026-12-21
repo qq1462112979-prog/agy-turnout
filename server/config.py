@@ -529,11 +529,41 @@ def save_backend_settings(
     }
 
 
-def list_backend_models(backend: str = "opencode", data_dir: Path | None = None) -> dict[str, Any]:
+def resolve_default_models_backend(cfg: dict[str, Any] | None = None) -> str:
+    """Resolve the backend used for model discovery without hardcoding a backend name."""
+    if cfg is None:
+        cfg, _, _ = load_config()
+    backends = cfg.get("backends") if isinstance(cfg, dict) else None
+    if not isinstance(backends, dict):
+        backends = {}
+    default = str(cfg.get("default_backend") or "").strip() if isinstance(cfg, dict) else ""
+    if default and default.lower() != "auto" and isinstance(backends.get(default), dict):
+        return default
+    for name, bcfg in backends.items():
+        if isinstance(bcfg, dict) and bool(bcfg.get("enabled", False)):
+            return str(name)
+    for name in backends.keys():
+        return str(name)
+    try:
+        from server.adapters import registered_adapter_types
+
+        adapter_types = registered_adapter_types()
+        if adapter_types:
+            return str(adapter_types[0])
+    except Exception:
+        pass
+    raise TurnoutError("NO_BACKEND_AVAILABLE", "未找到可用后端配置。")
+
+
+def list_backend_models(backend: str | None = None, data_dir: Path | None = None) -> dict[str, Any]:
     """Discover available models for a backend CLI without exposing secrets."""
     from server.adapters import list_models_for_backend
 
     cfg, _, _ = load_config(data_dir)
+    raw_backend = str(backend).strip() if backend is not None else ""
+    if not raw_backend or raw_backend.lower() == "auto":
+        raw_backend = resolve_default_models_backend(cfg)
+    backend = raw_backend
     bcfg = (cfg.get("backends") or {}).get(backend)
     if not isinstance(bcfg, dict):
         raise TurnoutError("NO_BACKEND_AVAILABLE", f"未找到后端配置：{backend}")

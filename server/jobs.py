@@ -822,6 +822,20 @@ def start_job(
                 _ACTIVE_PROCS.pop(job_id, None)
 
             finished = time.time()
+            # Refresh in-flight finalization state before parsing/applying so external waiters see activity.
+            finalize_ts = time.time()
+            try:
+                with _JOB_IO_LOCK:
+                    touch_path = _job_path(job_id, ddir)
+                    if touch_path.exists():
+                        raw_touch = json.loads(touch_path.read_text(encoding="utf-8"))
+                        if isinstance(raw_touch, dict) and raw_touch.get("status") == "running":
+                            raw_touch["last_activity_at"] = finalize_ts
+                            raw_touch["current_activity"] = "正在解析结果与应用变更…"
+                            atomic_write_json(touch_path, raw_touch)
+            except (OSError, json.JSONDecodeError):
+                pass
+            last_activity_wall[0] = max(last_activity_wall[0], finalize_ts)
             current = load_job(job_id, ddir)
             current["exit_code"] = exit_code
             current["finished_at"] = finished
@@ -949,7 +963,14 @@ def start_job(
                                 latest = raw_latest
                     except (OSError, json.JSONDecodeError):
                         latest = None
-                    if latest is not None and latest.get("status") == "running":
+                    latest_status = latest.get("status") if latest is not None else None
+                    latest_error = latest.get("error") if latest is not None else None
+                    premature_orphan = (
+                        latest_status == "failed"
+                        and isinstance(latest_error, dict)
+                        and latest_error.get("code") == "ORPHANED_JOB"
+                    )
+                    if latest is not None and (latest_status == "running" or premature_orphan):
                         atomic_write_json(path, current)
             finally:
                 for temp_file in plan.cleanup_files:
@@ -1087,9 +1108,10 @@ def _try_reconcile_orphaned_job(
 
     raw_mon_pid = job.get("monitor_pid")
     has_mon_pid = isinstance(raw_mon_pid, int) and not isinstance(raw_mon_pid, bool) and raw_mon_pid > 0
+    mon_alive = False
     if has_mon_pid:
         mon_alive = _is_pid_alive(raw_mon_pid)
-        required_grace = max(orphan_grace_sec, 15.0) if mon_alive else min(orphan_grace_sec, 0.5)
+        required_grace = max(orphan_grace_sec, 120.0) if mon_alive else min(orphan_grace_sec, 0.5)
     else:
         required_grace = orphan_grace_sec
 
@@ -1099,6 +1121,20 @@ def _try_reconcile_orphaned_job(
         return job
     if (now_mono - first_seen) < required_grace:
         return job
+    if mon_alive:
+        # Also require the job's own activity timestamp / file mtime to be quiet for the full grace period,
+        # so a monitor actively finalizing (parse + auto_apply) is never falsely marked ORPHANED_JOB.
+        try:
+            job_mtime = _job_path(jid, data_dir).stat().st_mtime
+        except OSError:
+            job_mtime = 0.0
+        try:
+            last_activity = float(job.get("last_activity_at") or 0.0)
+        except (TypeError, ValueError):
+            last_activity = 0.0
+        latest_seen = max(last_activity, job_mtime)
+        if (time.time() - latest_seen) < required_grace:
+            return job
 
     finished = time.time()
     # Atomic read-check-write under _JOB_IO_LOCK: only overwrite if disk status is still 'running'.

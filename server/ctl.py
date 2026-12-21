@@ -254,7 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_await.add_argument("--json", action="store_true")
 
     p_models = sub.add_parser("models", help="列出指定后端可用模型")
-    p_models.add_argument("backend", nargs="?", default="opencode")
+    p_models.add_argument("backend", nargs="?", default=None)
 
     p_cfg = sub.add_parser("config", help="傻瓜式管理后端模型、模式与本地 API Key")
     cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)

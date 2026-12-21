@@ -4,12 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.2 落地 `PreToolUse` 原生工具硬门禁、适配层流事件彻底解耦与面板可观测性全面升级：实现 `dispatch=auto` 下代码级原生工具 `deny` 门禁（`read_file`/`edit_file`/`write_file`/`invoke_subagent(research)` + 文件锁 + 豁免 + 4 重逃生阀）；流事件步数/相位/活动与「执行过程」时间线解析 100% 下沉至 `BackendAdapter`（`StreamSignal` + `parse_log_events`，`jobs.py` 私有事件零残留）；上线失败任务必报闭环（`report_required:` + 规则/技能）、运行中实时计时器与结算 TPS（`(输出+思考)/总耗时`）、监控/精简统一可折叠完整「委派提示词」预览、运行中实时活动卡片取代原始 NDJSON 与结构化「执行过程」时间线（默认隐藏「原始日志」切换）；136/136 全量单测 + `tsc` 0 错 + `ui/panel.html`（935.4 KB）全过并同步本机插件目录。
+- **当前阶段**：v1.4.2 稳定化与降本收口完成：① 宿主实盘验证 `PreToolUse` 原生硬门禁生效（单次超 150 行与并发双文件读取文件锁串行均实测 `deny`）；② 已提交 v1.4.2 基线 `b735c4f`；③ 根治跨进程 `turnoutctl await` 在 `_monitor` 执行 `auto_apply` 超过 15s 时误判 `ORPHANED_JOB` 的竞态（存活 `monitor_pid` 宽限提至 120s + 收尾心跳 + `_monitor` 终态回收误写的 `ORPHANED_JOB`）；④ 清除 `config.py`/`turnout_mcp.py`/`ctl.py` 残留的 `default="opencode"` 兜底；⑤ 在 `SKILL.md` 固化 L1/L2/L3 异常分级与 5–12 步甜点粒度，并将根 `AGENTS.md` 瘦身约 46% 降低子代理冷启动固定税；139/139 全量单测通过。
 - **下一步动作**：
-  1. 重启 Antigravity 让宿主加载新版 `hooks.json`、`ui/panel.html` 与 `turnout_mcp.py`（含 `monitor_pid`、`StreamSignal`、TPS 与结构化执行过程）。
-  2. 按需打标签发布 GitHub Release，或继续扩展 Codex / Claude Code 适配器。
+  1. 审计并提交本轮 P0-2 / P3-7 / P1-4 / P2-5 改动（含按需将 `plugin.json` 升版至 `1.4.2`），重启 Antigravity 加载新版 `server/jobs.py`（120s 存活监控宽限）。
+  2. 按需打标签发布 GitHub Release，或推进 P2-6（`opencode serve/--attach` 调研）/ 新适配器扩展。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：是否打标签发布 GitHub `v1.4.0` Release。
+- **待用户决策**：完成 P2-5 PoC 后是否将 `plugin.json` 升版至 `1.4.2` 并发布 Release。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -27,8 +27,9 @@
 - [x] v1.2 核心升级：连接层/路由层分离的原子 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、降级附 `warning`）、双时钟活动看门狗（`idle_timeout_sec`/`default_timeout_sec`/实时步数遥测）、超时部分改动人工抢救与 6 项代码审计根治（50/50 单测，`ui/panel.html` 915.6 KB）
 - [x] v1.3 核心升级：对话/项目作用域隔离（`conversation_id` + `repo_root` + `_meta.conversationId` 提取 + 面板 3 档切换与联动统计）、80-token 无头前置声明（防 `AGENTS.md` 误伤，可配置开关）、DSH `danger-full-access` 适配 Windows Worktree、`turnout_mcp.py` 线程池并发派发（仅异步长耗时工具，保持配置写入有序）与 Surgical Brief 技能升级（56/56 单测，`ui/panel.html` 919.9 KB）
 - [x] v1.4.1 全仓审查与安全稳定性硬化：相位感知看门狗与 `dsh` 步数统计、`stdin` 管道防死锁、`_monitor`/孤儿自愈 CAS 与 15s 宽限期、`WaitForSingleObject` 判活、`discard_job` 禁删 `applied`、`hooks` `/compact` 重注与 fail-closed、`secret_vault` 解循环导入与防损坏覆写、`adapters` `ro` 硬约束、`snapshot` 仓锁/预检/Windows CRLF `git hash-object` 假冲突根治、MCP/CLI 校验与面板/文档全量校准（109/109 单测 + 921.8 KB 面板全过）
-- [x] v1.4.2 硬门禁、适配层解耦与面板可观测性升级：`PreToolUse` 原生工具代码级 `deny` 门禁、`BackendAdapter.inspect_stream_line() -> StreamSignal` & `parse_log_events()` 全下沉、实时计时器 + 结算 TPS（`(输出+思考)/总耗时`）、监控/精简统一可折叠完整「委派提示词」预览、运行中活动进度取代原始 NDJSON、结构化「执行过程」时间线（含「原始日志」排错开关）与异常任务必报闭环（136/136 单测 + `ui/panel.html` 935.4 KB 全过并同步本机部署）
-- [x] 自动化测试矩阵（`tests/` 共 136 个测试全部通过，覆盖原生工具 `PreToolUse` 门禁、`StreamSignal` 活动信号与 `parse_log_events` 时间线解析、完整提示词轻重分离与边界截断、结算 TPS、失败回报提示、相位感知看门狗、孤儿自愈、Hook `/compact`/否定句/fail-closed、Worktree/快照事务与 CRLF/大文件/symlink 保护、适配器 `ro` 硬防写、密钥库黑名单与防覆写、MCP/CLI 参数校验、对话隔离、路由与 Token 预算）
+- [x] PoC-5（跨 Worktree `session_id` 续跑实测）：实测确认 `opencode` 与 `dsh` 均强绑定会话 `cwd`——**跨 Worktree 续跑 100% 报错失败**（`opencode`: `Location not found: ...\wt1`；`dsh`: `session ... was recorded in ...\wt1, not ...\wt2`），而**同目录 `ro → ro` 续跑双后端均 100% 通过**且未命中输入大降（`opencode` `4173→456` **-89.1%**，`dsh` `826→364` **-55.9%**），已固化为 `SKILL.md` 严禁跨 Worktree 传 `session_id` 铁律
+- [x] v1.4.2 硬门禁、适配层解耦、可观测性与竞态根治：`PreToolUse` 原生门禁实盘 PoC 验证通过、流事件/日志时间线全下沉适配层、实时计时器/TPS/完整提示词/结构化执行过程、跨进程 `ORPHANED_JOB` 120s 宽限+终态回收、清除核心层 `default="opencode"`、L1/L2/L3 异常分级与甜点粒度、`AGENTS.md` 瘦身（139/139 单测 + `ui/panel.html` 935.4 KB 全过）
+- [x] 自动化测试矩阵（`tests/` 共 139 个测试全部通过，覆盖原生工具 `PreToolUse` 门禁、`ORPHANED_JOB` 存活监控宽限与终态回收、动态默认后端模型探测、`StreamSignal` 活动信号与 `parse_log_events` 时间线解析、完整提示词轻重分离与边界截断、结算 TPS、失败回报提示、相位感知看门狗、Hook `/compact`/否定句/fail-closed、Worktree/快照事务与 CRLF/大文件/symlink 保护、适配器 `ro` 硬防写、密钥库黑名单与防覆写、MCP/CLI 参数校验、对话隔离、路由与 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -66,23 +67,15 @@
 | 插件 `hooks.json` 位置与硬门禁 | 临时 `.agents/hooks.json` 在已运行 Turn 内不会热加载；单靠 `PreInvocation` 软提示无法 100% 阻止模型走捷径偷用原生读/写/研究工具 | `hooks.json` 置于插件根目录；`PreToolUse` 同时覆盖 `mcp/turnout`（`manual` fail-closed `ask`）与原生工具（`auto` 下按 `delegation_level` 硬 `deny` 超预算读/写与 `research`，内置豁免/文件锁/4 重逃生阀且原生门禁异常 fail-open） |
 | 块缓冲 NDJSON 误触发 60s 静默超时与流事件解耦 | `dsh --json`/`opencode --format json` 整块推理完才吐单行 NDJSON（思考期 0 字节输出超 60s 误杀）；非 JSON 噪音行曾误清 `in_llm_step`；私有事件写死在 `jobs.py` 破坏扩展性 | `BackendAdapter.inspect_stream_line() -> StreamSignal(is_step_end, in_llm_step: bool\|None)` 将流事件解析 100% 下沉至各适配器，`in_llm_step=None` 保持原相位不被噪音行误清；`jobs.py` 仅消费抽象信号，推理期静默阈值放宽为 `min(timeout_sec, max(idle_timeout_sec*2, 150))` |
 | Windows CRLF 隐式基底假冲突 | `worktree_base="workspace"` 从 `read-tree HEAD` 生成的 LF blob 与主工作区 CRLF 原字节 SHA-256 不同，触发 `APPLY_CONFLICT` | `snapshot._matches_base_blob` 在原字节 SHA-256 不等时回退比对 `git hash-object --path` 与 `git rev-parse <base_commit>:<rel>` OID，兼顾 Windows CRLF 归一化与真冲突拦截 |
+| 跨进程 `auto_apply` 误判 `ORPHANED_JOB` | `turnoutctl await` 所在独立进程 `_MONITOR_THREADS` 为空；子进程退出后 `_monitor` 做快照/拷贝/`git worktree remove` 超过 15s 时，`await` 误写 `ORPHANED_JOB` 且 `_monitor` 丢弃真正 `applied` 终态 | `_monitor` 进入收尾前先落盘刷新 `last_activity_at`；`monitor_pid` 存活时宽限期放宽至 `120s`；`_monitor` 写终态时允许回收磁盘上被误写的 `ORPHANED_JOB`（仍不覆写 `stopped`/其他终态） |
+| 跨 Worktree `session_id` 路径强绑定 | `opencode`（`Location not found`）与 `dsh`（`recorded in wt1, not wt2`）均将会话硬绑定至创建时的 `cwd`；跨 Worktree 或 `ro → rw` 传 `session_id` 在 1.5–1.9s 内直接报错 | `session_id` 仅允许同后端、同 `cwd`（如连续 `ro → ro` 追问且 `steps <= 12`）复用，严禁跨 `ro → rw` 或跨 Worktree 传递 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
-- `2026-12-21`：落地 v1.4.2（全程经 Turnout 多波并发外包自举 + 主控验收，136/136 单测 + `tsc` 0 错 + 935.4 KB 面板全过并同步本机部署）：① `hooks.json` + `server/hook_runner.py` 落地 `PreToolUse` 原生工具硬门禁（防死锁 4 重逃生阀 + 并发文件锁）；② `BackendAdapter.inspect_stream_line() -> StreamSignal` 与 `parse_log_events()` 将流事件与日志时间线 100% 下沉至适配层，清除 `jobs.py` 私有事件；③ 落地运行中实时计时器、结算 TPS `(输出+思考)/总耗时`、监控/精简统一可折叠完整「委派提示词」预览、运行中实时活动摘要（根治原始 NDJSON 乱码与 `eset/` 砍头残字）、结构化「执行过程」时间线（右上角隐藏「原始日志」开关）及失败/异常子任务回报闭环。
-- `2026-12-21`：完成全仓 Review（5 路并发只读自举）与 v1.4.1 安全稳定性全面硬化（两批共 7 路 `rw` 并行自举，109/109 单测 + `tsc` 0 错 + 921.8 KB 面板全过并同步本机部署）：落地相位感知看门狗（解块缓冲 NDJSON 60s 误杀 + 修 `dsh` 步数统计）、`stdin` 管道防死锁、`_monitor`/孤儿自愈 CAS 与 15s 宽限期、`WaitForSingleObject` 判活、`discard_job` 保护、`hooks` `/compact` 重注与 fail-closed、`secret_vault` 解循环导入/扩黑名单/防损坏覆写、`adapters` `ro` 硬防写、`snapshot` 仓锁/事务预检/Windows CRLF `git hash-object` 假冲突根治，以及 MCP/CLI/面板/文档全量校准。
-- `2026-12-21`：完成 v1.4.0 调用架构升级（全程经 Turnout 两波共 4 个并发子任务 + 零轮询后台自动唤醒自举过关，73/73 单测全过并同步本机部署）：落地 `turnoutctl await` 后台事件唤醒（动态对齐 `max(job.timeout_sec)+15s` + `ORPHANED_JOB` 孤儿进程自愈）与 `wait_sec<=300`/批量 `turnout_status`、插件 `hooks.json` + `server/hook_runner.py`（`PreInvocation` 动态状态去重注入 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`）与 `turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`），并收口正交无冲突优先级规则。
-- `2026-12-21`：完成 v1.3.0 升级（全程经 Turnout 两波共 7 个并发子任务 18s–107s 一次自举过关，56/56 单测 + `tsc` 0 错 + 919.9 KB 面板构建全通过并同步本机部署）：落地 `conversation_id`/`repo_root` 作用域隔离与面板「当前对话 / 当前项目 / 全部」联动筛选、可开关 80-token 无头工人前置声明、DSH `danger-full-access` 预设（解 Windows Worktree ACL 5）、MCP 线程池并发派发（`turnout_run`/`turnout_ui_models` 非阻塞 + 状态写入有序）与 Surgical Brief 技能升级。
-- `2026-12-21`：完成 v1.2.0 升级（50/50 单测 + `tsc` 0 错 + 915.6 KB 单文件面板构建全通过并同步本机部署）：落地连接层/路由层分离的 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、目标不可用降级并附 `warning`）、双时钟活动看门狗（`idle_timeout_sec=90s` + `default_timeout_sec=300s` + 实时步数遥测）与超时/停止 Worktree 部分改动「审阅应用」抢救，修复顶卡多后端显示错配、`limits.default_timeout_sec` 死配置及 `DshAdapter.default_config()` 硬编码模型残留。
-- `2026-12-21`：完成 v1.1 核心升级（全程经 Turnout 并发自举，43/43 单测 + 907.9 KB 单文件面板构建全通过）：落地后门 `apply_policy`（审阅/自动合入 + SHA-256 快照与冲突回退）、多后端 `routing.{cheap,strong,ro}` 分流路由、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 防递归守卫、`session_id` 续接透出与跨后端/未合入工作树保护，并根修 `_monitor()` 与 `wait_sec` 竞态。
-- `2026-12-21`：实测自举修复 `select_backend("auto")` 忽略 `default_backend` 路由 Bug（新增回归单测，36/36 通过）；委派 Turnout 修复顶部「当前子代理」改为双档位显示（`轻 X · 重 Y`），强化 `rules/AGENTS.md` 硬触发门禁，并将 3 张面板实景截图嵌入 `README.md` 与 `v1.0.0` Release。
-- `2026-12-21`：公开推送至 GitHub 并完成 `v1.0.0` 开源收口：裁剪未使用的 `Inter`/`JetBrains Mono` 字体将 `ui/panel.html` 从 1019.9 KB 降至 903.8 KB（同步本机部署），新增 MIT `LICENSE` 与 Windows/Ubuntu 双平台 GitHub CI，结案 ADR-05，全量对齐 4 份核心文档并发布 `v1.0.0` Release。
-- `2026-12-21`：修复 `.optical-luma-list` `:has()` 压暗选择器特异性 Bug（改用 `:where(...)` 归零，悬停行与选中行背景/文字亮度一致）；澄清 `API_SPEC` 3.1 `content` 仅回传 `default_backend` 与抽象档位标签、5 章 `dsh.models` 清零零硬编码。
-- `2026-12-21`：实测定位并修复 `server/secrets.py` 遮蔽 Python 标准库 `secrets` 导致 MCP `turnout_run` 失败的隐患（改名 `server/secret_vault.py` + 隔离测试 + 标准库防遮蔽单测）；并行调度 2 个真实 `dsh`（`deepseek-v4-pro`）`rw` Worktree 子任务（34s 全过并 `apply`）完成配置页「主题色板」单行化与剥离 `LogDiffViewer` 内嵌按钮；落地 `.optical-spatial-dock` 持久按钮滑移与外层 `bg-surface-1` 卡片操作栏，并将「0 意外跳变 + 空间连续性 + 动效预算」准则回写至前端模板。
-- `2026-12-21`：实测定位并修复 DSH `--patch` 参数顺序 Bug，首次跑通真实 `deepseek-v4-pro` 无头任务（13.3s）；落地对话流内嵌单任务卡片 `InlineJobCard`（不展示整页）、重写独立密钥库 `server/secret_vault.py` + 消除前端重名占位行并补齐旧进程版本提示、精简视图去重仅留流光、监控队列 100% 对齐模板遥测表聚焦逻辑，并在前端模板补充通透毛玻璃确认框交互演示与聚焦去重规范（33/33 单测 + 1016.6 KB 面板 + 模板 11/11 测试与构建全过）。
-- `2026-12-21`：完成重启实测 10 项反馈闭环（并行委派 3 个 `opencode` 免费子代理 18s–25s 一次全过）：改用 4 档滑动分段胶囊联动自动/手动委派、升级通透无框毛玻璃冲突框、根修 `OpticalCollapse` 三重动画缺陷并补齐精简↔监控视图切换动画、接入 `.optical-luma-list` 亮度阶梯焦点、落地顶层动态等距 Toast、后端升级多槽位+自定义环境变量密钥保险箱（`secrets_vault.json` 自动迁移并同步 `.env`）并撤回表格改精简行列表、补齐 `undo` 空父目录清理单测；全部核心规范已双向同步至前端模板仓库（33/33 单测 + 1011.6 KB 面板 + 模板 11/11 测试与构建全过）。
-- `2026-12-21`：落地「委派意愿」4 档光学拉条（`conservative`/`balanced`/`aggressive`/`max`，经 `turnout_list` 策略提示生效）、支持 `reverted -> applied` 重新应用（取消撤回，保留 SHA-256 冲突保护）、清除全站重复按钮/控件/提示、将配置页密钥区精简为当前后端无框 `.optical-table`、修复精简卡片展开先过高再回跳根因，并将 `ResizeObserver` 驱动的 `OpticalCollapse` 与动态高度过渡规范回写至前端模板仓库（31/31 单测 + 1004.6 KB 面板 + 模板 11/11 测试与全量构建全过）。
-- `2026-12-20`：完成 12 项交互与排错闭环：顶栏移入「精简/监控」并精简子代理控制卡、监控模式改为「检视在上 + 每 10 条阶梯展开队列在下」、补齐可见性感知零 Token 后台轮询与卡片时间戳/`prompt_preview`、接入 `OpticalCollapse`/下拉动效、合并配置页横向滚轮后端栏与按行靶向密钥列表、升级 Diff 按文件分段与 `+增/-删` 视觉修改量条、在 `agy-turnout` 与 `vercel x optical lens - template` 统一落盘 `html { scrollbar-gutter: stable; }`（30/30 单测 + 1001.1 KB 构建 + 模板 11/11 测试与构建全过）。
-- `2026-12-20`：修复真实任务「应用/撤回/丢弃」按钮缺失 Bug（`list_jobs` + `format.ts` 对齐 SSOT）；将 DSH 模型列表改为零硬编码实时探测（DeepSeek `/models` API + `dsh --dump-config` + 本机包目录）；委派 `opencode` 补齐 `docs/API_SPEC.md` 第 9 节开源适配器开发指南（89.7s, `$0`）；重构主界面为「精简（卡片原地展开摘要/Diff/日志）」vs「监控（限高可折叠队列 + 独立常驻检视器）」并去除 Tab 碰撞底线，30/30 单测与 983.3 KB 构建全过。
-- `2026-12-20`：重构 `server/adapters/` 为可插拔注册表架构（`BackendAdapter` 声明式选项/密钥/命令/模型/输出解析，解耦核心服务与 UI）；实测补齐 DSH `--patch` 动态切模型、`deepseek-v4-pro` 与 `--json` 流解析；按 Optical Lens SSOT 重排配置页（色阶分组卡片 + 行内单行控件 + `OpticalCombobox` 绑定下拉），29/29 单测与 978.3 KB 构建全过。
-- `2026-12-20`：落地 Vercel × Optical Lens SSOT React 面板样板（`ui-src/` 编译为单文件 `ui/panel.html` 并同步上线）；并行委派实证拆小任务 + 内联契约彻底消除 180s 超时；补齐 `SUBAGENT_LIMIT_REACHED` 回退机制与 `turnoutctl cleanup`。
-- `2026-12-20`：提交建库基线 `8f21251` 与 v1.0 核心基线 `7b9a01d`；完成 `opencode v2.6.6` 与 `dsh 0.3.0-rc.4` 环境验证，定位并解决 Windows 插件目录联接跳过问题。
+- `2026-12-21`：完成 v1.4.2 稳定化与降本收口（139/139 单测全过）：实盘验证 `PreToolUse` 原生硬门禁（超行与并发文件锁均实时 `deny`）；提交基线 `b735c4f`；根治 `auto_apply > 15s` 误判 `ORPHANED_JOB` 竞态（120s 存活监控宽限 + 终态回收）；清除核心层 `default="opencode"` 兜底；落地 L1/L2/L3 异常分级与 5–12 步甜点规范，瘦身 `AGENTS.md` 约 46%。
+- `2026-12-21`：落地 v1.4.2（基线 `b735c4f`，136/136 单测 + 935.4 KB 面板）：`PreToolUse` 原生硬门禁、`StreamSignal` / `parse_log_events` 适配层全解耦、实时计时器/TPS、完整提示词折叠预览、结构化「执行过程」时间线与异常任务必报闭环。
+- `2026-12-21`：完成全仓 Review（5 路并发只读自举）与 v1.4.1 安全稳定性全面硬化（109/109 单测 + 921.8 KB 面板）：相位感知看门狗、`stdin` 防死锁、孤儿自愈 CAS、`WaitForSingleObject` 判活、CRLF `git hash-object` 假冲突根治。
+- `2026-12-21`：完成 v1.4.0 调用架构升级（73/73 单测）：`turnoutctl await` 零轮询唤醒、`hooks.json` + `hook_runner.py`、`worktree_base="workspace"` 隐式基底与服务端结构化 Brief 装配。
+- `2026-12-21`：完成 v1.3.0 升级（56/56 单测 + 919.9 KB 面板）：对话/项目作用域隔离、80-token 无头前置声明、DSH `danger-full-access` 与 MCP 线程池并发派发。
+- `2026-12-21`：完成 v1.2.0 升级（50/50 单测 + 915.6 KB 面板）：原子 `(backend, model)` 路由表、双时钟活动看门狗与超时部分改动抢救。
+- `2026-12-21`：完成 v1.1 核心升级（43/43 单测 + 907.9 KB 面板）：`auto_apply` + SHA-256 快照回退、多后端分流路由、递归守卫与 `session_id` 续接。
+- `2026-12-20`–`21`：建库 `8f21251` 至 `v1.0.0` 开源发布（Optical Lens SSOT 单文件面板、可插拔适配器注册表、`opencode`/`dsh` 真实无头端到端验证与 CI）。

@@ -302,6 +302,53 @@ class TestJobs(unittest.TestCase):
                     if current.get("status") == "running":
                         jobs.stop_job(job_id, data_dir=data)
 
+    def test_list_backend_models_resolves_default_dynamically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            cfg = {
+                "version": 1,
+                "default_backend": "auto",
+                "priority": ["alpha"],
+                "limits": {"max_summary_chars": 1500},
+                "backends": {
+                    "alpha": {
+                        "enabled": False,
+                        "type": "dsh",
+                        "command": sys.executable,
+                        "profile": "",
+                        "extra_args": [],
+                    },
+                    "beta": {
+                        "enabled": True,
+                        "type": "dsh",
+                        "command": sys.executable,
+                        "profile": "",
+                        "extra_args": [],
+                    },
+                },
+            }
+            config.save_config(cfg, data)
+            calls: list[str] = []
+
+            def _fake_list_models(backend, bcfg, env=None):
+                calls.append(backend)
+                return {"backend": backend, "models": []}
+
+            with mock.patch("server.adapters.list_models_for_backend", side_effect=_fake_list_models):
+                r_none = config.list_backend_models(None, data_dir=data)
+                r_auto = config.list_backend_models("auto", data_dir=data)
+            self.assertEqual(calls, ["beta", "beta"])
+            self.assertEqual(r_none["backend"], "beta")
+            self.assertEqual(r_auto["backend"], "beta")
+
+            cfg["default_backend"] = "alpha"
+            config.save_config(cfg, data)
+            calls.clear()
+            with mock.patch("server.adapters.list_models_for_backend", side_effect=_fake_list_models):
+                r_default = config.list_backend_models(None, data_dir=data)
+            self.assertEqual(calls, ["alpha"])
+            self.assertEqual(r_default["backend"], "alpha")
+
     def test_completed_job_tps_and_ui_vs_llm_summary_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "data"

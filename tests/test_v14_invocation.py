@@ -462,6 +462,118 @@ class TestV14Invocation(unittest.TestCase):
             self.assertTrue(res_mon["timed_out"])
             self.assertEqual(res_mon["jobs"][0]["status"], "running")
 
+    def test_orphan_reconcile_alive_monitor_20s_within_grace_not_orphaned(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            dead_proc = subprocess.Popen([sys.executable, "-c", "pass"], shell=False)
+            dead_proc.wait(timeout=10)
+            now_wall = time.time()
+            self._save_fake_job(
+                data,
+                "job_mon_alive_20s",
+                status="running",
+                pid=dead_proc.pid,
+                monitor_pid=os.getpid(),
+                last_activity_at=now_wall - 20.0,
+            )
+            job_path = jobs._job_path("job_mon_alive_20s", data)
+            os.utime(job_path, (now_wall - 20.0, now_wall - 20.0))
+            now_mono = time.monotonic()
+            result = jobs._try_reconcile_orphaned_job(
+                "job_mon_alive_20s",
+                jobs.load_job("job_mon_alive_20s", data_dir=data),
+                {"job_mon_alive_20s": now_mono - 20.0},
+                now_mono,
+                0.05,
+                1500,
+                data,
+            )
+            self.assertEqual(result["status"], "running")
+            persisted = jobs.load_job("job_mon_alive_20s", data_dir=data)
+            self.assertEqual(persisted["status"], "running")
+
+    def test_monitor_terminal_write_reclaims_orphan_but_not_stopped(self) -> None:
+        import time
+
+        prev_depth = os.environ.pop("AGY_TURNOUT_DEPTH", None)
+
+        def _restore_depth() -> None:
+            if prev_depth is not None:
+                os.environ["AGY_TURNOUT_DEPTH"] = prev_depth
+            else:
+                os.environ.pop("AGY_TURNOUT_DEPTH", None)
+
+        self.addCleanup(_restore_depth)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            cfg = {
+                "version": 1,
+                "dispatch_mode": "auto",
+                "view_mode": "minimal",
+                "priority": ["dsh"],
+                "apply_policy": "review",
+                "limits": {"max_summary_chars": 1500},
+                "backends": {
+                    "dsh": {
+                        "enabled": True,
+                        "type": "dsh",
+                        "command": sys.executable,
+                        "profile": "",
+                        "extra_args": [],
+                    }
+                },
+            }
+            config.save_config(cfg, data)
+            from server import adapters
+
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", "print('ok')"],
+                resolved_command=sys.executable,
+            )
+
+            def _overwrite_orphan(log_path, **kwargs):
+                jid = Path(str(log_path)).stem
+                cur = jobs.load_job(jid, data_dir=data)
+                cur["status"] = "failed"
+                cur["error"] = {"code": "ORPHANED_JOB", "message": "premature"}
+                cur["finished_at"] = time.time()
+                jobs.save_job(cur, data_dir=data)
+                return {"summary": "final summary", "session_id": None, "usage": None}
+
+            with patch("server.jobs.parse_ndjson_summary", side_effect=_overwrite_orphan):
+                with patch("server.jobs.build_command", return_value=fake_plan):
+                    with patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res = jobs.start_job(str(work), "reclaim orphan", mode="ro", wait_sec=10, data_dir=data)
+            self.assertEqual(res["status"], "completed")
+            persisted = jobs.load_job(res["job_id"], data_dir=data)
+            self.assertEqual(persisted["status"], "completed")
+            self.assertIsNone(persisted.get("error"))
+
+            def _overwrite_stopped(log_path, **kwargs):
+                jid = Path(str(log_path)).stem
+                cur = jobs.load_job(jid, data_dir=data)
+                cur["status"] = "stopped"
+                jobs.save_job(cur, data_dir=data)
+                return {"summary": "final summary", "session_id": None, "usage": None}
+
+            with patch("server.jobs.parse_ndjson_summary", side_effect=_overwrite_stopped):
+                with patch("server.jobs.build_command", return_value=fake_plan):
+                    with patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res_stopped = jobs.start_job(str(work), "keep stopped", mode="ro", wait_sec=10, data_dir=data)
+            self.assertEqual(res_stopped["status"], "stopped")
+            persisted_stopped = jobs.load_job(res_stopped["job_id"], data_dir=data)
+            self.assertEqual(persisted_stopped["status"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

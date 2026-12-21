@@ -224,7 +224,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Discover available models and secret presence flags (no secret values).",
         "inputSchema": {
             "type": "object",
-            "properties": {"backend": {"type": "string", "default": "opencode"}},
+            "properties": {"backend": {"type": "string", "description": "后端名称；留空使用当前配置的默认后端"}},
             "additionalProperties": False,
         },
         "_meta": APP_ONLY_META,
@@ -628,8 +628,9 @@ def handle_tool_call(
             return _ok_result("ok", res)
 
         if name == "turnout_ui_models":
-            backend = str(params.get("backend", "opencode"))
-            res = list_backend_models(backend)
+            raw_backend = params.get("backend")
+            backend = str(raw_backend).strip() if raw_backend else None
+            res = list_backend_models(backend or None)
             res["secrets"] = secret_status()
             res["secret_slots"] = list_secret_slots()
             return _ok_result("ok", res)
