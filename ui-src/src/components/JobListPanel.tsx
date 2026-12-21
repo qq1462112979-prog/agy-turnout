@@ -36,6 +36,7 @@ export interface JobListPanelProps {
   onResetLimit?: () => void;
   stepSize?: number;
   nowMs?: number;
+  emptyMessage?: string;
 }
 
 function getTotalTokens(job: JobRecord): number | null {
@@ -434,11 +435,12 @@ export function JobListPanel({
   onResetLimit,
   stepSize = 10,
   nowMs,
+  emptyMessage,
 }: JobListPanelProps) {
   if (jobs.length === 0) {
     return (
       <div className="rounded-opt-lg bg-surface-1 p-5 text-center text-xs text-ink-muted">
-        暂无后台任务，对话触发委托后将自动显示在此处
+        {emptyMessage ?? '暂无后台任务，对话触发委托后将自动显示在此处'}
       </div>
     );
   }

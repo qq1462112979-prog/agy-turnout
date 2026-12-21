@@ -54,6 +54,13 @@ from server.jobs import (  # noqa: E402
     tail_log_chunk,
     undo_job,
 )
+from server.session_registry import (  # noqa: E402
+    load_conversation_titles,
+    load_sessions,
+    normalize_path_key,
+    path_basename,
+    resolve_session_workspace,
+)
 
 APP_URI = "ui://agy-turnout/panel.html"
 APP_MIME = "text/html;profile=mcp-app"
@@ -529,20 +536,61 @@ def _write_json_line(payload: dict[str, Any]) -> None:
         sys.stdout.flush()
 
 
-def _extract_meta_conversation_id(meta: Any) -> str | None:
-    if isinstance(meta, dict):
-        for key in ("conversationId", "conversation_id", "threadId", "thread_id"):
-            val = meta.get(key)
-            if isinstance(val, str):
-                stripped = val.strip()
-                if stripped:
-                    return stripped[:128]
+_META_CONVERSATION_KEYS = (
+    "antigravity.google/conversation_id",
+    "conversationId",
+    "conversation_id",
+    "threadId",
+    "thread_id",
+)
+
+
+def _normalize_cid(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        if trimmed:
+            return trimmed[:128]
     return None
 
 
-def _ui_state(job_id: str | None = None, active_conversation_id: str | None = None) -> dict[str, Any]:
+def _extract_meta_conversation_id(meta: Any) -> str | None:
+    if isinstance(meta, dict):
+        for key in _META_CONVERSATION_KEYS:
+            val = _normalize_cid(meta.get(key))
+            if val:
+                return val
+    return None
+
+
+def _ui_state(
+    job_id: str | None = None,
+    active_conversation_id: str | None = None,
+    host_conversation_id: str | None = None,
+) -> dict[str, Any]:
     summary = list_summary()
     jobs = list_jobs(limit=150)
+    host_cid = _normalize_cid(host_conversation_id)
+    req_cid = _normalize_cid(active_conversation_id)
+    effective_cid = req_cid or host_cid
+    sessions = load_sessions()
+
+    def _session_workspace(session: Any) -> str:
+        if not isinstance(session, dict):
+            return ""
+        for key in ("workspace_root", "cwd"):
+            value = session.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    def _session_last_active(session: Any) -> float:
+        if not isinstance(session, dict):
+            return 0.0
+        try:
+            return float(session.get("last_active_at") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     conv_map: dict[str, dict[str, Any]] = {}
     for j in jobs:
         raw_cid = j.get("conversation_id")
@@ -561,25 +609,121 @@ def _ui_state(job_id: str | None = None, active_conversation_id: str | None = No
                 "count": 1,
                 "last_at": created,
                 "repo_root": repo,
+                "workspace_root": "",
+                "title_hint": "",
             }
         else:
             entry["count"] += 1
             if created >= float(entry.get("last_at") or 0.0):
                 entry["last_at"] = created
                 entry["repo_root"] = repo or entry.get("repo_root", "")
+            elif repo and not entry.get("repo_root"):
+                entry["repo_root"] = repo
+
+    # Merge authoritative session contexts (and include recent zero-job sessions).
+    recent_session_cids: list[str] = []
+    for cid, session in sessions.items():
+        if not isinstance(cid, str) or not isinstance(session, dict):
+            continue
+        if _session_workspace(session):
+            recent_session_cids.append(cid)
+    recent_session_cids.sort(key=lambda cid: _session_last_active(sessions.get(cid)), reverse=True)
+    eligible_session_cids = set(recent_session_cids[:20])
+    if host_cid:
+        eligible_session_cids.add(host_cid)
+    if effective_cid:
+        eligible_session_cids.add(effective_cid)
+
+    for cid, session in sessions.items():
+        if not isinstance(cid, str) or not isinstance(session, dict):
+            continue
+        session_ws = _session_workspace(session)
+        title = str(session.get("title_hint") or "").strip()
+        last_active = _session_last_active(session)
+        entry = conv_map.get(cid)
+        if entry is not None:
+            if title:
+                entry["title_hint"] = title
+            if session_ws:
+                entry["workspace_root"] = session_ws
+                if not entry.get("repo_root"):
+                    entry["repo_root"] = session_ws
+            if last_active > float(entry.get("last_at") or 0.0):
+                entry["last_at"] = last_active
+        elif cid in eligible_session_cids and session_ws:
+            conv_map[cid] = {
+                "conversation_id": cid,
+                "count": 0,
+                "last_at": last_active,
+                "repo_root": session_ws,
+                "workspace_root": session_ws,
+                "title_hint": title,
+            }
+
+    titles = load_conversation_titles(list(conv_map.keys()))
+    for cid, entry in conv_map.items():
+        entry["title"] = titles.get(cid, "")
+        if not entry.get("workspace_root"):
+            entry["workspace_root"] = entry.get("repo_root", "")
+
     conversations = sorted(
         conv_map.values(), key=lambda x: float(x.get("last_at") or 0.0), reverse=True
     )
+    active_repo_root = resolve_session_workspace(effective_cid, sessions, jobs)
+
+    workspaces_by_key: dict[str, dict[str, Any]] = {}
+
+    def _add_workspace(repo_root: Any, count_inc: int, last_at: float) -> None:
+        if not isinstance(repo_root, str):
+            return
+        cleaned = repo_root.strip()
+        if not cleaned:
+            return
+        key = normalize_path_key(cleaned)
+        if not key:
+            return
+        existing = workspaces_by_key.get(key)
+        if existing is None:
+            workspaces_by_key[key] = {
+                "repo_root": cleaned,
+                "name": path_basename(cleaned),
+                "count": count_inc,
+                "last_at": last_at,
+            }
+        else:
+            existing["count"] += count_inc
+            if last_at > float(existing.get("last_at") or 0.0):
+                existing["last_at"] = last_at
+
+    for j in jobs:
+        try:
+            job_ts = float(j.get("created_at") or 0.0)
+        except (TypeError, ValueError):
+            job_ts = 0.0
+        _add_workspace(j.get("repo_root") or j.get("cwd") or "", 1, job_ts)
+    for cid, session in sessions.items():
+        if not isinstance(cid, str) or not isinstance(session, dict):
+            continue
+        _add_workspace(_session_workspace(session), 0, _session_last_active(session))
+    if active_repo_root:
+        active_session_ts = _session_last_active(sessions.get(effective_cid or ""))
+        _add_workspace(active_repo_root, 0, active_session_ts)
+    workspaces = sorted(
+        workspaces_by_key.values(), key=lambda x: float(x.get("last_at") or 0.0), reverse=True
+    )
+
     selected = None
     if job_id:
         selected = get_job_status(job_id, tail_chars=12000, include_details=True)
-    elif jobs:
-        preferred = (
-            next((j for j in jobs if j.get("conversation_id") == active_conversation_id), jobs[0])
-            if active_conversation_id
-            else jobs[0]
+    elif effective_cid:
+        preferred = next(
+            (j for j in jobs if j.get("conversation_id") == effective_cid),
+            None,
         )
-        selected = get_job_status(preferred["job_id"], tail_chars=12000, include_details=True)
+        if preferred is not None:
+            selected = get_job_status(preferred["job_id"], tail_chars=12000, include_details=True)
+    elif jobs:
+        selected = get_job_status(jobs[0]["job_id"], tail_chars=12000, include_details=True)
     return {
         "server_now": time.time(),
         "dispatch_mode": summary["dispatch_mode"],
@@ -612,7 +756,10 @@ def _ui_state(job_id: str | None = None, active_conversation_id: str | None = No
         "secret_specs": get_secret_specs(),
         "jobs": jobs,
         "selected": selected,
-        "active_conversation_id": active_conversation_id,
+        "host_conversation_id": host_cid,
+        "active_conversation_id": effective_cid,
+        "active_repo_root": active_repo_root,
+        "workspaces": workspaces,
         "conversations": conversations,
     }
 
@@ -715,7 +862,10 @@ def handle_tool_call(
                 res = get_job_status(str(job_id), tail_chars=tail_chars)
                 return _ok_result(_compact_job_text(res), res)
             if not job_id:
-                state = _ui_state(active_conversation_id=params.get("conversation_id") or meta_conv)
+                state = _ui_state(
+                    active_conversation_id=params.get("conversation_id") or meta_conv,
+                    host_conversation_id=meta_conv,
+                )
                 sel = state.get("selected")
                 text = _compact_job_text(sel) if sel else "No jobs yet."
                 return _ok_result(text, state)
@@ -723,7 +873,8 @@ def handle_tool_call(
         if name == "turnout_ui_state":
             state = _ui_state(
                 params.get("job_id"),
-                active_conversation_id=params.get("conversation_id") or meta_conv,
+                active_conversation_id=params.get("conversation_id"),
+                host_conversation_id=meta_conv,
             )
             return _ok_result("ok", state)
 

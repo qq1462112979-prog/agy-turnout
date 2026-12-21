@@ -183,8 +183,11 @@ export interface UiStateResponse {
   limits?: LimitsConfig;
   view_mode: ViewMode;
   default_backend: string;
+  host_conversation_id?: string | null;
   active_conversation_id?: string | null;
+  active_repo_root?: string | null;
   conversations?: ConversationSummary[];
+  workspaces?: WorkspaceSummary[];
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secret_slots?: SecretSlot[];
@@ -201,6 +204,16 @@ export interface ConversationSummary {
   count: number;
   last_at: number;
   repo_root?: string | null;
+  workspace_root?: string | null;
+  title_hint?: string | null;
+  title?: string | null;
+}
+
+export interface WorkspaceSummary {
+  repo_root: string;
+  name: string;
+  count: number;
+  last_at: number;
 }
 
 export interface TailChunkResponse {

@@ -226,7 +226,9 @@ class TestHooks(unittest.TestCase):
                 out.order.append("state")
                 real_persist(path, state)
 
-            with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), mock.patch(
+            with mock.patch.dict(
+                os.environ, {"AGY_TURNOUT_DATA_DIR": str(artifact)}, clear=False
+            ), mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), mock.patch(
                 "sys.stdout", out
             ), mock.patch.object(hook_runner, "_persist_state", side_effect=tracking_persist):
                 rc = hook_runner.main(["pre-invocation"])

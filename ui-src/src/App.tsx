@@ -24,10 +24,12 @@ import type {
   DelegationLevel,
   DiffResponse,
   DispatchMode,
+  JobRecord,
   LogEvent,
   SaveSettingsArgs,
   UiStateResponse,
   ViewMode,
+  WorkspaceSummary,
 } from './types';
 import { formatTokens } from './utils/format';
 
@@ -54,6 +56,8 @@ const SCOPE_OPTIONS = [
   { value: 'all', label: '全部' },
 ] as const;
 
+const SCOPE_PICKER_WIDTH_CLASS = 'w-[192px] min-w-0 overflow-hidden';
+
 function normalizePathKey(p?: string | null): string {
   return (p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
@@ -63,10 +67,97 @@ function shortConvId(id: string): string {
 }
 
 function repoBaseName(p?: string | null): string {
-  const normalized = normalizePathKey(p);
+  const normalized = (p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
   if (!normalized) return '';
   const segments = normalized.split('/');
   return segments[segments.length - 1] || normalized;
+}
+
+function buildConversationOptions(
+  conversations: ConversationSummary[] | undefined,
+  jobs: JobRecord[] | undefined,
+): ConversationSummary[] {
+  if (Array.isArray(conversations) && conversations.length > 0) {
+    return conversations;
+  }
+  const byConv = new Map<string, ConversationSummary>();
+  for (const job of jobs ?? []) {
+    const cid = job.conversation_id;
+    if (typeof cid !== 'string' || !cid.trim()) continue;
+    const key = cid.trim();
+    const createdAt = job.created_at ?? 0;
+    const root = job.repo_root || job.cwd || null;
+    const existing = byConv.get(key);
+    if (existing) {
+      existing.count += 1;
+      if (createdAt > existing.last_at) existing.last_at = createdAt;
+      if (!existing.repo_root && root) existing.repo_root = root;
+      if (!existing.workspace_root && root) existing.workspace_root = root;
+    } else {
+      byConv.set(key, {
+        conversation_id: key,
+        count: 1,
+        last_at: createdAt,
+        repo_root: root,
+        workspace_root: root,
+        title_hint: null,
+        title: null,
+      });
+    }
+  }
+  return Array.from(byConv.values()).sort((a, b) => b.last_at - a.last_at);
+}
+
+function buildWorkspaceOptions(
+  workspaces: WorkspaceSummary[] | undefined,
+  jobs: JobRecord[] | undefined,
+  conversations: ConversationSummary[],
+): WorkspaceSummary[] {
+  if (Array.isArray(workspaces) && workspaces.length > 0) {
+    return workspaces;
+  }
+  const byKey = new Map<string, WorkspaceSummary>();
+  const add = (
+    rawRoot: string | null | undefined,
+    count: number,
+    lastAt: number,
+    onlyIfMissing = false,
+  ) => {
+    if (typeof rawRoot !== 'string') return;
+    const root = rawRoot.trim();
+    if (!root) return;
+    const key = normalizePathKey(root);
+    if (!key) return;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (onlyIfMissing) return;
+      existing.count += count;
+      if (lastAt > existing.last_at) existing.last_at = lastAt;
+      return;
+    }
+    byKey.set(key, {
+      repo_root: root,
+      name: repoBaseName(root) || root,
+      count,
+      last_at: lastAt,
+    });
+  };
+  for (const job of jobs ?? []) {
+    add(job.repo_root || job.cwd, 1, job.created_at ?? 0);
+  }
+  for (const conv of conversations) {
+    add(conv.workspace_root || conv.repo_root, conv.count, conv.last_at, true);
+  }
+  return Array.from(byKey.values()).sort((a, b) => b.last_at - a.last_at);
+}
+
+function findConversationRoot(
+  options: ConversationSummary[],
+  convId: string | null,
+): string | null {
+  if (!convId) return null;
+  const entry = options.find((c) => c.conversation_id === convId);
+  return entry?.workspace_root || entry?.repo_root || null;
 }
 
 interface DelegationTierMeta {
@@ -164,6 +255,7 @@ export function App() {
   const [boundConvId, setBoundConvId] = useState<string | null>(null);
   const [boundRepoRoot, setBoundRepoRoot] = useState<string | null>(null);
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [selectedRepoRoot, setSelectedRepoRoot] = useState<string | null>(null);
   const [jobScope, setJobScope] = useState<JobScope>('all');
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -194,7 +286,10 @@ export function App() {
   const userTouchedScopeRef = useRef(false);
   const knownJobIdsRef = useRef<Set<string>>(new Set());
   const boundConvIdRef = useRef<string | null>(null);
+  const boundRepoRootRef = useRef<string | null>(null);
   const selectedConvIdRef = useRef<string | null>(null);
+  const selectedRepoRootRef = useRef<string | null>(null);
+  const jobScopeRef = useRef<JobScope>('all');
   const logsByJobRef = useRef(logsByJob);
   const serverOffsetMsRef = useRef(0);
   const stateSeqRef = useRef(0);
@@ -206,7 +301,10 @@ export function App() {
   selectedIdRef.current = selectedJobId;
   inlineJobIdRef.current = inlineJobId;
   boundConvIdRef.current = boundConvId;
+  boundRepoRootRef.current = boundRepoRoot;
   selectedConvIdRef.current = selectedConvId;
+  selectedRepoRootRef.current = selectedRepoRoot;
+  jobScopeRef.current = jobScope;
   logsByJobRef.current = logsByJob;
 
   useEffect(() => {
@@ -238,8 +336,7 @@ export function App() {
       if (!silent) setLoading((prev) => prev);
       try {
         const targetId = overrideJobId !== undefined ? overrideJobId : selectedIdRef.current;
-        const convId = selectedConvIdRef.current || boundConvIdRef.current;
-        const next = await turnoutApi.getState(targetId ?? undefined, convId);
+        const next = await turnoutApi.getState(targetId ?? undefined, selectedConvIdRef.current);
         if (seq !== stateSeqRef.current) return;
         setHostError(null);
         const nextJobs = Array.isArray(next.jobs) ? next.jobs : [];
@@ -265,23 +362,66 @@ export function App() {
           serverOffsetMsRef.current = next.server_now * 1000 - Date.now();
         }
         setState({ ...next, jobs: nextJobs });
-        const activeCidRaw = next.active_conversation_id;
-        if (activeCidRaw && activeCidRaw.trim() && !boundConvIdRef.current) {
-          const activeCid = activeCidRaw.trim();
-          boundConvIdRef.current = activeCid;
-          setBoundConvId(activeCid);
-          if (!userTouchedScopeRef.current) setJobScope('conversation');
+        const hostCidRaw =
+          typeof next.host_conversation_id === 'string' ? next.host_conversation_id.trim() : '';
+        const hostCid = hostCidRaw || null;
+        if (hostCid && hostCid !== boundConvIdRef.current) {
+          boundConvIdRef.current = hostCid;
+          setBoundConvId(hostCid);
+          selectedConvIdRef.current = null;
+          setSelectedConvId(null);
+          selectedRepoRootRef.current = null;
+          setSelectedRepoRoot(null);
+          boundRepoRootRef.current = null;
+          setBoundRepoRoot(null);
+          if (!userTouchedScopeRef.current) {
+            jobScopeRef.current = 'conversation';
+            setJobScope('conversation');
+          }
         }
+
+        const nextConversations = buildConversationOptions(next.conversations, nextJobs);
+        const nextActiveConvId = selectedConvIdRef.current || boundConvIdRef.current || null;
+        const nextActiveRepoRoot =
+          typeof next.active_repo_root === 'string' && next.active_repo_root.trim()
+            ? next.active_repo_root
+            : null;
+        const nextEffectiveRepoRoot =
+          selectedRepoRootRef.current ||
+          findConversationRoot(nextConversations, nextActiveConvId) ||
+          nextActiveRepoRoot ||
+          boundRepoRootRef.current ||
+          null;
+        const activeScope = jobScopeRef.current;
+        const activeRepoKey = nextEffectiveRepoRoot
+          ? normalizePathKey(nextEffectiveRepoRoot)
+          : '';
+        const isInActiveScope = (job: JobRecord): boolean => {
+          if (activeScope === 'conversation') {
+            return Boolean(nextActiveConvId) && job.conversation_id === nextActiveConvId;
+          }
+          if (activeScope === 'workspace') {
+            if (!activeRepoKey) return false;
+            return normalizePathKey(job.repo_root || job.cwd) === activeRepoKey;
+          }
+          return true;
+        };
+        const scopedNextJobs = nextJobs.filter(isInActiveScope);
+
         if (lockedInlineId) {
           setSelectedJobId(lockedInlineId);
-        } else if (freshRunning) {
+        } else if (freshRunning && isInActiveScope(freshRunning)) {
           setSelectedJobId(freshRunning.job_id);
           setExpandedJobId(freshRunning.job_id);
-        } else if (!targetId && next.selected?.job_id) {
+        } else if (
+          !targetId &&
+          next.selected?.job_id &&
+          isInActiveScope(next.selected)
+        ) {
           setSelectedJobId(next.selected.job_id);
           setExpandedJobId((prev) => prev ?? next.selected?.job_id ?? null);
-        } else if (targetId && !nextJobs.some((j) => j.job_id === targetId)) {
-          const fallbackId = nextJobs[0]?.job_id ?? null;
+        } else if (targetId && !scopedNextJobs.some((j) => j.job_id === targetId)) {
+          const fallbackId = scopedNextJobs[0]?.job_id ?? null;
           setSelectedJobId(fallbackId);
           setExpandedJobId(fallbackId);
         }
@@ -341,17 +481,23 @@ export function App() {
           applySurface(surface);
         },
         onToolInput: (args, surface) => {
-          if (typeof args.conversation_id === 'string' && args.conversation_id.trim()) {
+          if (
+            !boundConvIdRef.current &&
+            typeof args.conversation_id === 'string' &&
+            args.conversation_id.trim()
+          ) {
             const cid = args.conversation_id.trim();
             boundConvIdRef.current = cid;
-            selectedConvIdRef.current = cid;
             setBoundConvId(cid);
-            setSelectedConvId(cid);
-            if (!userTouchedScopeRef.current) setJobScope('conversation');
+            if (!userTouchedScopeRef.current) {
+              jobScopeRef.current = 'conversation';
+              setJobScope('conversation');
+            }
           }
           if (typeof args.cwd === 'string' && args.cwd.trim()) {
             const cwd = args.cwd.trim();
-            setBoundRepoRoot((prev) => prev ?? cwd);
+            boundRepoRootRef.current = cwd;
+            setBoundRepoRoot(cwd);
           }
           applySurface(surface);
           const hasJobId = typeof args.job_id === 'string' && Boolean(args.job_id.trim());
@@ -374,23 +520,28 @@ export function App() {
           }
         },
         onToolResult: (structured, surface) => {
-          const cid =
-            (typeof structured.conversation_id === 'string' && structured.conversation_id.trim()) ||
-            (typeof structured.active_conversation_id === 'string' &&
-              structured.active_conversation_id.trim()) ||
-            null;
-          if (cid) {
-            boundConvIdRef.current = cid;
-            selectedConvIdRef.current = cid;
-            setBoundConvId(cid);
-            setSelectedConvId(cid);
-            if (!userTouchedScopeRef.current) setJobScope('conversation');
+          if (!boundConvIdRef.current) {
+            const cid =
+              (typeof structured.conversation_id === 'string' &&
+                structured.conversation_id.trim()) ||
+              (typeof structured.active_conversation_id === 'string' &&
+                structured.active_conversation_id.trim()) ||
+              null;
+            if (cid) {
+              boundConvIdRef.current = cid;
+              setBoundConvId(cid);
+              if (!userTouchedScopeRef.current) {
+                jobScopeRef.current = 'conversation';
+                setJobScope('conversation');
+              }
+            }
           }
           const rr =
             (typeof structured.repo_root === 'string' && structured.repo_root.trim()) ||
             (typeof structured.cwd === 'string' && structured.cwd.trim()) ||
             null;
           if (rr) {
+            boundRepoRootRef.current = rr;
             setBoundRepoRoot(rr);
           }
           applySurface(surface);
@@ -452,42 +603,34 @@ export function App() {
     void bootstrapHost();
   }, [bootstrapHost]);
 
-  const conversationOptions = useMemo<ConversationSummary[]>(() => {
-    if (state?.conversations && state.conversations.length > 0) {
-      return state.conversations;
-    }
-    const byConv = new Map<string, ConversationSummary>();
-    for (const job of state?.jobs ?? []) {
-      const cid = job.conversation_id;
-      if (typeof cid !== 'string' || !cid.trim()) continue;
-      const key = cid.trim();
-      const createdAt = job.created_at ?? 0;
-      const existing = byConv.get(key);
-      if (existing) {
-        existing.count += 1;
-        if (createdAt > existing.last_at) existing.last_at = createdAt;
-      } else {
-        byConv.set(key, { conversation_id: key, count: 1, last_at: createdAt });
-      }
-    }
-    return Array.from(byConv.values()).sort((a, b) => b.last_at - a.last_at);
-  }, [state?.conversations, state?.jobs]);
+  const conversationOptions = useMemo<ConversationSummary[]>(
+    () => buildConversationOptions(state?.conversations, state?.jobs),
+    [state?.conversations, state?.jobs],
+  );
 
-  const effectiveConvId =
-    selectedConvId || boundConvId || conversationOptions[0]?.conversation_id || null;
+  const workspaceOptions = useMemo<WorkspaceSummary[]>(
+    () => buildWorkspaceOptions(state?.workspaces, state?.jobs, conversationOptions),
+    [state?.workspaces, state?.jobs, conversationOptions],
+  );
+
+  const effectiveConvId = selectedConvId || boundConvId || null;
   const effectiveRepoRoot =
+    selectedRepoRoot ||
+    findConversationRoot(conversationOptions, effectiveConvId) ||
+    state?.active_repo_root ||
     boundRepoRoot ||
-    (state?.selected?.repo_root ?? state?.selected?.cwd) ||
-    ((state?.jobs ?? [])[0]?.repo_root ?? (state?.jobs ?? [])[0]?.cwd) ||
     null;
 
   const scopedJobs = useMemo(() => {
     const allJobs = state?.jobs ?? [];
-    if (jobScope === 'conversation' && effectiveConvId) {
+    if (jobScope === 'conversation') {
+      if (!effectiveConvId) return [];
       return allJobs.filter((j) => j.conversation_id === effectiveConvId);
     }
-    if (jobScope === 'workspace' && effectiveRepoRoot) {
+    if (jobScope === 'workspace') {
+      if (!effectiveRepoRoot) return [];
       const targetKey = normalizePathKey(effectiveRepoRoot);
+      if (!targetKey) return [];
       return allJobs.filter((j) => normalizePathKey(j.repo_root || j.cwd) === targetKey);
     }
     return allJobs;
@@ -495,7 +638,7 @@ export function App() {
 
   useEffect(() => {
     setVisibleJobCount(PAGE_STEP);
-  }, [jobScope, selectedConvId]);
+  }, [jobScope, selectedConvId, selectedRepoRoot, boundConvId]);
 
   const selectedJob = useMemo(() => {
     if (!state) return null;
@@ -954,14 +1097,45 @@ export function App() {
   );
 
   const showConvPicker = jobScope === 'conversation' && conversationOptions.length > 0;
+  const showWorkspacePicker = jobScope === 'workspace' && workspaceOptions.length > 0;
   const convSelectOptions = useMemo(
     () =>
-      conversationOptions.map((c) => ({
-        value: c.conversation_id,
-        label: `${shortConvId(c.conversation_id)} (${c.count})`,
-      })),
+      conversationOptions.map((c) => {
+        const name =
+          c.title?.trim() ||
+          repoBaseName(c.repo_root || c.workspace_root) ||
+          shortConvId(c.conversation_id);
+        return {
+          value: c.conversation_id,
+          label: `${name} (${c.count})`,
+        };
+      }),
     [conversationOptions],
   );
+  const workspaceSelectOptions = useMemo(
+    () =>
+      workspaceOptions.map((w) => ({
+        value: w.repo_root,
+        label: `${w.name} (${w.count})`,
+      })),
+    [workspaceOptions],
+  );
+  const selectedWorkspaceValue = useMemo(() => {
+    if (!effectiveRepoRoot) return '';
+    const targetKey = normalizePathKey(effectiveRepoRoot);
+    const match = workspaceOptions.find((w) => normalizePathKey(w.repo_root) === targetKey);
+    return match ? match.repo_root : effectiveRepoRoot;
+  }, [effectiveRepoRoot, workspaceOptions]);
+  const emptyMessage =
+    jobScope === 'conversation'
+      ? effectiveConvId
+        ? '当前对话暂无后台任务'
+        : '当前视图未绑定会话，请选择对话或切换至「全部」'
+      : jobScope === 'workspace'
+        ? effectiveRepoRoot
+          ? '当前项目暂无后台任务'
+          : '当前对话暂未关联项目目录，请选择项目或切换至「全部」'
+        : undefined;
 
   const scopeFilterBar = (title: string) => (
     <div className="flex flex-wrap items-center justify-between gap-2 px-1">
@@ -976,6 +1150,7 @@ export function App() {
           value={jobScope}
           onChange={(value) => {
             userTouchedScopeRef.current = true;
+            jobScopeRef.current = value;
             setJobScope(value);
           }}
           tabClassName="px-2 py-0.5 text-[10px]"
@@ -994,18 +1169,51 @@ export function App() {
                 ariaLabel="选择对话"
                 variant="pill"
                 size="xs"
-                mono
                 align="right"
-                minMenuWidth={156}
+                minMenuWidth={240}
+                placeholder="选择对话"
                 disabled={!showConvPicker}
                 options={convSelectOptions}
                 value={effectiveConvId ?? ''}
-                triggerClassName="py-1 px-2.5 text-ink-secondary hover:text-ink-primary"
+                triggerClassName={`${SCOPE_PICKER_WIDTH_CLASS} py-1 px-2.5 text-ink-secondary hover:text-ink-primary`}
                 onChange={(nextConvId) => {
-                  const resolved = nextConvId || null;
+                  const resolved =
+                    !nextConvId || nextConvId === boundConvId ? null : nextConvId;
                   selectedConvIdRef.current = resolved;
                   setSelectedConvId(resolved);
+                  selectedRepoRootRef.current = null;
+                  setSelectedRepoRoot(null);
                   void refreshState(undefined, true);
+                }}
+              />
+            </div>
+          </div>
+        </div>
+        <div
+          ref={(el) => {
+            if (el) el.inert = !showWorkspacePicker;
+          }}
+          className="optical-collapse-x"
+          data-open={showWorkspacePicker ? 'true' : 'false'}
+          aria-hidden={!showWorkspacePicker}
+        >
+          <div className="optical-collapse-x-inner">
+            <div className="pl-1.5">
+              <OpticalSelect
+                ariaLabel="选择项目"
+                variant="pill"
+                size="xs"
+                align="right"
+                minMenuWidth={240}
+                placeholder="选择项目"
+                disabled={!showWorkspacePicker}
+                options={workspaceSelectOptions}
+                value={selectedWorkspaceValue}
+                triggerClassName={`${SCOPE_PICKER_WIDTH_CLASS} py-1 px-2.5 text-ink-secondary hover:text-ink-primary`}
+                onChange={(nextRepo) => {
+                  const resolved = nextRepo || null;
+                  selectedRepoRootRef.current = resolved;
+                  setSelectedRepoRoot(resolved);
                 }}
               />
             </div>
@@ -1316,6 +1524,7 @@ export function App() {
                       mode="accordion"
                       jobs={visibleJobs}
                       totalCount={scopedJobs.length}
+                      emptyMessage={emptyMessage}
                       stepSize={PAGE_STEP}
                       selectedJobId={selectedJob?.job_id ?? null}
                       expandedJobId={expandedJobId}
@@ -1422,6 +1631,7 @@ export function App() {
                         mode="compact"
                         jobs={visibleJobs}
                         totalCount={scopedJobs.length}
+                        emptyMessage={emptyMessage}
                         stepSize={PAGE_STEP}
                         selectedJobId={selectedJob?.job_id ?? null}
                         busyJobId={busyJobId}

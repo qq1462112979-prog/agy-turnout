@@ -133,7 +133,7 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?`, `conversation_id?`, `repo_root?` | 返回当前模式开关（含 `apply_policy`、`routing` 与 `limits`）、`server_now`、后端状态（含 `default_model`）、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、最近 150 条轻量任务列表（含 `has_full_prompt` / `current_activity` / `recent_activities` / `usage.output_tps` 等，剥离长提示词防轮询膨胀）、`active_conversation_id`、`conversations` 聚合摘要及选中任务详情（附 `prompt`/`assembled_prompt` 与最长 12000 字完整 `summary`）；对话流内嵌卡与侧栏共用零 Token 面板。 |
+| `turnout_ui_state` | `job_id?`, `conversation_id?`, `repo_root?` | 返回当前模式开关（含 `apply_policy`、`routing` 与 `limits`）、`server_now`、后端状态（含 `default_model`）、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、最近 150 条轻量任务列表（含 `has_full_prompt` / `current_activity` / `recent_activities` / `usage.output_tps` 等，剥离长提示词防轮询膨胀）、`host_conversation_id`（严格提取自宿主 `params._meta["antigravity.google/conversation_id"]` 及兼容键）、`active_conversation_id`、`active_repo_root`（来自 `${PLUGIN_DATA}/sessions.json` 或对应会话任务，严禁回退他会话 `jobs[0]`）、`workspaces` 去重项目摘要、`conversations` 聚合摘要（含 `title` 只读解析自本地 `conversation_summaries.db`、`workspace_root` / `title_hint`）及选中任务详情（附 `prompt`/`assembled_prompt` 与最长 12000 字完整 `summary`）；对话流内嵌卡与侧栏共用零 Token 面板。 |
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段（`chunk`），同时经适配层 `parse_backend_log_events` 返回结构化可读事件列表 `events`（`step`/`thinking`/`tool`/`text`/`error`/`status`），供面板默认渲染「执行过程」时间线并保留「原始日志」切换。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |

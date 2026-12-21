@@ -4,9 +4,9 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.2 全部代码审查与 UI/宿主入口细节优化已收口通过（**217/217 单测 + `ui/panel.html` 955.5 KB 构建全过**）：完成无框等边三棱镜切分 Logo（`assets/logo.svg` + `TurnoutLogo.tsx` 状态微标）、`plugin.json` 头像、`turnout_status` 左侧常驻导航栏 `global` 入口与「总时长上限」精简选项（`不限/300s/1800s`），并同步部署至本机插件目录。
+- **当前阶段**：完成对话/项目权威绑定、严格作用域筛选、真实对话名称解析与固定宽度筛选框（`w-[192px]`），已同步部署并刷新 `agy-turnout_turnout` MCP 服务。
 - **下一步动作**：
-  1. 刷新或重启 Antigravity 使最新插件清单（专属 `logo`）与左侧导航栏 `global` 入口生效。
+  1. 在多对话/多项目并行窗口中刷新或重开侧栏面板，确认「当前对话 / 当前项目 / 全部」按各窗口真实会话与项目严格隔离。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
 - **待用户决策**：无（已同步部署并推送 `origin/main`）。
 
@@ -68,8 +68,10 @@
 | Windows CRLF 隐式基底假冲突 | `worktree_base="workspace"` 从 `read-tree HEAD` 生成的 LF blob 与主工作区 CRLF 原字节 SHA-256 不同，触发 `APPLY_CONFLICT` | `snapshot._matches_base_blob` 在原字节 SHA-256 不等时回退比对 `git hash-object --path` 与 `git rev-parse <base_commit>:<rel>` OID，兼顾 Windows CRLF 归一化与真冲突拦截 |
 | 跨进程 `auto_apply` 误判 `ORPHANED_JOB` | `turnoutctl await` 所在独立进程 `_MONITOR_THREADS` 为空；子进程退出后 `_monitor` 做快照/拷贝/`git worktree remove` 超过 15s 时，`await` 误写 `ORPHANED_JOB` 且 `_monitor` 丢弃真正 `applied` 终态 | `_monitor` 进入收尾前先落盘刷新 `last_activity_at`；`monitor_pid` 存活时宽限期放宽至 `120s`；`_monitor` 写终态时允许回收磁盘上被误写的 `ORPHANED_JOB`（仍不覆写 `stopped`/其他终态） |
 | 跨 Worktree `session_id` 路径强绑定 | `opencode`（`Location not found`）与 `dsh`（`recorded in wt1, not wt2`）均将会话硬绑定至创建时的 `cwd`；跨 Worktree 或 `ro → rw` 传 `session_id` 在 1.5–1.9s 内直接报错 | `session_id` 仅允许同后端、同 `cwd`（如连续 `ro → ro` 追问且 `steps <= 12`）复用，严禁跨 `ro → rw` 或跨 Worktree 传递 |
+| 宿主 `_meta` 会话键名 | 实测 Antigravity 在每次 `tools/call`（含 `turnout_ui_state` 轮询）中传 `params._meta["antigravity.google/conversation_id"]`，旧版只认 `conversationId` 致 `meta_conv` 恒空；MCP/Hook 均不继承 `ANTIGRAVITY_LS_ADDRESS`/`CSRF_TOKEN` | `_extract_meta_conversation_id()` 优先提取 `antigravity.google/conversation_id`；`hook_runner.py` 将 `conversationId -> workspacePaths[0]/cwd/title_hint` 落盘 `${PLUGIN_DATA}/sessions.json`；`load_conversation_titles()` 仅以只读 SQLite（`?mode=ro` + 5s `mtime` 缓存，仅限 `plugin_data` 邻近目录）读 `conversation_summaries.db` 标题并静默降级；前端固定筛选框宽 `w-[192px]` 并解除轮询自锁 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-22`：实测 PoC 根治多对话/多项目绑定串台（222/222 单测 + `ui/panel.html` 全过）：新增 `server/session_registry.py`（Hook 实时写 `sessions.json` + 只读解析 `conversation_summaries.db` 真实对话标题）、修复 `antigravity.google/conversation_id` 提取、`_ui_state` 新增 `host_conversation_id`/`active_repo_root`/`workspaces` 且不再跨会话兜底 `jobs[0]`；前端解除轮询自锁、统一固定对话/项目筛选框宽度 `w-[192px]` 并展示真实对话名与精确空状态。
 - `2026-12-21`：完成 Wave D 剩余 P2 全清零与主控降本收口（216/216 单测全过）：加固 `worktree` 大文件告警与 `base_commit` 基准 diff、适配器 `RecursionError`/`_is_ready`/`dsh` 探活、`hook_runner` 失败时间窗/任意轮 `/compact`/第三方 MCP 隔离、`turnout_mcp` `save_settings` 密钥回滚/脱敏与模糊测试、`config.py` `priority` 解耦，新增 `turnoutctl await --active` 并同步优化全局 `/compact` 触发规则。
 - `2026-12-21`：落地用户独占超时策略与 `await --brief` 降本优化（基线 `bf0ff41`，202/202 单测 + `ui/panel.html` 953.3 KB 全过）：从 `turnout_run` MCP Schema 彻底移除 `timeout_sec` 防主控缩水用户设置，支持 `default_timeout_sec=0`（仅静默看门狗不限总时长）或 `30–3600s`，并新增 `turnoutctl await --brief` 精简正常任务回包。
 - `2026-12-21`：完成全仓审查 Wave C 前端健壮性/解耦与发版校准（基线 `f4a2933`，199/199 单测 + `ui/panel.html` 953.0 KB 全过，已打标 `v1.4.2`）：`api.ts` 24 并发限流/30s 超时/禁 iframe 静默 Mock、`App.tsx` 轮询/日志单调序号防竞态、`SettingsDrawer` 彻底去除后端硬编码与密钥草稿清理/草稿提交/超时回滚、`OpticalCombobox` Portal 防裁剪、`LogDiffViewer`/`diff.ts`/`format.ts` 与键盘无障碍全面加固；同步 `server/__init__.py`、`bin/turnoutctl.cmd`、CI 3.10+3.12 矩阵及白名单文档。

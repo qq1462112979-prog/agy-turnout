@@ -370,6 +370,7 @@ export function OpticalSelect<T extends string = string>({
           isMenuVisible && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined
         }
         disabled={disabled}
+        title={selectedOption ? selectedOption.label : undefined}
         onClick={() => {
           if (open) setOpen(false);
           else openMenu();
@@ -378,7 +379,9 @@ export function OpticalSelect<T extends string = string>({
         onBlur={handleTriggerBlur}
         className={triggerClasses}
       >
-        <span className={selectedOption ? 'text-ink-primary' : 'text-ink-subtle'}>
+        <span
+          className={`min-w-0 truncate text-left ${selectedOption ? 'text-ink-primary' : 'text-ink-subtle'}`}
+        >
           {selectedOption ? selectedOption.label : placeholder}
         </span>
         <svg

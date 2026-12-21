@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from server import adapters, config, jobs, turnout_mcp
+from server import adapters, config, jobs, session_registry, turnout_mcp
 from server.adapters.dsh import DshAdapter
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -472,6 +473,245 @@ class TestV13ScopingConcurrency(unittest.TestCase):
             run_times = [by_id[10][0], by_id[11][0]]
             self.assertLess(ping_time, min(run_times))
             self.assertLess(max(run_times), 1.45)
+
+    def test_extract_meta_conversation_id_prefers_antigravity_key(self) -> None:
+        self.assertEqual(
+            turnout_mcp._extract_meta_conversation_id(
+                {
+                    "conversationId": "legacy_conv",
+                    "antigravity.google/conversation_id": "  conv_primary  ",
+                }
+            ),
+            "conv_primary",
+        )
+        self.assertEqual(
+            turnout_mcp._extract_meta_conversation_id(
+                {
+                    "conversationId": "legacy_conv",
+                    "antigravity.google/conversation_id": "   ",
+                }
+            ),
+            "legacy_conv",
+        )
+        self.assertIsNone(
+            turnout_mcp._extract_meta_conversation_id(
+                {"antigravity.google/conversation_id": ""}
+            )
+        )
+        self.assertEqual(
+            turnout_mcp._extract_meta_conversation_id({"thread_id": "thread_42"}),
+            "thread_42",
+        )
+
+    def test_session_registry_record_throttle_and_title_hint(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo_a = base / "repo_a"
+            repo_b = base / "repo_b"
+            data.mkdir()
+            repo_a.mkdir()
+            repo_b.mkdir()
+
+            self.assertEqual(session_registry.load_sessions(data), {})
+            self.assertEqual(
+                session_registry.normalize_path_key("C:\\Repo\\Alpha\\"), "c:/repo/alpha"
+            )
+            self.assertEqual(session_registry.normalize_path_key("C:\\"), "c:/")
+            self.assertEqual(session_registry.path_basename("C:\\Repo\\Alpha\\"), "Alpha")
+
+            payload = {
+                "conversationId": "conv_reg_1",
+                "workspacePaths": [str(repo_a), str(repo_b)],
+                "cwd": str(repo_b),
+                "lastUserInput": "<user>\n  Hello   <b>World</b>  \nsecond line</user>",
+            }
+            self.assertTrue(
+                session_registry.record_session_context(payload, data_dir=data, now=1000.0)
+            )
+            entry = session_registry.load_sessions(data)["conv_reg_1"]
+            self.assertEqual(entry["conversation_id"], "conv_reg_1")
+            self.assertEqual(entry["workspace_root"], str(repo_a))
+            self.assertEqual(entry["cwd"], str(repo_b))
+            self.assertEqual(entry["title_hint"], "Hello World")
+            self.assertEqual(entry["last_active_at"], 1000.0)
+
+            # Within 15s with unchanged workspace: throttled (no rewrite), title preserved.
+            throttled = dict(payload, lastUserInput="Completely different title")
+            self.assertTrue(
+                session_registry.record_session_context(throttled, data_dir=data, now=1005.0)
+            )
+            entry = session_registry.load_sessions(data)["conv_reg_1"]
+            self.assertEqual(entry["last_active_at"], 1000.0)
+            self.assertEqual(entry["title_hint"], "Hello World")
+
+            # After throttle window: refresh timestamp, never overwrite existing title_hint.
+            self.assertTrue(
+                session_registry.record_session_context(throttled, data_dir=data, now=1020.0)
+            )
+            entry = session_registry.load_sessions(data)["conv_reg_1"]
+            self.assertEqual(entry["last_active_at"], 1020.0)
+            self.assertEqual(entry["title_hint"], "Hello World")
+
+            # Without workspacePaths, workspace_root falls back to cwd.
+            self.assertTrue(
+                session_registry.record_session_context(
+                    {"conversationId": "conv_reg_2", "cwd": str(repo_b)},
+                    data_dir=data,
+                    now=1030.0,
+                )
+            )
+            entry2 = session_registry.load_sessions(data)["conv_reg_2"]
+            self.assertEqual(entry2["workspace_root"], str(repo_b))
+
+            sessions = session_registry.load_sessions(data)
+            jobs_snapshot = [
+                {"job_id": "job_x", "conversation_id": "conv_reg_2", "repo_root": str(repo_a), "created_at": 5.0}
+            ]
+            self.assertEqual(
+                session_registry.resolve_session_workspace("conv_reg_1", sessions, jobs_snapshot),
+                str(repo_a),
+            )
+            self.assertEqual(
+                session_registry.resolve_session_workspace("conv_reg_2", sessions, jobs_snapshot),
+                str(repo_b),
+            )
+            self.assertIsNone(
+                session_registry.resolve_session_workspace("conv_unknown", sessions, jobs_snapshot)
+            )
+
+            # Corrupt sessions.json safely loads as empty.
+            (data / "sessions.json").write_text("{not json", encoding="utf-8")
+            self.assertEqual(session_registry.load_sessions(data), {})
+
+    def test_ui_state_host_conversation_brand_new_scoped_workspace(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo_a = base / "repo_a"
+            repo_b = base / "repo_b"
+            data.mkdir()
+            repo_a.mkdir()
+            repo_b.mkdir()
+
+            self._save_fake_job(data, "job_other_conv", "conv_other", repo_b, 300.0)
+            self.assertTrue(
+                session_registry.record_session_context(
+                    {
+                        "conversationId": "conv_brand_new",
+                        "workspacePaths": [str(repo_a)],
+                        "cwd": str(repo_a),
+                        "lastUserInput": "Implement authoritative binding",
+                    },
+                    data_dir=data,
+                    now=400.0,
+                )
+            )
+
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                state = turnout_mcp._ui_state(host_conversation_id="conv_brand_new")
+                resp = turnout_mcp.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 31,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "turnout_ui_state",
+                            "arguments": {},
+                            "_meta": {
+                                "antigravity.google/conversation_id": "conv_brand_new"
+                            },
+                        },
+                    }
+                )
+
+            for candidate in (state, resp["result"]["structuredContent"]):
+                self.assertEqual(candidate["host_conversation_id"], "conv_brand_new")
+                self.assertEqual(candidate["active_conversation_id"], "conv_brand_new")
+                self.assertEqual(candidate["active_repo_root"], str(repo_a))
+                self.assertIsNone(candidate["selected"])
+                by_id = {e["conversation_id"]: e for e in candidate["conversations"]}
+                self.assertIn("conv_brand_new", by_id)
+                self.assertEqual(by_id["conv_brand_new"]["count"], 0)
+                self.assertEqual(by_id["conv_brand_new"]["workspace_root"], str(repo_a))
+                self.assertEqual(
+                    by_id["conv_brand_new"]["title_hint"],
+                    "Implement authoritative binding",
+                )
+
+    def test_ui_state_workspaces_dedup_case_insensitive(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            data.mkdir()
+
+            self._save_fake_job(data, "job_ws_1", "conv_ws_1", "C:\\Repo\\Alpha", 100.0)  # type: ignore[arg-type]
+            self._save_fake_job(data, "job_ws_2", "conv_ws_2", "c:/repo/alpha/", 200.0)  # type: ignore[arg-type]
+            self._save_fake_job(data, "job_ws_3", "conv_ws_3", "C:/Repo/Beta", 150.0)  # type: ignore[arg-type]
+
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                state = turnout_mcp._ui_state(host_conversation_id="conv_ws_1")
+
+            workspaces = state["workspaces"]
+            self.assertIsInstance(workspaces, list)
+            self.assertEqual(len(workspaces), 2)
+            for item in workspaces:
+                self.assertTrue({"repo_root", "name", "count", "last_at"}.issubset(item.keys()))
+            alpha = next(w for w in workspaces if w["name"].lower() == "alpha")
+            beta = next(w for w in workspaces if w["name"].lower() == "beta")
+            self.assertEqual(alpha["count"], 2)
+            self.assertEqual(beta["count"], 1)
+            self.assertEqual(workspaces[0]["name"].lower(), "alpha")
+            self.assertGreaterEqual(workspaces[0]["last_at"], workspaces[1]["last_at"])
+            self.assertEqual(workspaces[0]["last_at"], 200.0)
+
+    def test_ui_state_host_conversation_titles_from_summaries_db(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            fake_app_data = base / "app_data"
+            data = fake_app_data / "plugin_data" / "agy-turnout"
+            repo = base / "repo"
+            data.mkdir(parents=True)
+            repo.mkdir()
+
+            host_db = fake_app_data / "conversation_summaries.db"
+            conn = sqlite3.connect(str(host_db))
+            try:
+                conn.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)",
+                    ("conv_titled", "  Real Host Title  "),
+                )
+                conn.execute(
+                    "INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)",
+                    ("conv_blank_title", "   "),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            self._save_fake_job(data, "job_titled", "conv_titled", repo, 100.0)
+            self._save_fake_job(data, "job_missing", "conv_missing", repo, 200.0)
+            self._save_fake_job(data, "job_blank", "conv_blank_title", repo, 150.0)
+
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                state = turnout_mcp._ui_state(host_conversation_id="conv_titled")
+
+            by_id = {e["conversation_id"]: e for e in state["conversations"]}
+            self.assertEqual(by_id["conv_titled"]["title"], "Real Host Title")
+            self.assertEqual(by_id["conv_missing"]["title"], "")
+            self.assertEqual(by_id["conv_blank_title"]["title"], "")
+
+            # Non-plugin_data data dirs never derive a host DB path.
+            isolated = base / "isolated"
+            isolated.mkdir()
+            self.assertEqual(
+                session_registry.load_conversation_titles(["conv_titled"], data_dir=isolated),
+                {},
+            )
 
 
 if __name__ == "__main__":

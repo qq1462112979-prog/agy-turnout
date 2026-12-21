@@ -24,6 +24,7 @@ from server.config import (
     normalize_routing,
     resolve_executable,
 )
+from server.session_registry import record_session_context
 
 MANUAL_OVERRIDE_KEYWORDS = ("turnout", "子代理", "opencode", "dsh", "委派", "外包", "subagent", "delegate")
 NEGATION_KEYWORDS = (
@@ -387,6 +388,7 @@ def handle_pre_invocation(
     data_dir: Path | None = None,
     deferred_writes: list[tuple[Path, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
+    record_session_context(payload, data_dir=data_dir)
     cfg, _, _ = load_config(data_dir)
     fp, system_msg = _build_state_fingerprint(cfg)
     state_path = _state_file_path(payload, data_dir)
@@ -1067,6 +1069,7 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
 
 
 def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
+    record_session_context(payload, data_dir=data_dir)
     tool_call = payload.get("toolCall")
     is_run, is_wrapped, run_args, can_overwrite = _extract_turnout_run_call(tool_call)
     is_status = False

@@ -13,6 +13,7 @@ import type {
   TailChunkResponse,
   UiStateResponse,
   ViewMode,
+  WorkspaceSummary,
 } from './types';
 
 export function normalizeRouting(raw: unknown): RoutingConfig {
@@ -107,11 +108,50 @@ function normalizeConversations(raw: unknown): ConversationSummary[] {
     const lastAt =
       typeof obj.last_at === 'number' && Number.isFinite(obj.last_at) ? obj.last_at : 0;
     const repoRoot = typeof obj.repo_root === 'string' ? obj.repo_root : null;
+    const workspaceRoot =
+      typeof obj.workspace_root === 'string' && obj.workspace_root.trim()
+        ? obj.workspace_root
+        : null;
+    const titleHint =
+      typeof obj.title_hint === 'string' && obj.title_hint.trim() ? obj.title_hint : null;
+    const title =
+      typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : null;
     items.push({
       conversation_id: obj.conversation_id,
       count,
       last_at: lastAt,
       repo_root: repoRoot,
+      workspace_root: workspaceRoot,
+      title_hint: titleHint,
+      title,
+    });
+  }
+  return items;
+}
+
+export function normalizeWorkspaces(raw: unknown): WorkspaceSummary[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const items: WorkspaceSummary[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.repo_root !== 'string' || !obj.repo_root.trim()) {
+      continue;
+    }
+    const count = typeof obj.count === 'number' && Number.isFinite(obj.count) ? obj.count : 0;
+    const lastAt =
+      typeof obj.last_at === 'number' && Number.isFinite(obj.last_at) ? obj.last_at : 0;
+    const name =
+      typeof obj.name === 'string' && obj.name.trim() ? obj.name : obj.repo_root;
+    items.push({
+      repo_root: obj.repo_root,
+      name,
+      count,
+      last_at: lastAt,
     });
   }
   return items;
@@ -620,8 +660,19 @@ class TurnoutBridge {
     if (res.active_conversation_id !== undefined && typeof res.active_conversation_id !== 'string') {
       res.active_conversation_id = null;
     }
+    res.host_conversation_id =
+      typeof res.host_conversation_id === 'string' && res.host_conversation_id.trim()
+        ? res.host_conversation_id.trim()
+        : null;
+    res.active_repo_root =
+      typeof res.active_repo_root === 'string' && res.active_repo_root.trim()
+        ? res.active_repo_root
+        : null;
     if (res.conversations !== undefined) {
       res.conversations = normalizeConversations(res.conversations);
+    }
+    if (res.workspaces !== undefined) {
+      res.workspaces = normalizeWorkspaces(res.workspaces);
     }
     return res;
   }
