@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.4.2 已落地 —— 完成调用架构全面升级：零轮询事件唤醒（`turnoutctl await` 配合原生后台任务自动唤醒主控 + `wait_sec` 上限 300s + 批量 `turnout_status`）、Antigravity 生命周期 `hooks.json`（`PreInvocation` 动态状态去重注入 + `PreToolUse` 手动模式确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的隐式工作区 Worktree 基底（多波次自动继承主工作区未提交改动且保留 SHA-256 冲突保护与无损撤回）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级（199 个单元测试与 953.0 KB 单文件离线面板构建全通过）。
+> **当前状态**：v1.4.2 已落地 —— 完成调用架构全面升级：零轮询事件唤醒（`turnoutctl await` 配合原生后台任务自动唤醒主控 + `wait_sec` 上限 300s + 批量 `turnout_status`）、Antigravity 生命周期 `hooks.json`（`PreInvocation` 动态状态去重注入 + `PreToolUse` 手动模式确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的隐式工作区 Worktree 基底（多波次自动继承主工作区未提交改动且保留 SHA-256 冲突保护与无损撤回）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级（202 个单元测试与 953.3 KB 单文件离线面板构建全通过）。
 
 ### 面板预览
 
@@ -99,7 +99,7 @@ agy-turnout/
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   └── ...                    # config / secret_vault / hook_runner / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 14 组 unittest 自动化测试（199 用例）
+├── tests/                     # 14 组 unittest 自动化测试（202 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

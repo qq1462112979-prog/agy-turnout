@@ -62,7 +62,7 @@
 | :--- | :--- | :--- | :---: |
 | **FR-01** | 解耦配置 | 运行期配置外置于 `${PLUGIN_DATA}/config.json`，含模式开关、限制参数与后端列表；所有后端默认 `enabled: false`。 | P0 |
 | **FR-02** | 后端探测 | LLM 工具 `turnout_list` 返回模式、后端启用状态、CLI 可用性与脱敏环境变量存在状态。 | P0 |
-| **FR-03** | 任务派发 | LLM 工具 `turnout_run` 支持 `cwd` 校验、后端选择、`tier`（`cheap`/`strong`）、`mode`（默认 `ro`，写需显式 `rw`）、Worktree 隔离、会话续接与超时控制。 | P0 |
+| **FR-03** | 任务派发 | LLM 工具 `turnout_run` 支持 `cwd` 校验、后端选择、`tier`（`cheap`/`strong`）、`mode`（默认 `ro`，写需显式 `rw`）、Worktree 隔离与会话续接；`timeout_sec` 参数已移除，超时完全由用户在 Settings 配置。 | P0 |
 | **FR-04** | 状态与摘要 | LLM 工具 `turnout_status` 返回状态、精简摘要（默认 <= 1500 字符）、改动文件清单、退出码、路径与提示。 | P0 |
 | **FR-05** | 首期双后端适配器 | v1.0 聚焦 `opencode`（面向 OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）两类适配器；均使用参数数组执行，严禁 `shell=True`。具体参数以本机实测为准。 | P0 |
 | **FR-06** | 派活模式切换 | 支持零 Token 切换 `auto`/`manual` 与 4 档委派意愿；持久化位置锁定为 `${PLUGIN_DATA}/config.json`（不动态改写插件内静态规则文件）。 | P0 |
@@ -73,9 +73,9 @@
 | **FR-11** | 小改动兼容模式 | 文档与技能指引中保留可选说明：极小单文件修改可由主控直接用原生编辑工具落盘，以保留宿主原生轮次撤回。 | P1 |
 | **FR-12** | 清理与自检 | 按保留天数清理过期日志与已完成记录（保留未清理 Worktree 与有效快照）；提供 `turnoutctl doctor`。 | P1 |
 | **FR-13** | 后门自动合入、多后端分流与会话闭环（v1.1） | 支持可选 `apply_policy="auto_apply"`（先拍快照再合入，冲突降级审阅）、按 `routing.{cheap,strong,ro}` 多后端分流、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 递归守卫以及 `session_id` 显式透出与跨后端/未合入工作树保护。 | P1 |
-| **FR-14** | 统一任务路由表与双时钟活动看门狗（v1.2） | 将设置解耦为「连接层（启停/选项/密钥/单一兜底模型）」与「任务路由表（`cheap`/`strong`/`ro` 原子绑定 `(backend, model)`，`ro` 默认 `follow_cheap`，目标不可用时自动降级并附带 `warning`）」；新增双时钟活动看门狗（`idle_timeout_sec=90s` 静音防卡死 + `default_timeout_sec=300s` 总时长上限 + 实时步数遥测）及超时/停止工作树改动的人工审阅抢救（严禁自动合入）。 | P1 |
+| **FR-14** | 统一任务路由表与双时钟活动看门狗（v1.2） | 将设置解耦为「连接层（启停/选项/密钥/单一兜底模型）」与「任务路由表（`cheap`/`strong`/`ro` 原子绑定 `(backend, model)`，`ro` 默认 `follow_cheap`，目标不可用时自动降级并附带 `warning`）」；新增双时钟活动看门狗（`idle_timeout_sec=90s` 静音防卡死 + `default_timeout_sec=300s` 总时长上限 + 实时步数遥测）及超时/停止工作树改动的人工审阅抢救（严禁自动合入）。超时策略为**用户所有**：`default_timeout_sec` 支持 `0`（关闭总时长硬杀，仅保留静默看门狗，建议配合 `idle_timeout_sec` 或步数上限以防死循环）或 `30–3600` 秒；面板快捷预设含「不限(0)」/300s/900s/1800s/3600s；`turnout_run` 不再接受 `timeout_sec`。 | P1 |
 | **FR-15** | 对话/项目作用域隔离、无头交接提效与并发派发（v1.3） | 任务落盘 `conversation_id` 与 `repo_root`（支持 MCP `_meta.conversationId` 透传、续接自动继承与面板「当前对话 / 当前项目 / 全部」切换及联动统计）；新会话默认注入 ~80-token 无头工人前置声明（可配置防 `AGENTS.md` 误伤子代理）；DSH 暴露 `danger-full-access` 选项解决 Windows Worktree `Win32 Error 5` ACL 限制；MCP 服务端升级为线程池（`max_workers=16`）并发派发长耗时 `turnout_run`、`turnout_ui_models` 及 `wait_sec>0` 的 `turnout_status`（其余工具在主循环线性执行，配置/任务/快照写入受跨进程文件锁保护）。 | P1 |
-| **FR-16** | 调用架构升级：零轮询唤醒、Hooks 硬门禁、隐式 Worktree 基底与结构化 Brief（v1.4） | 新增 `turnoutctl await` 配合原生 `run_command` 后台自动唤醒主控（及 `wait_sec` 上限提至 300s、批量 `turnout_status`）；新增插件根 `hooks.json` + `server/hook_runner.py` 实现 `PreInvocation` 动态状态去重注入与 `PreToolUse` 手动模式弹窗门禁 / `conversation_id` 自动补全；默认 `worktree_base="workspace"` 通过临时 `GIT_INDEX_FILE` 生成隐式基底提交（零 LLM 依赖、零分支/Stash 污染）使多波次自动继承未提交改动并保留原始字节 SHA-256 冲突校验与无损回滚；`turnout_run` 新增可选 `task_type`/`files`/`context`/`verify` 由服务端自动装配 Surgical Brief，并固化与主控/原生 `research` 正交无冲突的优先级规则。 | P1 |
+| **FR-16** | 调用架构升级：零轮询唤醒、Hooks 硬门禁、隐式 Worktree 基底与结构化 Brief（v1.4） | 新增 `turnoutctl await` 配合原生 `run_command` 后台自动唤醒主控（及 `wait_sec` 上限提至 300s、批量 `turnout_status`），并提供 `--brief` 精简输出以保持并行批量场景下主控上下文精简；新增插件根 `hooks.json` + `server/hook_runner.py` 实现 `PreInvocation` 动态状态去重注入与 `PreToolUse` 手动模式弹窗门禁 / `conversation_id` 自动补全；默认 `worktree_base="workspace"` 通过临时 `GIT_INDEX_FILE` 生成隐式基底提交（零 LLM 依赖、零分支/Stash 污染）使多波次自动继承未提交改动并保留原始字节 SHA-256 冲突校验与无损回滚；`turnout_run` 新增可选 `task_type`/`files`/`context`/`verify` 由服务端自动装配 Surgical Brief，并固化与主控/原生 `research` 正交无冲突的优先级规则；新增 `turnoutctl limits --hard <0|30-3600>` 管理用户所有的执行超时策略。 | P1 |
 | **FR-17** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及并排 Diff 对比。 | P2 |
 
 ---

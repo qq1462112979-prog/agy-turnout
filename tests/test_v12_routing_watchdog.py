@@ -185,14 +185,14 @@ class TestV12RoutingAndWatchdog(unittest.TestCase):
                 },
             )
 
-            for bad in (
-                {"idle_timeout_sec": 5},
-                {"default_timeout_sec": 10},
-                {"unknown_limit": 1},
+            for bad, expected_code in (
+                ({"idle_timeout_sec": 5}, "INVALID_ARGUMENT"),
+                ({"default_timeout_sec": 10}, "CONFIG_INVALID"),
+                ({"unknown_limit": 1}, "INVALID_ARGUMENT"),
             ):
                 with self.assertRaises(TurnoutError) as exc:
                     config.save_backend_settings(limits=bad, data_dir=data)
-                self.assertEqual(exc.exception.code, "INVALID_ARGUMENT")
+                self.assertEqual(exc.exception.code, expected_code)
 
             # Verify turnout_mcp.handle_tool_call("turnout_run") passes timeout_sec=None when omitted
             with mock.patch("server.turnout_mcp.start_job", return_value={
@@ -235,6 +235,57 @@ class TestV12RoutingAndWatchdog(unittest.TestCase):
             stored = jobs.load_job(res["job_id"], data_dir=data)
             self.assertEqual(stored["timeout_sec"], 420)
             self.assertEqual(stored["idle_timeout_sec"], 60)
+
+            # User-owned timeout policy: 0 (unlimited hard duration) and 30..3600 are valid.
+            for good in (0, 3600):
+                saved_timeout = config.save_backend_settings(
+                    limits={"default_timeout_sec": good}, data_dir=data
+                )
+                self.assertEqual(saved_timeout["limits"]["default_timeout_sec"], good)
+                loaded_timeout, _, _ = config.load_config(data)
+                self.assertEqual(loaded_timeout["limits"]["default_timeout_sec"], good)
+                self.assertEqual(
+                    config.list_summary(data_dir=data)["limits"]["default_timeout_sec"], good
+                )
+            for bad_timeout in (-1, 29, 3601):
+                with self.assertRaises(TurnoutError) as exc_timeout:
+                    config.save_backend_settings(
+                        limits={"default_timeout_sec": bad_timeout}, data_dir=data
+                    )
+                self.assertEqual(exc_timeout.exception.code, "CONFIG_INVALID")
+
+    def test_start_job_with_zero_hard_timeout_completes_normally(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            work = Path(tmp) / "work"
+            work.mkdir()
+
+            plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", "print('ok')"],
+                resolved_command=sys.executable,
+            )
+            with _recursion_depth_unset():
+                with mock.patch("server.jobs.build_command", return_value=plan):
+                    with mock.patch(
+                        "server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})
+                    ):
+                        res = jobs.start_job(
+                            str(work),
+                            "unlimited hard duration",
+                            mode="ro",
+                            timeout_sec=0,
+                            idle_timeout_sec=1,
+                            wait_sec=5,
+                            data_dir=data,
+                        )
+            self.assertEqual(res["status"], "completed")
+            self.assertIsNone(res["timeout_reason"])
+            stored = jobs.load_job(res["job_id"], data_dir=data)
+            self.assertEqual(stored["timeout_sec"], 0)
 
     def test_dual_clock_idle_timeout_vs_active_output(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

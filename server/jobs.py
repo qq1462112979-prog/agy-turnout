@@ -66,7 +66,7 @@ _ORIG_CREATE_WORKTREE = create_worktree
 
 TERMINAL_STATUSES = frozenset({"completed", "applied", "reverted", "failed", "timed_out", "stopped", "discarded"})
 _AWAIT_WATCHDOG_BUFFER_SEC = 15
-_MAX_AWAIT_TIMEOUT_SEC = 1800 + _AWAIT_WATCHDOG_BUFFER_SEC
+_MAX_AWAIT_TIMEOUT_SEC = 3660
 _DEFAULT_ORPHAN_GRACE_SEC = 15.0
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
@@ -566,7 +566,10 @@ def start_job(
 
     if timeout_sec is None:
         timeout_sec = int(limits.get("default_timeout_sec", 300))
-    timeout_sec = max(1, min(int(timeout_sec), 1800))
+    if int(timeout_sec) <= 0:
+        timeout_sec = 0
+    else:
+        timeout_sec = max(1, min(int(timeout_sec), 3600))
     if idle_timeout_sec is None:
         idle_timeout_sec = int(limits.get("idle_timeout_sec", 90))
     if int(idle_timeout_sec) <= 0:
@@ -910,7 +913,7 @@ def start_job(
                     exit_code = rc
                     break
                 now_mono = time.monotonic()
-                if (now_mono - start_mono) >= timeout_sec:
+                if timeout_sec > 0 and (now_mono - start_mono) >= timeout_sec:
                     timed_out = True
                     timeout_reason = "hard"
                     terminate_process_tree(proc)
@@ -918,7 +921,10 @@ def start_job(
                     break
                 if idle_timeout_sec > 0:
                     if in_llm_step[0]:
-                        effective_idle = min(timeout_sec, max(idle_timeout_sec * 2, 150))
+                        relaxed_idle = max(idle_timeout_sec * 2, 150)
+                        effective_idle = (
+                            min(timeout_sec, relaxed_idle) if timeout_sec > 0 else relaxed_idle
+                        )
                     else:
                         effective_idle = idle_timeout_sec
                     if (now_mono - last_activity_mono[0]) >= effective_idle:
@@ -1235,10 +1241,16 @@ def _resolve_await_timeout(
     job_timeouts: list[int] = []
     for job in initial_jobs.values():
         raw = job.get("timeout_sec")
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            if int(raw) <= 0:
+                return 3600
             job_timeouts.append(int(raw))
         else:
+            if default_hard <= 0:
+                return 3600
             job_timeouts.append(default_hard)
+    if not job_timeouts and default_hard <= 0:
+        return 3600
     base_timeout = max(job_timeouts) if job_timeouts else default_hard
     return max(_AWAIT_WATCHDOG_BUFFER_SEC, min(base_timeout + _AWAIT_WATCHDOG_BUFFER_SEC, _MAX_AWAIT_TIMEOUT_SEC))
 

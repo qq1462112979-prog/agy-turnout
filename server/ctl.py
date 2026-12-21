@@ -149,6 +149,29 @@ def _cmd_await(args: argparse.Namespace) -> int:
         return exit_code
     for j in res.get("jobs") or []:
         changed = j.get("changed_files") or []
+        status = j.get("status")
+        brief = bool(getattr(args, "brief", False))
+        healthy = (
+            status in _SUCCESS_JOB_STATUSES
+            and not j.get("error")
+            and not j.get("warning")
+            and not j.get("partial_changes")
+        )
+        if brief and healthy:
+            duration_ms = j.get("duration_ms") or 0
+            try:
+                dur_s = max(0.0, float(duration_ms) / 1000.0)
+            except (TypeError, ValueError):
+                dur_s = 0.0
+            line = (
+                f"job={j.get('job_id')} status={status} backend={j.get('backend')} "
+                f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
+                f"changed={len(changed)} dur={dur_s:.1f}s"
+            )
+            print(line)
+            if changed:
+                print(f"files={','.join(str(x) for x in changed)}")
+            continue
         print(
             f"job={j.get('job_id')} status={j.get('status')} backend={j.get('backend')} "
             f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
@@ -166,7 +189,6 @@ def _cmd_await(args: argparse.Namespace) -> int:
                 print(f"error: {err}")
         if j.get("summary"):
             print(str(j["summary"]))
-        status = j.get("status")
         warning = j.get("warning")
         if status in ("failed", "timed_out", "stopped") or warning:
             err = j.get("error")
@@ -269,6 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="最大等待秒数（默认自动对齐 max(job.timeout_sec)+15s，避免早于看门狗超时）",
     )
     p_await.add_argument("--tail", type=int, default=1500, help="摘要截取字符数（默认 1500）")
+    p_await.add_argument("--brief", action="store_true", help="健康完成任务仅输出紧凑单行摘要")
     p_await.add_argument("--json", action="store_true")
 
     p_models = sub.add_parser("models", help="列出指定后端可用模型")
@@ -298,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_c_route.add_argument("model", nargs="?", default="", help="可选固定模型 ID")
     p_c_to = cfg_sub.add_parser("set-timeouts", help="设置静音超时、总时长上限与最大步数")
     p_c_to.add_argument("--idle", type=int, default=None, help="静音无输出超时秒数（0 或 15-600）")
-    p_c_to.add_argument("--hard", type=int, default=None, help="单任务总时长上限秒数（30-1800）")
+    p_c_to.add_argument("--hard", type=int, default=None, help="单任务总时长上限秒数（0=不限总时长或30-3600）")
     p_c_to.add_argument("--max-steps", type=int, default=None, help="单任务最大步数上限（0 表示不限，0-200）")
     p_c_to.add_argument("--preamble", choices=("on", "off"), default=None, help="开启或关闭无头工人前置声明")
     p_c_to.add_argument(
@@ -404,7 +427,8 @@ def main(argv: list[str] | None = None) -> int:
             if action == "set-timeouts":
                 if args.idle is not None and args.idle != 0 and not (15 <= args.idle <= 600):
                     raise TurnoutError("INVALID_ARGUMENT", "--idle 必须为 0 或 15-600。")
-                _require_range("--hard", args.hard, 30, 1800)
+                if args.hard is not None and args.hard != 0 and not (30 <= args.hard <= 3600):
+                    raise TurnoutError("INVALID_ARGUMENT", "--hard 必须为 0 或 30-3600。")
                 _require_range("--max-steps", args.max_steps, 0, 200)
                 lim: dict[str, Any] = {}
                 if args.idle is not None:

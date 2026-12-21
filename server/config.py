@@ -327,7 +327,16 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     limits["idle_timeout_sec"] = idle
 
     hard = _coerce_int(limits.get("default_timeout_sec"))
-    if hard is None or not (30 <= hard <= 1800):
+    raw_limits = raw.get("limits") if isinstance(raw.get("limits"), dict) else {}
+    if "default_timeout_sec" in raw_limits and (
+        hard is None or not (hard == 0 or 30 <= hard <= 3600)
+    ):
+        raise TurnoutError(
+            "CONFIG_INVALID",
+            "config.json 中 limits.default_timeout_sec 必须为 0 或 30..3600。",
+            {"path": str(path)},
+        )
+    if hard is None or not (hard == 0 or 30 <= hard <= 3600):
         hard = DEFAULT_HARD_TIMEOUT_SEC
     limits["default_timeout_sec"] = hard
 
@@ -558,9 +567,9 @@ def _save_backend_settings_locked(
         if "default_timeout_sec" in limits:
             val = limits["default_timeout_sec"]
             if isinstance(val, bool) or not isinstance(val, int):
-                raise TurnoutError("INVALID_ARGUMENT", "default_timeout_sec 必须为整数。")
-            if not (30 <= val <= 1800):
-                raise TurnoutError("INVALID_ARGUMENT", "default_timeout_sec 必须为 30..1800。")
+                raise TurnoutError("CONFIG_INVALID", "default_timeout_sec 必须为整数。")
+            if val != 0 and not (30 <= val <= 3600):
+                raise TurnoutError("CONFIG_INVALID", "default_timeout_sec 必须为 0 或 30..3600。")
             cur_limits["default_timeout_sec"] = val
         if "max_steps" in limits:
             val = limits["max_steps"]

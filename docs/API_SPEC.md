@@ -105,9 +105,9 @@
 | `use_worktree` | boolean | 否 | `true`（仅 `rw` 时生效） | `mode="rw"` 时默认开启隔离 Git Worktree（`limits.worktree_base="workspace"` 时基于主工作区临时隐式提交，多波次自动可见未提交改动）。 |
 | `session_id` | string \| null | 否 | `null` | 多轮续接的外部 CLI 会话 ID。 |
 | `conversation_id` | string \| null | 否 | `null` | 宿主对话 ID（缺省时由 `PreToolUse` Hook 自动 `overwrite` 注入或提取 MCP `params._meta.conversationId`；续接会话自动继承）。 |
-| `timeout_sec` | integer | 否 | `300` | 超时秒数（`10..1800`）。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..300`；并行批量派发建议 `0` 并配合 `turnoutctl await` 后台自动唤醒）。 |
 
+- **超时策略（用户所有）**：`turnout_run` **不接受 `timeout_sec` 参数**；执行超时完全由用户在 Settings / `config.json` 中配置的 `limits.default_timeout_sec`（`0` = 关闭总时长硬杀/不限，或 `30–3600` 秒）与 `limits.idle_timeout_sec`（静默卡死看门狗）决定。
 - **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`has_full_prompt`、`current_activity`、`recent_activities`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`（结算时附 `output_tps = (output_tokens + reasoning_tokens) / (duration_ms / 1000)`）、`changed_files`、`summary`（运行中为空、完成后按边界保留头尾截断）、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`；选中任务详情（`include_details=True`）额外返回 `prompt`、`assembled_prompt`、`prompt_files`、`prompt_context`、`prompt_verify`。
 - **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`usage`（含 `tps`）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`；出现 `failed`/`timed_out`/`stopped`/`warning` 时附 `report_required:` 提示强制要求向用户说明成因与处置）。
 - **会话续接与嵌套防护（v1.1）**：
@@ -151,7 +151,7 @@
 
 ```bash
 turnoutctl list [-c <conv_id>] [--limit <n>] [--json]  # 列出最近任务与状态（支持按 conversation_id 过滤，显示 conv=# 短标识）
-turnoutctl await <job_id...> [--any] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待任务完成并输出汇总（默认对齐 max(job.timeout_sec)+15s，含失联孤儿进程自愈，配合 run_command 后台自动唤醒主控，超时退出码 124）
+turnoutctl await <job_id...> [--any] [--brief] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待任务完成并输出汇总（默认对齐 max(job 硬超时)+15s，含失联孤儿进程自愈，配合 run_command 后台自动唤醒主控，超时退出码 124；--brief 精简输出以节省主控上下文，并行批量推荐）
 turnoutctl watch <job_id>                # 实时跟踪任务日志（Ctrl+C 不杀后台任务）
 turnoutctl diff <job_id> [--json]        # 查看隔离副本相对主项目的完整改动差异
 turnoutctl stop <job_id>                 # 立即终止运行中的任务进程组
@@ -168,7 +168,8 @@ turnoutctl config set-model <backend> <cheap|strong> <model_id>
 turnoutctl config enable <backend> <true|false>
 turnoutctl config set-mode <backend> <key> <value>
 turnoutctl config set-routing <cheap|strong|ro> <backend|auto|follow_cheap> [model] # 设置任务路由后端与可选模型
-turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] [--worktree-base workspace|head] # 设置静音/总时长超时、步数上限、无头前置声明与 Worktree 基底模式
+turnoutctl limits [--idle <sec>] [--hard <0|30-3600>] [--max-steps <n>] [--preamble on|off] [--worktree-base workspace|head] # 设置用户所有的执行超时与限额（--hard 0 = 不限/关闭总时长硬杀，或 30-3600 秒）
+turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] [--worktree-base workspace|head] # 同上（兼容别名；--hard 同样支持 0 或 30-3600）
 turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
 turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
@@ -313,7 +314,7 @@ running --(stop)--> stopped --(discard)--> discarded
 | `LOCK_TIMEOUT` | 等待跨进程文件锁（配置/密钥/任务/快照/Hook 状态）超时，`server/file_lock.py` 抛出并附 `lock_path`/`resource`/`timeout_sec`。 |
 | `ADAPTER_ERROR` | 适配器参数构造失败或外部 CLI 不兼容。 |
 | `RECURSION_LIMIT` | 检测到 `AGY_TURNOUT_DEPTH` 达到 `limits.max_recursion_depth` 上限，拦截嵌套递归委派。 |
-| `TIMEOUT` | 任务超过 `timeout_sec` 被强杀回收。 |
+| `TIMEOUT` | 任务超过用户配置的 `limits.default_timeout_sec` 总时长硬上限（`0` 时不会触发）或静默看门狗被强杀回收。 |
 | `ORPHANED_JOB` | 监控进程失联且子进程已退出，`await_jobs` 经过宽限期二次核验后自动落盘标记失联失败并唤醒主控。 |
 
 ## 9. 开源适配器扩展开发指南（Adapter Authoring Guide）

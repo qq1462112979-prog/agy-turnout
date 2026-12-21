@@ -40,7 +40,7 @@ export interface SettingsDrawerProps {
 }
 
 const IDLE_TIMEOUT_PRESETS: readonly number[] = [60, 90, 180];
-const HARD_TIMEOUT_PRESETS: readonly number[] = [300, 600, 900];
+const HARD_TIMEOUT_PRESETS: readonly number[] = [0, 300, 900, 1800, 3600];
 
 function normalizeRouteTarget(raw: unknown, fallbackBackend: string): RouteTarget {
   if (raw && typeof raw === 'object') {
@@ -948,12 +948,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const commitHardTimeout = async (raw: string) => {
     const parsed = parseTimeoutInteger(raw);
     if (parsed === null) {
-      setHardTimeoutError('总时长上限需为非负整数秒数');
+      setHardTimeoutError('总时长上限需为 0 或 30–3600 的整数');
       setHardTimeoutDraft(String(persistedHardTimeout));
       return;
     }
-    if (parsed < 30 || parsed > 1800) {
-      setHardTimeoutError('总时长上限需为 30–1800 的整数');
+    if (parsed !== 0 && (parsed < 30 || parsed > 3600)) {
+      setHardTimeoutError('总时长上限需为 0 或 30–3600 的整数');
       setHardTimeoutDraft(String(persistedHardTimeout));
       return;
     }
@@ -1798,7 +1798,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-xs font-medium text-ink-primary">总时长上限</div>
-                  <div className="text-[10px] text-ink-subtle truncate">单任务最长运行上限</div>
+                  <div className="text-[10px] text-ink-subtle truncate">单任务最长运行上限（0=不限）</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   {HARD_TIMEOUT_PRESETS.map((sec) => {
@@ -1809,11 +1809,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                         type="button"
                         disabled={saving}
                         onClick={() => void applyHardTimeoutPreset(sec)}
+                        title={sec === 0 ? '0 = 不限（仅静默看门狗）' : `${sec} 秒`}
                         className={`${
                           active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
                         } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
                       >
-                        {sec}s
+                        {sec === 0 ? '不限' : `${sec}s`}
                       </button>
                     );
                   })}
@@ -1839,6 +1840,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   </div>
                   <span className="text-[10px] font-mono text-ink-subtle">s</span>
                 </div>
+              </div>
+              <div className="mt-1.5 text-[10px] text-ink-subtle leading-relaxed">
+                0 = 关闭总时长硬杀（仅保留静默卡死看门狗，建议开启静默超时或配合步数上限防死循环）
               </div>
               {hardTimeoutError ? (
                 <div

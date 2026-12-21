@@ -390,9 +390,7 @@ class TestV14Invocation(unittest.TestCase):
                 with patch("server.turnout_mcp.start_job") as mocked_start:
                     for bad_args in (
                         {"cwd": str(work), "prompt": "x", "use_worktree": "false"},
-                        {"cwd": str(work), "prompt": "x", "timeout_sec": "abc"},
                         {"cwd": str(work), "prompt": "x", "wait_sec": "abc"},
-                        {"cwd": str(work), "prompt": "x", "timeout_sec": 5},
                         {"cwd": str(work), "prompt": "x", "wait_sec": 301},
                     ):
                         resp_bad = turnout_mcp.handle_tool_call("turnout_run", bad_args)
@@ -403,6 +401,37 @@ class TestV14Invocation(unittest.TestCase):
                             bad_args,
                         )
                 mocked_start.assert_not_called()
+
+                turnout_run_tool = next(
+                    t for t in turnout_mcp.TOOLS if t["name"] == "turnout_run"
+                )
+                self.assertNotIn(
+                    "timeout_sec", turnout_run_tool["inputSchema"]["properties"]
+                )
+
+                dummy_job = {
+                    "job_id": "job_inject_timeout",
+                    "status": "completed",
+                    "backend": "dsh",
+                    "mode": "ro",
+                    "changed_files": [],
+                    "exit_code": 0,
+                    "duration_ms": 5,
+                    "auto_applied": False,
+                    "summary": "done",
+                }
+                with patch(
+                    "server.turnout_mcp.start_job", return_value=dummy_job
+                ) as mocked_start_inject:
+                    resp_inject = turnout_mcp.handle_tool_call(
+                        "turnout_run",
+                        {"cwd": str(work), "prompt": "x", "timeout_sec": 60},
+                    )
+                    self.assertFalse(resp_inject["isError"])
+                    mocked_start_inject.assert_called_once()
+                    self.assertIsNone(
+                        mocked_start_inject.call_args.kwargs.get("timeout_sec")
+                    )
 
                 resp_bad_status = turnout_mcp.handle_tool_call(
                     "turnout_status", {"job_id": "job_any_ok", "wait_sec": "abc"}
@@ -533,6 +562,77 @@ class TestV14Invocation(unittest.TestCase):
             )
             self.assertTrue(res_mon["timed_out"])
             self.assertEqual(res_mon["jobs"][0]["status"], "running")
+
+    def test_await_jobs_unlimited_timeout_resolves_to_3600(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+
+            self._save_fake_job(data, "job_unlimited_hard", status="completed", timeout_sec=0)
+            res_job_zero = jobs.await_jobs(
+                ["job_unlimited_hard"], timeout_sec=None, data_dir=data
+            )
+            self.assertEqual(res_job_zero["effective_timeout_sec"], 3600)
+
+            config.save_backend_settings(limits={"default_timeout_sec": 0}, data_dir=data)
+            self._save_fake_job(data, "job_config_unlimited", status="completed")
+            res_cfg_zero = jobs.await_jobs(
+                ["job_config_unlimited"], timeout_sec=None, data_dir=data
+            )
+            self.assertEqual(res_cfg_zero["effective_timeout_sec"], 3600)
+
+    def test_ctl_await_brief_compacts_completed_but_keeps_failed_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            self._save_fake_job(
+                data,
+                "job_brief_ok",
+                status="completed",
+                summary="VERBOSE_SUMMARY_SENTINEL completed prose",
+            )
+            self._save_fake_job(
+                data,
+                "job_brief_applied",
+                status="applied",
+                summary="VERBOSE_APPLIED_SENTINEL applied prose",
+            )
+            self._save_fake_job(
+                data,
+                "job_brief_fail",
+                status="failed",
+                exit_code=1,
+                error={"code": "ADAPTER_ERROR", "message": "boom details"},
+            )
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                buf_ok = io.StringIO()
+                with contextlib.redirect_stdout(buf_ok):
+                    rc_ok = ctl.main(["await", "job_brief_ok", "--timeout", "1", "--brief"])
+                self.assertEqual(rc_ok, 0)
+                out_ok = buf_ok.getvalue()
+                self.assertIn("job=job_brief_ok", out_ok)
+                self.assertNotIn("VERBOSE_SUMMARY_SENTINEL", out_ok)
+                self.assertNotIn("report_required", out_ok)
+
+                buf_applied = io.StringIO()
+                with contextlib.redirect_stdout(buf_applied):
+                    rc_applied = ctl.main(
+                        ["await", "job_brief_applied", "--timeout", "1", "--brief"]
+                    )
+                self.assertEqual(rc_applied, 0)
+                out_applied = buf_applied.getvalue()
+                self.assertIn("job=job_brief_applied", out_applied)
+                self.assertNotIn("VERBOSE_APPLIED_SENTINEL", out_applied)
+
+                buf_fail = io.StringIO()
+                with contextlib.redirect_stdout(buf_fail):
+                    rc_fail = ctl.main(["await", "job_brief_fail", "--timeout", "1", "--brief"])
+                self.assertEqual(rc_fail, 1)
+                out_fail = buf_fail.getvalue()
+                self.assertIn("job=job_brief_fail", out_fail)
+                self.assertIn("ADAPTER_ERROR", out_fail)
+                self.assertIn("boom details", out_fail)
+                self.assertIn("report_required", out_fail)
 
     def test_orphan_reconcile_alive_monitor_20s_within_grace_not_orphaned(self) -> None:
         import subprocess

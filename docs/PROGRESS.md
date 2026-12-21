@@ -4,11 +4,11 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.2 全仓审查 3 波次（Wave A `6157e9f`、Wave B `1f49969`、Wave C）已全部修复通过（**199/199 单测 + `ui/panel.html` 953.0 KB 构建全过**，前端 `opencode|dsh` 零残留）：Wave C 完成前端 `api.ts` 24 并发信号量/30s 超时/禁 iframe 静默 Mock 与 `structuredContent` 强校验、`App.tsx` 日志/状态单调序号竞态修复与会话作用域同步、`SettingsDrawer` 彻底清除硬编码后端 Schema 并实现密钥草稿清理/路由草稿提交/超时回滚与焦点管理、`OpticalCombobox` Portal 防裁剪、`LogDiffViewer`/`diff.ts`/`format.ts` 窗口化与边界加固、`JobListPanel`/`ConflictDialog`/`InlineJobCard` 无障碍与文案统一，以及 `server/__init__.py`（`1.4.2`）、`bin/turnoutctl.cmd`、CI 3.10+3.12 矩阵与全套白名单文档校准。
+- **当前阶段**：v1.4.2 全仓审查 3 波次（Wave A `6157e9f`、Wave B `1f49969`、Wave C `f4a2933`）及用户独占超时策略收口已全部完成（**202/202 单测 + `ui/panel.html` 953.3 KB 构建全过**）：`turnout_run` MCP Schema 彻底移除 `timeout_sec`（超时 100% 由用户设置 `limits.default_timeout_sec` 控制），支持 `default_timeout_sec = 0`（不限总时长、仅保留静默卡死看门狗）或 `30–3600s`、修复 `timeout_sec=0` 推理期 `effective_idle` 与 `await` 窗口，并新增 `turnoutctl await --brief` 降本回包。
 - **下一步动作**：
-  1. 审阅并提交 Wave C 改动，同步部署至 `%USERPROFILE%\.gemini\config\plugins\agy-turnout` 并按需推送/发布 v1.4.2 Release。
+  1. 重启 Antigravity 生效新 MCP Schema 与面板，开启目标项目全量长流程（并按需推送本地新提交至远端）。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：确认是否提交 Wave C 基线、同步本地插件目录或推送/打标 v1.4.2 Release。
+- **待用户决策**：确认是否将本次超时策略与 `--brief` 提交推送到 `origin/main`（或留待下一版本统一发版）。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -29,7 +29,7 @@
 - [x] PoC-5（跨 Worktree `session_id` 续跑实测）：实测确认 `opencode` 与 `dsh` 均强绑定会话 `cwd`——**跨 Worktree 续跑 100% 报错失败**（`opencode`: `Location not found: ...\wt1`；`dsh`: `session ... was recorded in ...\wt1, not ...\wt2`），而**同目录 `ro → ro` 续跑双后端均 100% 通过**且未命中输入大降（`opencode` `4173→456` **-89.1%**，`dsh` `826→364` **-55.9%**），已固化为 `SKILL.md` 严禁跨 Worktree 传 `session_id` 铁律
 - [x] v1.4.2 硬门禁、适配层解耦、可观测性与竞态根治：`PreToolUse` 原生门禁实盘 PoC 验证通过、流事件/日志时间线全下沉适配层、实时计时器/TPS/完整提示词/结构化执行过程、跨进程 `ORPHANED_JOB` 120s 宽限+终态回收、清除核心层 `default="opencode"`、L1/L2/L3 异常分级与甜点粒度、`AGENTS.md` 瘦身（139/139 单测 + `ui/panel.html` 935.4 KB 全过）
 - [x] v1.4.2 全仓深度审查 3 波次收口（Wave A `6157e9f` 安全边界 + Wave B `1f49969` 跨进程锁与快照事务 + Wave C 前端健壮性/彻底解耦/CI 3.10+3.12 与全套文档校准；199/199 单测 + `ui/panel.html` 953.0 KB 全过）
-- [x] 自动化测试矩阵（`tests/` 共 199 个测试全部通过，覆盖跨进程文件锁与抗共享冲突读、Windows Node `.cmd` shim 解包与注入防护、原生工具 `PreToolUse` 门禁、`ORPHANED_JOB` 存活监控宽限与终态回收、动态默认后端模型探测、`StreamSignal` 与 `parse_log_events`、完整提示词与 TPS、相位感知看门狗、Hook 锁与单端读门禁、Worktree/快照事务回滚与 `pre_sha256` 校验、适配器 `ro` 硬防写、密钥库黑名单与防覆写、MCP/CLI 畸形请求与布尔校验、版本/配置示例一致性与 Token 预算）
+- [x] 自动化测试矩阵（`tests/` 共 202 个测试全部通过，覆盖用户独占超时策略/`default_timeout_sec=0` 不限总时长/`await --brief`、跨进程文件锁与抗共享冲突读、Windows Node `.cmd` shim 解包与注入防护、原生工具 `PreToolUse` 门禁、`ORPHANED_JOB` 存活监控宽限与终态回收、动态默认后端模型探测、`StreamSignal` 与 `parse_log_events`、完整提示词与 TPS、相位感知看门狗、Hook 锁与单端读门禁、Worktree/快照事务回滚与 `pre_sha256` 校验、适配器 `ro` 硬防写、密钥库黑名单与防覆写、MCP/CLI 畸形请求与布尔校验、版本/配置示例一致性与 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -70,7 +70,8 @@
 | 跨 Worktree `session_id` 路径强绑定 | `opencode`（`Location not found`）与 `dsh`（`recorded in wt1, not wt2`）均将会话硬绑定至创建时的 `cwd`；跨 Worktree 或 `ro → rw` 传 `session_id` 在 1.5–1.9s 内直接报错 | `session_id` 仅允许同后端、同 `cwd`（如连续 `ro → ro` 追问且 `steps <= 12`）复用，严禁跨 `ro → rw` 或跨 Worktree 传递 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
-- `2026-12-21`：完成全仓审查 Wave C 前端健壮性/解耦与发版校准（199/199 单测 + `ui/panel.html` 953.0 KB 全过）：`api.ts` 24 并发限流/30s 超时/禁 iframe 静默 Mock、`App.tsx` 轮询/日志单调序号防竞态、`SettingsDrawer` 彻底去除后端硬编码与密钥草稿清理/草稿提交/超时回滚、`OpticalCombobox` Portal 防裁剪、`LogDiffViewer`/`diff.ts`/`format.ts` 与键盘无障碍全面加固；同步 `server/__init__.py`、`bin/turnoutctl.cmd`、CI 3.10+3.12 矩阵及白名单文档。
+- `2026-12-21`：落地用户独占超时策略与 `await --brief` 降本优化（202/202 单测 + `ui/panel.html` 953.3 KB 全过）：从 `turnout_run` MCP Schema 彻底移除 `timeout_sec` 防主控缩水用户设置，支持 `default_timeout_sec=0`（仅静默看门狗不限总时长）或 `30–3600s`，并新增 `turnoutctl await --brief` 精简正常任务回包。
+- `2026-12-21`：完成全仓审查 Wave C 前端健壮性/解耦与发版校准（基线 `f4a2933`，199/199 单测 + `ui/panel.html` 953.0 KB 全过，已打标 `v1.4.2`）：`api.ts` 24 并发限流/30s 超时/禁 iframe 静默 Mock、`App.tsx` 轮询/日志单调序号防竞态、`SettingsDrawer` 彻底去除后端硬编码与密钥草稿清理/草稿提交/超时回滚、`OpticalCombobox` Portal 防裁剪、`LogDiffViewer`/`diff.ts`/`format.ts` 与键盘无障碍全面加固；同步 `server/__init__.py`、`bin/turnoutctl.cmd`、CI 3.10+3.12 矩阵及白名单文档。
 - `2026-12-21`：完成全仓审查 Wave B 跨进程锁与事务一致性硬化（基线 `1f49969`，197/197 单测全过）：新建 `server/file_lock.py` 统一接入 `snapshot`/`jobs`/`secret_vault`/`config`，加固 `apply`/`undo` 回滚事务与备份 `pre_sha256` 校验，收敛 `jobs` 外部 `stop`/孤儿回收/僵尸态与时钟回拨保护，修复空 vault 密钥复活及 `ctl await` 非零失败退出码。
 - `2026-12-21`：完成全仓审查 Wave A 安全与核心边界修复（基线 `6157e9f`，166/166 单测全过）：根治 Windows Node `.cmd` shim（`dsh.cmd`）命令注入 P0，加固 `opencode` `ro`/Worktree 删除路径/`secret_vault` 环境变量黑名单/`hook_runner` 单端读与锁合并/`turnout_mcp` 畸形请求与 `force` 布尔解析，并修复 `dsh` `turn_end` 计步与看门狗相位/文案缺陷。
 - `2026-12-21`：完成 v1.4.2 稳定化与降本收口（139/139 单测全过）：实盘验证 `PreToolUse` 原生硬门禁（超行与并发文件锁均实时 `deny`）；提交基线 `b735c4f`；根治 `auto_apply > 15s` 误判 `ORPHANED_JOB` 竞态（120s 存活监控宽限 + 终态回收）；清除核心层 `default="opencode"` 兜底；落地 L1/L2/L3 异常分级与 5–12 步甜点规范，瘦身 `AGENTS.md` 约 46%。

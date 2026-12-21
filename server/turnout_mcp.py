@@ -95,7 +95,6 @@ TOOLS: list[dict[str, Any]] = [
                 "use_worktree": {"type": "boolean", "default": True},
                 "session_id": {"type": ["string", "null"]},
                 "conversation_id": {"type": ["string", "null"]},
-                "timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 300},
                 "wait_sec": {"type": "integer", "minimum": 0, "maximum": 300, "default": 10},
                 "task_type": {"type": "string", "enum": ["edit", "explore", "review", "test"]},
                 "files": {"type": "array", "items": {"type": "string"}},
@@ -576,12 +575,6 @@ def handle_tool_call(
                 default=True,
                 allow_strings=False,
             )
-            timeout_sec = _parse_int(
-                params.get("timeout_sec"),
-                "timeout_sec",
-                minimum=10,
-                maximum=1800,
-            )
             wait_sec = _parse_int(
                 params.get("wait_sec"),
                 "wait_sec",
@@ -608,7 +601,7 @@ def handle_tool_call(
                 use_worktree=use_worktree,
                 session_id=session_id,
                 conversation_id=params.get("conversation_id") or meta_conv,
-                timeout_sec=timeout_sec,
+                timeout_sec=None,
                 wait_sec=int(wait_sec),
                 task_type=task_type,
                 files=files,
