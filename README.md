@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.3.0 已落地 —— 新增按 Antigravity 对话/项目作用域隔离（`conversation_id` + `repo_root`，面板支持「当前对话 / 当前项目 / 全部」切换与联动统计）、80-token 无头工人前置声明（可配置防 `AGENTS.md` 误伤子代理）、DSH `danger-full-access` 预设（解决 Windows Worktree `Win32 Error 5` 沙箱权限限制）以及并发非阻塞 MCP 服务端派发（56/56 单元测试、`tsc` 与 919.9 KB 单文件离线面板构建全通过）。
+> **当前状态**：v1.4.0 已落地 —— 完成调用架构全面升级：零轮询事件唤醒（`turnoutctl await` 配合原生后台任务自动唤醒主控 + `wait_sec` 上限 300s + 批量 `turnout_status`）、Antigravity 生命周期 `hooks.json`（`PreInvocation` 动态状态去重注入 + `PreToolUse` 手动模式确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的隐式工作区 Worktree 基底（多波次自动继承主工作区未提交改动且保留 SHA-256 冲突保护与无损撤回）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级（72/72 单元测试与 921.7 KB 单文件离线面板构建全通过）。
 
 ### 面板预览
 
@@ -61,6 +61,7 @@ agy plugin list --json
 ```bash
 turnoutctl list [-c <conv_id>]           # 列出最近任务与状态（可按对话 ID 过滤）
 turnoutctl status <job_id>               # 查看单任务状态 JSON
+turnoutctl await <job_id...> [--any] [--timeout <sec>] # 零 Token 阻塞等待并汇总结果（配合后台任务自动唤醒）
 turnoutctl watch <job_id>                # 实时跟踪日志（Ctrl+C 不杀任务）
 turnoutctl diff <job_id>                 # 查看 Worktree 改动差异
 turnoutctl stop <job_id>                 # 停止运行中的任务进程组
@@ -71,7 +72,7 @@ turnoutctl mode <auto|manual>            # 切换派活模式
 turnoutctl apply-policy <review|auto_apply> # 切换写任务合入策略（审阅/自动合入）
 turnoutctl view <minimal|monitor>        # 切换显示模式
 turnoutctl config set-routing <cheap|strong|ro> <backend|auto|follow_cheap> [model] # 绑定任务路由后端与模型
-turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] # 配置双时钟超时与无头前置声明
+turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] [--worktree-base workspace|head] # 配置超时、前置声明与 Worktree 基底
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
 turnoutctl doctor                        # 环境自检
 ```
@@ -80,8 +81,8 @@ turnoutctl doctor                        # 环境自检
 
 ```text
 agy-turnout/
-├── plugin.json / mcp_config.json / config.example.json
-├── rules/AGENTS.md            # 极短常驻规则（实测约 103 tokens）
+├── plugin.json / mcp_config.json / hooks.json / config.example.json
+├── rules/AGENTS.md            # 极短常驻规则（正交优先级，实测 <= 120 tokens）
 ├── skills/turnout/SKILL.md    # 按需加载工作流指引（frontmatter 约 35 tokens）
 ├── bin/
 │   ├── turnoutctl             # POSIX 入口
@@ -90,8 +91,8 @@ agy-turnout/
 ├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
-│   └── ...                    # config / secret_vault / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 10 组 unittest 自动化测试（56 用例）
+│   └── ...                    # config / secret_vault / hook_runner / worktree / snapshot / jobs / ctl / turnout_mcp
+├── tests/                     # 13 组 unittest 自动化测试（72 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

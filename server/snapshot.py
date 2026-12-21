@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from server.config import TurnoutError, atomic_write_json, snapshots_dir, validate_job_id
-from server.worktree import get_changed_files, is_file_dirty_in_repo
+from server.worktree import get_changed_files, get_head_commit, is_file_dirty_in_repo, read_blob_at_commit
 
 
 def sha256_file(path: Path) -> str:
@@ -84,6 +84,12 @@ def apply_worktree_changes(
     if not changes:
         return {"applied": [], "snapshot_path": None, "message": "Worktree 无任何待合入改动。"}
 
+    try:
+        head_commit = get_head_commit(repo_root)
+    except TurnoutError:
+        head_commit = ""
+    use_base_blob_check = bool(base_commit and head_commit and base_commit != head_commit)
+
     conflicts: list[str] = []
     oversized: list[str] = []
     for item in changes:
@@ -99,6 +105,16 @@ def apply_worktree_changes(
         if not force:
             if item["op"] == "created" and repo_file.exists():
                 conflicts.append(f"{rel}（主工作区已存在同名文件）")
+            elif use_base_blob_check:
+                expected = read_blob_at_commit(repo_root, base_commit, rel)
+                if expected is None:
+                    if repo_file.exists():
+                        conflicts.append(f"{rel}（主工作区在任务运行期间已被新增）")
+                else:
+                    if not repo_file.exists():
+                        conflicts.append(f"{rel}（主工作区在任务运行期间已被删除）")
+                    elif sha256_file(repo_file) != hashlib.sha256(expected).hexdigest():
+                        conflicts.append(f"{rel}（主工作区在任务运行期间已被修改）")
             elif is_file_dirty_in_repo(repo_root, rel):
                 conflicts.append(f"{rel}（主工作区存在未提交改动）")
 

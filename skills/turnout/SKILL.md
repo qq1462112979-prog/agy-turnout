@@ -3,19 +3,26 @@ name: turnout
 description: Delegate heavy coding or review tasks to local external CLIs with zero-token monitoring and snapshot rollback.
 ---
 
-# agy-turnout Workflow
+# agy-turnout Workflow (v1.4)
 
-1. Run `turnout_list` first to confirm `dispatch_mode`, `delegation_level`, `apply` policy (`review` vs `auto_apply`), default backend, ready backends (`opencode` / `dsh`), and `routing` overrides (`cheap` / `strong` / `ro`).
-2. Always pass `conversation_id` (from host context when available) and `cwd` (repo absolute path) to `turnout_run` so jobs stay scoped to the active conversation. Default to `mode="ro"` and `tier="cheap"`; use `mode="rw"` only for edits (Git Worktree isolation) and `tier="strong"` only per user config.
-3. Cost-aware batching: each external CLI call has ~10k fixed base-fare tokens; skip tiny single-file edits (<30–40 lines) unless batched. Split write tasks into focused units (1–3 files, ~40–300 lines each).
-4. Parallel fan-out: when launching multiple independent tasks, pass `wait_sec=0` so they start immediately in parallel, then wait once before inspecting any results. Never busy-poll `turnout_status`.
-5. Surgical Brief template (high speed, low token cost) — include in `prompt`:
-   - (a) Explicit file allowlist + target line ranges (`Edit ONLY ...`).
-   - (b) Inline interfaces/types/contracts directly in `prompt` to avoid repo scanning.
-   - (c) Explicit negative guardrails. Turnout automatically injects a short Headless Worker Preamble (ignore host doc-sync rules), but still note uncommitted sibling dependencies since Git Worktrees branch from HEAD.
-   - (d) Require a concise <= 10-line summary output.
-6. Read-only exploration: for broad mapping (4+ files), dependency tracing, or log triage delegate via `mode="ro"` and require a compact report (`file path + line range + symbols/findings`, <= 1500 chars); keep pinpoint verification (30–100 lines) in the main session.
-7. Session continuity: fresh sessions by default; reuse `session_id` (returned by `turnout_run`) ONLY for same-task multi-turn `ro` deep dives or post-apply rework on the same backend — never cross-backend, and never while a prior `rw` worktree is still unapplied.
-8. Auto-apply awareness: with `apply=auto_apply`, completed `rw` tasks automatically snapshot and apply to the workspace (`status=applied`, `auto_applied=true`) unless a conflict falls back to `completed` with a warning for panel review; snapshot undo remains available.
-9. Windows DSH tip: if `dsh` under `workspace-write` hits `Win32 Error 5 (SetNamedSecurityInfoW)` while running `pwsh`, switch DSH `permission_mode` to `danger-full-access` in Settings (safe inside an isolated Worktree), or keep DSH file-edit-only and verify in the main session.
-10. On `SUBAGENT_LIMIT_REACHED` (token/quota/rate limit) or repeated timeouts, stop retrying that subagent and fall back to the main session. Leave diff inspection, stop/apply/undo/discard, settings, and mode switches to the zero-token panel or `turnoutctl`; for tiny single-file edits where host chat-turn undo matters, review the worktree diff and apply manually with native tools.
+1. **Dynamic State & Priority Matrix (No Fighting Native Tools)**:
+   - Turnout's `PreInvocation` hook automatically injects `[Turnout State]` when settings change; call `turnout_list` only if no state has been injected yet.
+   - `dispatch=manual`: keep all work in main session or native subagents unless the user explicitly asks to use Turnout (the `PreToolUse` hook enforces confirmation on unrequested manual calls).
+   - `dispatch=auto` (orthogonal cut by cost & scope):
+     - Always keep in main session: architecture, task splitting, <=3-file targeted reads (<=150 lines), <=30-line pinpoint edits, verification commands, and conflict resolution.
+     - `ro` exploration (4+ files / dependency tracing / reviews): when `delegation >= balanced` and ready, prefer `turnout_run(mode="ro")` **instead of** native `research`; fall back to native `research` on `conservative`, `manual`, or failure.
+     - `rw` coding/tests: delegate by `delegation_level` threshold (`conservative`: >120 lines; `balanced`: >40 lines; `aggressive`: >30 lines or parallelizable; `max`: everything except <=20-line tweaks & verify).
+2. **Structured Briefs (Server-Side Template Assembly)**:
+   - Prefer passing `task_type` (`edit` | `explore` | `review` | `test`), `files` (allowlist with line ranges), `prompt` (concise goal), and optional `context` / `verify` on `turnout_run`.
+   - The server automatically attaches the Headless Worker Preamble + task-type output contract; do not waste output tokens repeating boilerplate guardrails.
+   - `conversation_id` is auto-injected by `PreToolUse` when omitted, or pass it explicitly alongside `cwd` (repo absolute path).
+3. **Zero-Polling Event Wakeup**:
+   - **Parallel fan-out (recommended)**: launch N independent `turnout_run` calls with `wait_sec=0`, then execute a single `run_command` calling `turnoutctl await <job_id_1> <job_id_2> ...` (or `python -m server.ctl await ...`) with `WaitMsBeforeAsync=500` and stop calling tools. Antigravity's background-task system wakes the main model automatically with the full summary as soon as jobs finish (pass `--any` to wake on the first completed job).
+   - **Single short/medium task**: you may also pass `wait_sec` (up to `300`) directly on `turnout_run` or `turnout_status(job_ids=[...], wait_sec=...)`. Never busy-poll `turnout_status`.
+4. **Multi-Wave Ephemeral Workspace Worktrees**:
+   - Under default `worktree_base="workspace"`, `mode="rw"` automatically builds a detached ephemeral base commit capturing uncommitted main-workspace edits (via temporary `GIT_INDEX_FILE`, zero branch/stash pollution). Wave 2 sees Wave 1's applied edits without requiring manual `git commit`, diffs stay strictly incremental, and SHA-256 `undo` restores Wave 1's exact state.
+5. **Session Continuity & Fallback**:
+   - Fresh sessions by default; reuse `session_id` only on the same backend and never while a prior `rw` worktree is unapplied.
+   - With `apply=auto_apply`, completed `rw` tasks snapshot and apply automatically (`auto_applied=true`), falling back to `completed` + `warning` on conflict.
+   - On `SUBAGENT_LIMIT_REACHED` or repeated timeouts, stop retrying that backend and fall back to the main session.
+   - Windows DSH tip: if `workspace-write` hits `Win32 Error 5 (SetNamedSecurityInfoW)` running `pwsh`, switch DSH `permission_mode` to `danger-full-access` in Settings (safe inside isolated Worktree) or verify in main session.

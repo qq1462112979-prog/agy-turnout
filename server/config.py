@@ -18,13 +18,23 @@ VALID_VIEW_MODES = ("minimal", "monitor")
 VALID_DELEGATION_LEVELS = ("conservative", "balanced", "aggressive", "max")
 VALID_APPLY_POLICIES = ("review", "auto_apply")
 VALID_ROUTING_SLOTS = ("cheap", "strong", "ro")
+VALID_WORKTREE_BASES = ("workspace", "head")
+DEFAULT_WORKTREE_BASE = "workspace"
+VALID_TASK_TYPES = ("edit", "explore", "review", "test")
+MANUAL_DISPATCH_POLICY = "Manual mode: do NOT auto-delegate; keep tasks in main session or native subagents unless the user explicitly asks to use Turnout."
+TASK_TYPE_OUTPUT_PROTOCOLS: dict[str, str] = {
+    "edit": "Task type: EDIT. Edit ONLY the listed target files. Do not modify unrelated files or run git commit/push. Return <= 10 lines: changed files, key edits, verification result.",
+    "explore": "Task type: EXPLORE (read-only). Do NOT edit any file. Return <= 1200 chars formatted as: file_path:line_range | symbol | finding.",
+    "review": "Task type: REVIEW (read-only). Do NOT edit any file. Return structured findings: [severity] file_path:line | issue | fix.",
+    "test": "Task type: TEST. Add/run targeted tests for the listed scope. Do not run git commit/push. Return <= 10 lines: command run, pass/fail counts, failure root cause if any.",
+}
 RECURSION_DEPTH_ENV = "AGY_TURNOUT_DEPTH"
 DEFAULT_MAX_RECURSION_DEPTH = 1
 DELEGATION_LEVEL_POLICIES: dict[str, str] = {
-    "conservative": "skip tiny <40-line edits (~10k CLI base fare); delegate only bounded read-only exploration (4+ files), docs, or isolated medium edits via tier='cheap'; keep core/multi-file edits in main session; trust user cheap/strong config",
-    "balanced": "skip trivial 1-file <40-line edits; delegate 4+ file codebase reading (mode='ro', return file+lines+symbols), scoped 1-3 file edits (40-300 lines), tests, and reviews via tier='cheap'/'strong' per user config; keep planning & verification in main session",
-    "aggressive": "proactively offload broad code reading/exploration/reviews (mode='ro', return file+lines+symbols) and batch scoped 1-3 file coding/test/doc tasks in parallel via tier='cheap' (routine) or tier='strong' (complex) per user config; skip tiny <30-line edits unless batched; main session coordinates & spot-checks",
-    "max": "Tech Lead mode: offload nearly all codebase reading, log triage, dependency tracing (mode='ro', return file+lines+symbols), coding, tests, and reviews via tier='cheap'/'strong' per user config; reserve main session strictly for architecture, task splitting, spot-check verification, and fallback on failure",
+    "conservative": "Keep <=3-file reads, <=120-line edits, and native research in main session; delegate only isolated >120-line modules/docs/tests via tier='cheap'; trust user cheap/strong config",
+    "balanced": "Keep <=3-file targeted reads and <=30-line pinpoint edits in main session; offload 4+ file read-only exploration (mode='ro', replacing native research) and >40-line scoped 1-3 file edits/tests/reviews via tier='cheap'/'strong' per user config",
+    "aggressive": "Keep <=2-file reads and <=30-line pinpoint edits in main session; proactively offload 4+ file reading/reviews (mode='ro', replacing native research) and batch parallel >30-line coding/test/doc tasks via tier='cheap'/'strong' per user config",
+    "max": "Tech Lead mode: reserve main session for architecture, task splitting, <=20-line pinpoint tweaks, verification, and fallback; offload nearly all 4+ file reading/tracing/reviews (mode='ro', replacing native research) and coding/tests via tier='cheap'/'strong' per user config",
 }
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
@@ -71,6 +81,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_diff_ui_bytes": 262144,
         "max_snapshot_file_bytes": 10485760,
         "max_recursion_depth": DEFAULT_MAX_RECURSION_DEPTH,
+        "worktree_base": DEFAULT_WORKTREE_BASE,
     },
     "backends": {
         "opencode": {
@@ -437,7 +448,7 @@ def save_backend_settings(
     if limits is not None:
         if not isinstance(limits, dict):
             raise TurnoutError("INVALID_ARGUMENT", "limits 必须为对象。")
-        allowed = {"idle_timeout_sec", "default_timeout_sec", "max_steps", "headless_preamble"}
+        allowed = {"idle_timeout_sec", "default_timeout_sec", "max_steps", "headless_preamble", "worktree_base"}
         for key in limits:
             if key not in allowed:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 limits 项：{key}")
@@ -471,6 +482,11 @@ def save_backend_settings(
             if not isinstance(val, bool):
                 raise TurnoutError("INVALID_ARGUMENT", "headless_preamble 必须为布尔值。")
             cur_limits["headless_preamble"] = val
+        if "worktree_base" in limits:
+            val = limits["worktree_base"]
+            if not isinstance(val, str) or val not in VALID_WORKTREE_BASES:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 worktree_base：{val}")
+            cur_limits["worktree_base"] = val
 
     if backend is not None:
         bcfg = backends.get(backend)
@@ -505,6 +521,7 @@ def save_backend_settings(
             "default_timeout_sec": int(cfg.get("limits", {}).get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
             "max_steps": int(cfg.get("limits", {}).get("max_steps", DEFAULT_MAX_STEPS)),
             "headless_preamble": bool(cfg.get("limits", {}).get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE)),
+            "worktree_base": str(cfg.get("limits", {}).get("worktree_base", DEFAULT_WORKTREE_BASE)),
         },
         "backends": probe_backends(cfg, data_dir=data_dir),
         "secrets": secret_status(data_dir=data_dir),
@@ -637,10 +654,15 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
         setup_hint = "当前没有已启用且可用的后端；请编辑 config.json 或运行 turnoutctl doctor 检查。"
     level = cfg.get("delegation_level", "balanced")
     lim = cfg.get("limits") or {}
+    policy = (
+        MANUAL_DISPATCH_POLICY
+        if cfg["dispatch_mode"] == "manual"
+        else DELEGATION_LEVEL_POLICIES.get(level, DELEGATION_LEVEL_POLICIES["balanced"])
+    )
     return {
         "dispatch_mode": cfg["dispatch_mode"],
         "delegation_level": level,
-        "delegation_policy": DELEGATION_LEVEL_POLICIES.get(level, DELEGATION_LEVEL_POLICIES["balanced"]),
+        "delegation_policy": policy,
         "view_mode": cfg["view_mode"],
         "apply_policy": cfg.get("apply_policy", "review"),
         "routing": normalize_routing(cfg.get("routing")),
@@ -649,6 +671,7 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
             "default_timeout_sec": int(lim.get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
             "max_steps": int(lim.get("max_steps", DEFAULT_MAX_STEPS)),
             "headless_preamble": bool(lim.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE)),
+            "worktree_base": str(lim.get("worktree_base", DEFAULT_WORKTREE_BASE)),
         },
         "default_backend": cfg.get("default_backend", "auto"),
         "config_path": str(path),

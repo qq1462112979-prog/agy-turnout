@@ -166,11 +166,23 @@ class TestV12RoutingAndWatchdog(unittest.TestCase):
             )
             self.assertEqual(
                 saved["limits"],
-                {"idle_timeout_sec": 60, "default_timeout_sec": 420, "max_steps": 30, "headless_preamble": True},
+                {
+                    "idle_timeout_sec": 60,
+                    "default_timeout_sec": 420,
+                    "max_steps": 30,
+                    "headless_preamble": True,
+                    "worktree_base": "workspace",
+                },
             )
             self.assertEqual(
                 config.list_summary(data_dir=data)["limits"],
-                {"idle_timeout_sec": 60, "default_timeout_sec": 420, "max_steps": 30, "headless_preamble": True},
+                {
+                    "idle_timeout_sec": 60,
+                    "default_timeout_sec": 420,
+                    "max_steps": 30,
+                    "headless_preamble": True,
+                    "worktree_base": "workspace",
+                },
             )
 
             for bad in (

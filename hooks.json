@@ -1,0 +1,23 @@
+{
+  "agy-turnout-lifecycle": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -m server.hook_runner pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*(mcp|turnout).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -m server.hook_runner pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

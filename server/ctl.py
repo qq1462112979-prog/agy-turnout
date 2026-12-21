@@ -30,6 +30,7 @@ from server.config import (  # noqa: E402
 )
 from server.jobs import (  # noqa: E402
     apply_job,
+    await_jobs,
     cleanup_expired,
     diff_job,
     discard_job,
@@ -102,6 +103,41 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         return 0
     print(diff_text, end="" if diff_text.endswith("\n") else "\n")
     return 0
+
+
+def _cmd_await(args: argparse.Namespace) -> int:
+    res = await_jobs(
+        args.job_ids,
+        any_mode=args.any,
+        timeout_sec=args.timeout,
+        tail_chars=args.tail,
+    )
+    timed_out = bool(res.get("timed_out"))
+    if args.json:
+        _print_json(res)
+        return 124 if timed_out else 0
+    for j in res.get("jobs") or []:
+        changed = j.get("changed_files") or []
+        print(
+            f"job={j.get('job_id')} status={j.get('status')} backend={j.get('backend')} "
+            f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
+            f"changed={len(changed)} duration_ms={j.get('duration_ms')}"
+        )
+        if changed:
+            print(f"changed_files: {', '.join(str(x) for x in changed)}")
+        if j.get("warning"):
+            print(f"warning: {j['warning']}")
+        if j.get("error"):
+            err = j["error"]
+            if isinstance(err, dict):
+                print(f"error: {err.get('code')} - {err.get('message')}")
+            else:
+                print(f"error: {err}")
+        if j.get("summary"):
+            print(str(j["summary"]))
+    if timed_out:
+        print("[AWAIT TIMEOUT] 部分任务仍在运行中。")
+    return 124 if timed_out else 0
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -178,6 +214,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="查看单任务状态 JSON")
     p_status.add_argument("job_id")
 
+    p_await = sub.add_parser("await", help="阻塞等待一个或多个任务完成（零轮询）")
+    p_await.add_argument("job_ids", nargs="+")
+    p_await.add_argument("--any", action="store_true", help="任一任务完成即返回")
+    p_await.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="最大等待秒数（默认自动对齐 max(job.timeout_sec)+15s，避免早于看门狗超时）",
+    )
+    p_await.add_argument("--tail", type=int, default=1500, help="摘要截取字符数（默认 1500）")
+    p_await.add_argument("--json", action="store_true")
+
     p_models = sub.add_parser("models", help="列出指定后端可用模型")
     p_models.add_argument("backend", nargs="?", default="opencode")
 
@@ -208,6 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_c_to.add_argument("--hard", type=int, default=None, help="单任务总时长上限秒数（30-1800）")
     p_c_to.add_argument("--max-steps", type=int, default=None, help="单任务最大步数上限（0 表示不限，0-500）")
     p_c_to.add_argument("--preamble", choices=("on", "off"), default=None, help="开启或关闭无头工人前置声明")
+    p_c_to.add_argument(
+        "--worktree-base",
+        choices=("workspace", "head"),
+        default=None,
+        help="Worktree 基线：workspace（含未提交改动）或 head",
+    )
 
     sub.add_parser("cleanup", help="清理过期日志与快照（保护活跃 Worktree）")
     sub.add_parser("doctor", help="环境与配置自检")
@@ -255,6 +309,8 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "status":
             _print_json(get_job_status(args.job_id))
             return 0
+        if cmd == "await":
+            return _cmd_await(args)
         if cmd == "models":
             _print_json(list_backend_models(args.backend))
             return 0
@@ -305,9 +361,12 @@ def main(argv: list[str] | None = None) -> int:
                     lim["max_steps"] = args.max_steps
                 if args.preamble is not None:
                     lim["headless_preamble"] = (args.preamble == "on")
+                if args.worktree_base is not None:
+                    lim["worktree_base"] = args.worktree_base
                 if not lim:
                     raise TurnoutError(
-                        "INVALID_ARGUMENT", "请至少指定 --idle、--hard、--max-steps 或 --preamble 中的一项。"
+                        "INVALID_ARGUMENT",
+                        "请至少指定 --idle、--hard、--max-steps、--preamble 或 --worktree-base 中的一项。",
                     )
                 _print_json(save_backend_settings(limits=lim))
                 return 0

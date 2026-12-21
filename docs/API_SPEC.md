@@ -90,15 +90,19 @@
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :---: | :---: | :--- |
 | `cwd` | string | 是 | — | 目标项目绝对路径（必须存在且为目录）。 |
-| `prompt` | string | 是 | — | 范围明确、验收清晰的精简任务说明。 |
+| `prompt` | string | 是 | — | 范围明确、验收清晰的精简任务说明（配合结构化字段时作为核心 `Goal`）。 |
+| `task_type` | `"edit" \| "explore" \| "review" \| "test"` | 否 | `null` | 结构化任务类型；服务端自动装配对应输出协议与负向护栏，免去主控手写重复套话。 |
+| `files` | string[] | 否 | `null` | 目标文件/行号白名单（如 `["server/jobs.py:338-420"]`），服务端自动拼入 Surgical Brief。 |
+| `context` | string | 否 | `null` | 可选内联接口/类型/契约，避免子代理全仓盲搜。 |
+| `verify` | string | 否 | `null` | 可选验证命令（或 `"none"`）。 |
 | `backend` | string | 否 | `"auto"` | `"auto"`、`"opencode"` 或 `"dsh"`（或已配置别名）。 |
 | `tier` | `"cheap" \| "strong"` | 否 | `"cheap"` | 抽象档位，映射为后端具体模型。 |
 | `mode` | `"ro" \| "rw"` | 否 | `"ro"` | 默认只读；写入需显式传入 `"rw"`。 |
-| `use_worktree` | boolean | 否 | `true`（仅 `rw` 时生效） | `mode="rw"` 时默认开启隔离 Git Worktree。 |
+| `use_worktree` | boolean | 否 | `true`（仅 `rw` 时生效） | `mode="rw"` 时默认开启隔离 Git Worktree（`limits.worktree_base="workspace"` 时基于主工作区临时隐式提交，多波次自动可见未提交改动）。 |
 | `session_id` | string \| null | 否 | `null` | 多轮续接的外部 CLI 会话 ID。 |
-| `conversation_id` | string \| null | 否 | `null` | 宿主对话 ID（缺省时自动尝试提取 MCP `params._meta.conversationId`；续接会话时自动继承原任务的 `conversation_id`）。 |
+| `conversation_id` | string \| null | 否 | `null` | 宿主对话 ID（缺省时由 `PreToolUse` Hook 自动 `overwrite` 注入或提取 MCP `params._meta.conversationId`；续接会话自动继承）。 |
 | `timeout_sec` | integer | 否 | `300` | 超时秒数（`10..1800`）。 |
-| `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..30`）。 |
+| `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..300`；并行批量派发建议 `0` 并配合 `turnoutctl await` 后台自动唤醒）。 |
 
 - **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`。
 - **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
@@ -111,10 +115,10 @@
 - **Token 预算实测**：3 个 LLM 工具序列化 Schema + 静态规则（~101 tokens）+ Skill frontmatter（~35 tokens）已通过 `tests/test_token_budget.py` 自动化门禁（总计 `< 600 tokens`）。
 
 ### 3.3 `turnout_status`
-查询任务最新状态与截断摘要。
-- **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空时返回面板总览状态）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `1500`，上限 `4000`）。
-- **并发派发（v1.3）**：MCP stdio 循环使用 `ThreadPoolExecutor(max_workers=8)` + `_STDOUT_LOCK` 并发执行长耗时工具（`turnout_run`、`turnout_ui_models`），同时在读取主线程线性执行本地状态与配置写入工具，确保多路 `turnout_run` 不阻塞 `ping`/UI 刷新且不产生配置写入竞态。
-- **输出**：字段分层与 `turnout_run` 一致。
+查询单个或批量任务最新状态与截断摘要，可选阻塞等待。
+- **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空且未传 `job_ids` 时返回面板总览状态）、`job_ids`（可选，string[] 批量查询）、`wait_sec`（可选，`0..300`，默认 `0`；`>0` 时在 MCP 线程池中非阻塞等待任务完成）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `1500`，上限 `4000`）。
+- **并发派发与生命周期 Hook（v1.3–v1.4）**：MCP stdio 循环使用 `ThreadPoolExecutor(max_workers=8)` + `_STDOUT_LOCK` 并发执行长耗时工具（`turnout_run`、`turnout_ui_models` 及 `wait_sec>0` 的 `turnout_status`），同时在读取主线程线性执行本地状态与配置写入工具。插件根目录 `hooks.json`（由 `server/hook_runner.py` 驱动）提供 `PreInvocation` 变更去重态注入（替代每轮手动 `turnout_list`）与 `PreToolUse` `dispatch=manual` 人工确认门禁及 `conversation_id` 自动补全。
+- **输出**：字段分层与 `turnout_run` 一致（批量查询时 `structuredContent` 返回 `{jobs, all_done, any_done, timed_out}`）。
 
 ---
 
@@ -143,6 +147,7 @@
 
 ```bash
 turnoutctl list [-c <conv_id>]           # 列出最近任务与状态（支持按 conversation_id 过滤，显示 conv=# 短标识）
+turnoutctl await <job_id...> [--any] [--timeout <sec>] [--json] # 零 Token 阻塞等待任务完成并输出汇总（默认对齐 max(job.timeout_sec)+15s，含失联孤儿进程自愈，配合 run_command 后台自动唤醒主控，超时退出码 124）
 turnoutctl watch <job_id>                # 实时跟踪任务日志（Ctrl+C 不杀后台任务）
 turnoutctl diff <job_id>                 # 查看隔离副本相对主项目的完整改动差异
 turnoutctl stop <job_id>                 # 立即终止运行中的任务进程组
@@ -159,7 +164,7 @@ turnoutctl config set-model <backend> <cheap|strong> <model_id>
 turnoutctl config enable <backend> <true|false>
 turnoutctl config set-mode <backend> <key> <value>
 turnoutctl config set-routing <cheap|strong|ro> <backend|auto|follow_cheap> [model] # 设置任务路由后端与可选模型
-turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] # 设置静音/总时长超时、步数上限与无头前置声明
+turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] [--worktree-base workspace|head] # 设置静音/总时长超时、步数上限、无头前置声明与 Worktree 基底模式
 turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
 turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
@@ -192,6 +197,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
     "default_timeout_sec": 300,
     "max_steps": 0,
     "headless_preamble": true,
+    "worktree_base": "workspace",
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
@@ -292,6 +298,7 @@ running --(stop)--> stopped --(discard)--> discarded
 | `ADAPTER_ERROR` | 适配器参数构造失败或外部 CLI 不兼容。 |
 | `RECURSION_LIMIT` | 检测到 `AGY_TURNOUT_DEPTH` 达到 `limits.max_recursion_depth` 上限，拦截嵌套递归委派。 |
 | `TIMEOUT` | 任务超过 `timeout_sec` 被强杀回收。 |
+| `ORPHANED_JOB` | 监控进程失联且子进程已退出，`await_jobs` 经过宽限期二次核验后自动落盘标记失联失败并唤醒主控。 |
 
 ## 9. 开源适配器扩展开发指南（Adapter Authoring Guide）
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import os
 import re
 import secrets
@@ -17,8 +18,12 @@ from server.adapters import build_command, parse_backend_output, resolve_route, 
 from server.config import (
     DEFAULT_HEADLESS_PREAMBLE,
     DEFAULT_MAX_RECURSION_DEPTH,
+    DEFAULT_WORKTREE_BASE,
     HEADLESS_WORKER_PREAMBLE,
+    TASK_TYPE_OUTPUT_PROTOCOLS,
     TurnoutError,
+    VALID_TASK_TYPES,
+    VALID_WORKTREE_BASES,
     atomic_write_json,
     build_child_env,
     get_data_dir,
@@ -42,6 +47,12 @@ from server.worktree import (
 )
 
 _ORIG_SELECT_BACKEND = select_backend
+_ORIG_CREATE_WORKTREE = create_worktree
+
+TERMINAL_STATUSES = frozenset({"completed", "applied", "reverted", "failed", "timed_out", "stopped", "discarded"})
+_AWAIT_WATCHDOG_BUFFER_SEC = 15
+_MAX_AWAIT_TIMEOUT_SEC = 1800 + _AWAIT_WATCHDOG_BUFFER_SEC
+_DEFAULT_ORPHAN_GRACE_SEC = 3.0
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _MONITOR_THREADS: dict[str, threading.Thread] = {}
@@ -288,6 +299,52 @@ def _make_prompt_preview(prompt: str, max_chars: int = 120) -> str:
     return ""
 
 
+def assemble_worker_prompt(
+    prompt: str,
+    task_type: str | None = None,
+    files: list[str] | None = None,
+    context: str | None = None,
+    verify: str | None = None,
+    use_preamble: bool = True,
+    is_resumed: bool = False,
+) -> str:
+    """Assemble the worker prompt with optional structured brief sections."""
+    norm_type: str | None = None
+    if isinstance(task_type, str) and task_type.strip():
+        norm_type = task_type.strip().lower()
+        if norm_type not in VALID_TASK_TYPES:
+            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 task_type：{task_type}")
+    norm_files = [str(f).strip() for f in (files or []) if isinstance(f, str) and str(f).strip()]
+    norm_context = context.strip() if isinstance(context, str) else ""
+    norm_verify = verify.strip() if isinstance(verify, str) else ""
+
+    if not norm_type and not norm_files and not norm_context and not norm_verify:
+        if (
+            use_preamble
+            and not is_resumed
+            and not prompt.lstrip().startswith("[Turnout Headless Worker]")
+        ):
+            return f"{HEADLESS_WORKER_PREAMBLE}\n\n{prompt}"
+        return prompt
+
+    sections: list[str] = []
+    if use_preamble and not is_resumed:
+        header = HEADLESS_WORKER_PREAMBLE
+        if norm_type:
+            header = f"{header}\n{TASK_TYPE_OUTPUT_PROTOCOLS[norm_type]}"
+        sections.append(header)
+    elif norm_type:
+        sections.append(TASK_TYPE_OUTPUT_PROTOCOLS[norm_type])
+    if norm_files:
+        sections.append("Target files:\n" + "\n".join(f"- {f}" for f in norm_files))
+    sections.append(f"Goal:\n{prompt}")
+    if norm_context:
+        sections.append(f"Context / Contracts:\n{norm_context}")
+    if norm_verify:
+        sections.append(f"Verification:\n{norm_verify}")
+    return "\n\n".join(s for s in sections if s)
+
+
 def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Path | None = None) -> dict[str, Any]:
     lpath = Path(job["log_path"])
     summary = job.get("summary") or ""
@@ -299,7 +356,7 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
     has_changes = bool(job.get("changed_files"))
     partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
     can_apply = bool(wt_exists and (job["status"] in ("completed", "reverted") or partial_changes))
-    return {
+    result = {
         "job_id": job["job_id"],
         "status": job["status"],
         "backend": job.get("backend"),
@@ -333,6 +390,9 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
             and job.get("worktree_path")
         ),
     }
+    if job.get("task_type"):
+        result["task_type"] = job.get("task_type")
+    return result
 
 
 def start_job(
@@ -348,6 +408,10 @@ def start_job(
     wait_sec: int = 10,
     data_dir: Path | None = None,
     conversation_id: str | None = None,
+    task_type: str | None = None,
+    files: list[str] | None = None,
+    context: str | None = None,
+    verify: str | None = None,
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     cfg, _, _ = load_config(ddir)
@@ -371,7 +435,10 @@ def start_job(
     else:
         idle_timeout_sec = max(1, min(int(idle_timeout_sec), 600))
     max_steps = max(0, int(limits.get("max_steps", 0)))
-    wait_sec = max(0, min(int(wait_sec), 30))
+    wait_sec = max(0, min(int(wait_sec), 300))
+    worktree_base = str(limits.get("worktree_base", DEFAULT_WORKTREE_BASE))
+    if worktree_base not in VALID_WORKTREE_BASES:
+        worktree_base = DEFAULT_WORKTREE_BASE
     max_summary = int(limits.get("max_summary_chars", 1500))
 
     prior: dict[str, Any] | None = None
@@ -404,7 +471,7 @@ def start_job(
                     "INVALID_STATE",
                     f"会话 {session_id} 的前置写任务 {prior['job_id']} 尚有未合入改动；请先 apply 或 discard 后再续接，或改用新会话。",
                 )
-            elif prior.get("status") == "applied" and prior.get("changed_files"):
+            elif prior.get("status") == "applied" and prior.get("changed_files") and worktree_base == "head":
                 initial_warning = "注意：续接会话基于最新 Git HEAD 创建隔离 Worktree，未提交的前置改动不会自动带入。"
 
     job_id = new_job_id()
@@ -419,10 +486,14 @@ def start_job(
     if route_warning:
         initial_warning = f"{initial_warning}；{route_warning}" if initial_warning else route_warning
     use_preamble = bool(limits.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE))
-    effective_prompt = (
-        f"{HEADLESS_WORKER_PREAMBLE}\n\n{prompt}"
-        if (use_preamble and not session_id and not prompt.lstrip().startswith("[Turnout Headless Worker]"))
-        else prompt
+    effective_prompt = assemble_worker_prompt(
+        prompt,
+        task_type=task_type,
+        files=files,
+        context=context,
+        verify=verify,
+        use_preamble=use_preamble,
+        is_resumed=bool(session_id),
     )
     if resolved_model:
         plan = build_command(
@@ -453,7 +524,23 @@ def start_job(
     run_cwd = target_cwd
 
     if mode == "rw" and use_worktree:
-        wt_path, repo_root, base_commit = create_worktree(job_id, target_cwd, data_dir=ddir)
+        supports_kwargs = create_worktree is _ORIG_CREATE_WORKTREE
+        if supports_kwargs:
+            try:
+                params = inspect.signature(create_worktree).parameters
+                supports_kwargs = "worktree_base" in params and "max_file_bytes" in params
+            except (TypeError, ValueError):
+                supports_kwargs = False
+        if supports_kwargs:
+            wt_path, repo_root, base_commit = create_worktree(
+                job_id,
+                target_cwd,
+                data_dir=ddir,
+                worktree_base=worktree_base,
+                max_file_bytes=int(limits.get("max_snapshot_file_bytes", 10485760)),
+            )
+        else:
+            wt_path, repo_root, base_commit = create_worktree(job_id, target_cwd, data_dir=ddir)
         run_cwd = wt_path
 
     ro_pre_dirty: list[str] | None = None
@@ -477,6 +564,8 @@ def start_job(
         "backend_type": plan.backend_type,
         "model": plan.model,
         "mode": mode,
+        "task_type": task_type,
+        "worktree_base": worktree_base,
         "prompt_preview": _make_prompt_preview(prompt),
         "cwd": str(target_cwd),
         "run_cwd": str(run_cwd),
@@ -540,6 +629,7 @@ def start_job(
                 pass
 
     job["pid"] = proc.pid
+    job["monitor_pid"] = os.getpid()
     save_job(job, ddir)
     with _LOCK:
         _ACTIVE_PROCS[job_id] = proc
@@ -737,6 +827,209 @@ def start_job(
         monitor_thread.join(timeout=wait_sec)
 
     return _format_job_result(load_job(job_id, ddir), tail_chars=max_summary, data_dir=ddir)
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    """Return True if OS process `pid` is still running (cross-platform, zero subprocess)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_await_timeout(
+    initial_jobs: dict[str, dict[str, Any]],
+    timeout_sec: int | None,
+    data_dir: Path | None = None,
+) -> int:
+    """Resolve await timeout: explicit value, or max(job.timeout_sec) + watchdog finish buffer."""
+    if timeout_sec is not None:
+        return max(1, min(int(timeout_sec), _MAX_AWAIT_TIMEOUT_SEC))
+    try:
+        cfg, _, _ = load_config(data_dir)
+        default_hard = int(cfg.get("limits", {}).get("default_timeout_sec", 300))
+    except Exception:
+        default_hard = 300
+    job_timeouts: list[int] = []
+    for job in initial_jobs.values():
+        raw = job.get("timeout_sec")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            job_timeouts.append(int(raw))
+        else:
+            job_timeouts.append(default_hard)
+    base_timeout = max(job_timeouts) if job_timeouts else default_hard
+    return max(_AWAIT_WATCHDOG_BUFFER_SEC, min(base_timeout + _AWAIT_WATCHDOG_BUFFER_SEC, _MAX_AWAIT_TIMEOUT_SEC))
+
+
+def _try_reconcile_orphaned_job(
+    jid: str,
+    job: dict[str, Any],
+    dead_since: dict[str, float],
+    now_mono: float,
+    orphan_grace_sec: float,
+    tail_chars: int,
+    data_dir: Path | None,
+) -> dict[str, Any]:
+    """Mark a stuck 'running' job as failed (ORPHANED_JOB) when its PID is dead past grace window."""
+    if job.get("status") != "running":
+        dead_since.pop(jid, None)
+        return job
+
+    raw_pid = job.get("pid")
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return job
+
+    with _LOCK:
+        mon = _MONITOR_THREADS.get(jid)
+    if mon is not None and mon.is_alive():
+        dead_since.pop(jid, None)
+        return job
+
+    if _is_pid_alive(raw_pid):
+        dead_since.pop(jid, None)
+        return job
+
+    raw_mon_pid = job.get("monitor_pid")
+    has_mon_pid = isinstance(raw_mon_pid, int) and not isinstance(raw_mon_pid, bool) and raw_mon_pid > 0
+    if has_mon_pid:
+        mon_alive = _is_pid_alive(raw_mon_pid)
+        required_grace = max(orphan_grace_sec, 15.0) if mon_alive else min(orphan_grace_sec, 0.5)
+    else:
+        required_grace = orphan_grace_sec
+
+    first_seen = dead_since.get(jid)
+    if first_seen is None:
+        dead_since[jid] = now_mono
+        return job
+    if (now_mono - first_seen) < required_grace:
+        return job
+
+    # Re-read right before writing so a last-millisecond _monitor save is never overwritten.
+    latest = load_job(jid, data_dir)
+    if latest.get("status") != "running":
+        dead_since.pop(jid, None)
+        return latest
+
+    finished = time.time()
+    created = float(latest.get("created_at") or finished)
+    latest["status"] = "failed"
+    latest["finished_at"] = finished
+    latest["duration_ms"] = max(0, int((finished - created) * 1000))
+    latest["error"] = {
+        "code": "ORPHANED_JOB",
+        "message": f"监控连接已中断且子进程（PID {raw_pid}）已退出，任务已自动标记为失联失败。",
+    }
+    if not latest.get("summary") and latest.get("log_path"):
+        try:
+            tail = read_log_tail(Path(str(latest["log_path"])), tail_chars=tail_chars)
+            if tail:
+                latest["summary"] = tail
+        except OSError:
+            pass
+    save_job(latest, data_dir)
+    dead_since.pop(jid, None)
+    return latest
+
+
+def await_jobs(
+    job_ids: list[str],
+    any_mode: bool = False,
+    timeout_sec: int | None = None,
+    poll_interval_sec: float = 0.25,
+    tail_chars: int = 1500,
+    orphan_grace_sec: float = _DEFAULT_ORPHAN_GRACE_SEC,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Wait for jobs to reach a terminal status (zero-token waiter, watchdog-aligned & orphan-safe)."""
+    if not isinstance(job_ids, list) or not job_ids:
+        raise TurnoutError("INVALID_ARGUMENT", "job_ids 必须为非空列表。")
+    ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in job_ids:
+        jid = validate_job_id(raw_id)
+        if jid not in seen:
+            seen.add(jid)
+            ids.append(jid)
+    poll_interval_sec = max(0.05, min(float(poll_interval_sec), 5.0))
+    safe_tail = max(100, min(int(tail_chars), 4000))
+    safe_orphan_grace = max(0.0, min(float(orphan_grace_sec), 60.0))
+
+    started = time.monotonic()
+    jobs: dict[str, dict[str, Any]] = {jid: load_job(jid, data_dir) for jid in ids}
+    effective_timeout = _resolve_await_timeout(jobs, timeout_sec, data_dir=data_dir)
+    dead_since: dict[str, float] = {}
+    first_pass = True
+    all_done = False
+    any_done = False
+    while True:
+        now_mono = time.monotonic()
+        all_done = True
+        any_done = False
+        for jid in ids:
+            job = jobs[jid] if first_pass else load_job(jid, data_dir)
+            if job.get("status") not in TERMINAL_STATUSES:
+                job = _try_reconcile_orphaned_job(
+                    jid,
+                    job,
+                    dead_since,
+                    now_mono,
+                    safe_orphan_grace,
+                    safe_tail,
+                    data_dir,
+                )
+            jobs[jid] = job
+            if job.get("status") in TERMINAL_STATUSES:
+                any_done = True
+            else:
+                all_done = False
+        first_pass = False
+        if any_done if any_mode else all_done:
+            break
+        elapsed = time.monotonic() - started
+        if elapsed >= effective_timeout:
+            break
+        time.sleep(min(poll_interval_sec, max(0.01, effective_timeout - elapsed)))
+    formatted = [_format_job_result(jobs[jid], tail_chars=safe_tail, data_dir=data_dir) for jid in ids]
+    return {
+        "jobs": formatted,
+        "all_done": all_done,
+        "any_done": any_done,
+        "timed_out": not (any_done if any_mode else all_done),
+        "effective_timeout_sec": effective_timeout,
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }
 
 
 def get_job_status(job_id: str, tail_chars: int = 1500, data_dir: Path | None = None) -> dict[str, Any]:

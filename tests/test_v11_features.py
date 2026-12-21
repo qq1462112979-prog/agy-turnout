@@ -203,11 +203,10 @@ class TestV11Features(unittest.TestCase):
             self._init_git_repo(repo)
             self._write_auto_apply_config(data)
 
-            # Dirty the tracked file in the main repo before starting the worktree job.
-            (repo / "hello.txt").write_bytes(b"local dirty\n")
-
+            # Simulate a concurrent user edit in the main workspace while the subagent runs.
             script = (
                 "from pathlib import Path; "
+                f"Path({str(repo / 'hello.txt')!r}).write_bytes(b'local dirty\\n'); "
                 "Path('hello.txt').write_text('subagent edit\\n', encoding='utf-8'); "
                 "print('done')"
             )

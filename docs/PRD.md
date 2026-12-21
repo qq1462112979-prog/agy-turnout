@@ -75,7 +75,8 @@
 | **FR-13** | 后门自动合入、多后端分流与会话闭环（v1.1） | 支持可选 `apply_policy="auto_apply"`（先拍快照再合入，冲突降级审阅）、按 `routing.{cheap,strong,ro}` 多后端分流、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 递归守卫以及 `session_id` 显式透出与跨后端/未合入工作树保护。 | P1 |
 | **FR-14** | 统一任务路由表与双时钟活动看门狗（v1.2） | 将设置解耦为「连接层（启停/选项/密钥/单一兜底模型）」与「任务路由表（`cheap`/`strong`/`ro` 原子绑定 `(backend, model)`，`ro` 默认 `follow_cheap`，目标不可用时自动降级并附带 `warning`）」；新增双时钟活动看门狗（`idle_timeout_sec=90s` 静音防卡死 + `default_timeout_sec=300s` 总时长上限 + 实时步数遥测）及超时/停止工作树改动的人工审阅抢救（严禁自动合入）。 | P1 |
 | **FR-15** | 对话/项目作用域隔离、无头交接提效与并发派发（v1.3） | 任务落盘 `conversation_id` 与 `repo_root`（支持 MCP `_meta.conversationId` 透传、续接自动继承与面板「当前对话 / 当前项目 / 全部」切换及联动统计）；新会话默认注入 ~80-token 无头工人前置声明（可配置防 `AGENTS.md` 误伤子代理）；DSH 暴露 `danger-full-access` 选项解决 Windows Worktree `Win32 Error 5` ACL 限制；MCP 服务端升级为线程池并发派发长耗时 `turnout_run`/`turnout_ui_models`（保持配置写入线性有序）。 | P1 |
-| **FR-16** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
+| **FR-16** | 调用架构升级：零轮询唤醒、Hooks 硬门禁、隐式 Worktree 基底与结构化 Brief（v1.4） | 新增 `turnoutctl await` 配合原生 `run_command` 后台自动唤醒主控（及 `wait_sec` 上限提至 300s、批量 `turnout_status`）；新增插件根 `hooks.json` + `server/hook_runner.py` 实现 `PreInvocation` 动态状态去重注入与 `PreToolUse` 手动模式弹窗门禁 / `conversation_id` 自动补全；默认 `worktree_base="workspace"` 通过临时 `GIT_INDEX_FILE` 生成隐式基底提交（零 LLM 依赖、零分支/Stash 污染）使多波次自动继承未提交改动并保留原始字节 SHA-256 冲突校验与无损回滚；`turnout_run` 新增可选 `task_type`/`files`/`context`/`verify` 由服务端自动装配 Surgical Brief，并固化与主控/原生 `research` 正交无冲突的优先级规则。 | P1 |
+| **FR-17** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及并排 Diff 对比。 | P2 |
 
 ---
 
@@ -140,13 +141,13 @@ agy-turnout/
 | **ADR-02** | 提供与面板等价的 `turnoutctl` 本地 CLI | 已采纳 | 覆盖纯终端、CLI 与 headless 场景。 |
 | **ADR-03** | 不打包 `agents/*.md` 自定义子代理包装外部 CLI | 已采纳 | 避免叠加宿主子代理系统提示词与推理开销。 |
 | **ADR-04** | 外置文件级原始字节快照（SHA-256）而非操作 Git 历史或 Stash | 已采纳 | 需补充二进制/大文件阈值、空目录清理与 `.gitignore` 文件规则。 |
-| **ADR-05** | `dispatch_mode` 不动态改写插件内规则文件 | 已结案（否决改写） | 改写 `${PLUGIN_ROOT}` 违反只读插件目录原则（ADR-06）；现固定采用静态 `rules/AGENTS.md` + `${PLUGIN_DATA}/config.json` 持久化，由 `turnout_list` 返回 `dispatch_mode` 与委派意愿策略驱动，稳定且免污染。 |
+| **ADR-05** | `dispatch_mode` 不动态改写插件内规则文件 | 已演进（v1.4 Hooks） | 坚持只读插件目录原则（不改写 `rules/AGENTS.md`）；v1.4 在此基础上引入 `hooks.json`（`PreInvocation` 变更去重注入实时状态 + `PreToolUse` 对 `manual` 模式强制弹窗门禁并自动注入 `conversation_id`），彻底摆脱纯软提示局限。 |
 | **ADR-06** | 运行期配置与数据外置于 `${PLUGIN_DATA}` | 已采纳 | 升级不覆盖用户配置与快照，`mcp_config.json` 不设必填 `variables`。 |
 | **ADR-07** | `cwd` 作为 `turnout_run` 必填参数传入 | 已采纳 | 规避 `${workspaceFolder}` 缺失风险。 |
 | **ADR-08** | v1.0 后端范围收窄至 `opencode`（OpenCode Go）与 `dsh` | 已采纳 | 避免初期做 5 个半成品适配器；先跑通双后端闭环再扩展。 |
 | **ADR-09** | `ui/panel.html` 采用开发期预打包 `@modelcontextprotocol/ext-apps` + Optical Lens SSOT 模板 | 已采纳 | `ui-src/` 开发期用 React 19 + Tailwind v4 + `vite-plugin-singlefile` 编译为离线单文件 `ui/panel.html`，用户端仍保持零构建零运行时依赖。 |
 | **ADR-10** | `_meta.ui.resourceUri` 声明在工具定义级并启用 `aux_pane` 侧边栏入口 | 已验证 | 实测 Antigravity Desktop 通过 `com.google.antigravity/ui.entrypoints`（`aux_pane` + `hideFloatingComposer: true`）稳定加载面板。 |
-| **ADR-11** | “禁止忙轮询”后的异步任务完成推进机制 | 已采纳 | `wait_sec`（<=30s）+ 拆小任务一次完成为主；长任务由零 Token 面板实时跟进，遇到 `SUBAGENT_LIMIT_REACHED` 立即回退主控 AGY。 |
+| **ADR-11** | “禁止忙轮询”后的异步任务完成推进机制 | 已升级（v1.4） | 并行派发 `turnout_run(..., wait_sec=0)` 后调用 `run_command` 跑 `turnoutctl await <ids>`（`WaitMsBeforeAsync=500`）由宿主后台任务自动唤醒主控，零轮询且零额外 LLM Token；单任务也支持 `wait_sec` 上限 300s 及批量 `turnout_status(job_ids, wait_sec)`。 |
 
 ---
 
@@ -155,4 +156,6 @@ agy-turnout/
 - **v1.0（MVP）**：双模式开关、3 个 LLM 工具 + 10 个 App 工具、单文件离线监控面板、`turnoutctl` CLI、可插拔适配器注册表（`opencode` + `dsh`）、多槽位本地密钥库、Git Worktree 隔离与快照级 `apply`/`undo`/`reapply`。
 - **v1.1（已完成）**：后门可选 `auto_apply`（自动快照合入 + 冲突安全回退）、按 `cheap`/`strong`/`ro` 多后端分流路由、成本感知 4 档委派与技术总监读码外包、`AGY_TURNOUT_DEPTH` 防递归守卫与 `session_id` 会话续接闭环。
 - **v1.2（已完成）**：统一 `(backend, model)` 任务路由表（连接层与路由层彻底解耦，`ro` 默认 `follow_cheap`，不可用自动降级并附明确 `warning`）、双时钟活动看门狗（`idle_timeout_sec=90s` + `default_timeout_sec=300s` + 实时步数遥测）、超时/停止部分改动人工抢救（`can_apply=True` 严禁自动合入），并清零 6 项代码审计缺陷。
-- **v1.3+**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩、扩展 `codex` / `claude` / `acpx` / `custom` 适配器与并排 Diff 对比。
+- **v1.3（已完成）**：对话/项目作用域隔离、80-token 无头工人前置声明、DSH `danger-full-access` 预设、并发非阻塞 MCP 派发与侧栏防单卡劫持锁。
+- **v1.4（已完成）**：零轮询后台自动唤醒（`turnoutctl await` + `wait_sec<=300` + 批量 `turnout_status`）、Antigravity 生命周期 `hooks.json`（`PreInvocation` 状态注入 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的优先级规范。
+- **v1.5+**：Windows Job Object 进程树回收增强、可选桌面通知、历史快照压缩、扩展 `codex` / `claude` / `acpx` / `custom` 适配器与并排 Diff 对比。

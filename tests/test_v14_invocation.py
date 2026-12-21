@@ -1,0 +1,378 @@
+"""v1.4 structured briefs, blocking await, batch status, and manual policy tests."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import io
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from server import config, ctl, jobs, turnout_mcp
+from server.config import TurnoutError
+
+
+class TestV14Invocation(unittest.TestCase):
+    def _save_fake_job(self, data_dir: Path, job_id: str, status: str = "completed", **extra) -> dict:
+        now = time.time()
+        job = {
+            "job_id": job_id,
+            "status": status,
+            "backend": "dsh",
+            "mode": "ro",
+            "created_at": now,
+            "finished_at": now if status != "running" else None,
+            "last_activity_at": now,
+            "exit_code": 0 if status != "running" else None,
+            "duration_ms": 20 if status != "running" else None,
+            "changed_files": [],
+            "summary": "done" if status != "running" else "",
+            "log_path": str(config.logs_dir(data_dir) / f"{job_id}.log"),
+            "auto_applied": False,
+        }
+        job.update(extra)
+        jobs.save_job(job, data_dir=data_dir)
+        return job
+
+    def _mark_completed(self, data_dir: Path, job_id: str) -> None:
+        job = jobs.load_job(job_id, data_dir=data_dir)
+        job["status"] = "completed"
+        job["exit_code"] = 0
+        job["finished_at"] = time.time()
+        job["duration_ms"] = 10
+        job["summary"] = "done"
+        jobs.save_job(job, data_dir=data_dir)
+
+    def _find_assemble(self):
+        fn = getattr(jobs, "assemble_worker_prompt", None)
+        if fn is None:
+            fn = getattr(config, "assemble_worker_prompt", None)
+        self.assertIsNotNone(fn, "assemble_worker_prompt not found in server.jobs/server.config")
+        return fn
+
+    def _assemble(
+        self,
+        prompt: str,
+        *,
+        task_type: str | None = None,
+        files: list[str] | None = None,
+        context: str | None = None,
+        verify: str | None = None,
+        resumed: bool = False,
+    ) -> str:
+        fn = self._find_assemble()
+        params = inspect.signature(fn).parameters
+        kwargs = {}
+        for key, val in (
+            ("task_type", task_type),
+            ("files", files),
+            ("context", context),
+            ("verify", verify),
+        ):
+            if val is not None and key in params:
+                kwargs[key] = val
+        if resumed:
+            for key, val in (
+                ("session_id", "ses_resume_v14"),
+                ("is_resume", True),
+                ("resumed", True),
+                ("resume", True),
+                ("is_resumed", True),
+                ("resume_session", True),
+                ("use_preamble", False),
+                ("include_preamble", False),
+                ("with_preamble", False),
+                ("prepend_preamble", False),
+                ("headless_preamble", False),
+                ("include_headless_preamble", False),
+                ("preamble", False),
+            ):
+                if key in params:
+                    kwargs[key] = val
+                    break
+        return fn(prompt, **kwargs)
+
+    def test_assemble_worker_prompt_structured_fields_and_resume(self) -> None:
+        preamble = config.HEADLESS_WORKER_PREAMBLE
+        plain = self._assemble("plain task body")
+        self.assertIn("plain task body", plain)
+        self.assertTrue(plain.startswith(preamble))
+
+        for task_type in ("edit", "explore", "review", "test"):
+            out = self._assemble(
+                "do scoped work",
+                task_type=task_type,
+                files=["server/ctl.py", "server/turnout_mcp.py"],
+                context="wire v1.4 params",
+                verify="python -m unittest",
+            )
+            self.assertIn("do scoped work", out)
+            self.assertIn(task_type.upper(), out)
+            self.assertIn("server/ctl.py", out)
+            self.assertIn("wire v1.4 params", out)
+            self.assertIn("python -m unittest", out)
+
+        with self.assertRaises(TurnoutError) as ctx:
+            self._assemble("bad task", task_type="deploy")
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+        resumed = self._assemble("resume task body", resumed=True)
+        self.assertIn("resume task body", resumed)
+        self.assertNotIn(preamble, resumed)
+
+    def test_await_jobs_all_any_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp)
+            self._save_fake_job(data, "job_all_a", status="completed")
+            self._save_fake_job(data, "job_all_b", status="running")
+            timer = threading.Timer(0.15, self._mark_completed, args=(data, "job_all_b"))
+            timer.start()
+            try:
+                res_all = jobs.await_jobs(
+                    ["job_all_a", "job_all_b"],
+                    any_mode=False,
+                    timeout_sec=3,
+                    poll_interval_sec=0.05,
+                    data_dir=data,
+                )
+            finally:
+                timer.cancel()
+            self.assertFalse(res_all["timed_out"])
+            self.assertTrue(res_all["all_done"])
+            by_id = {j["job_id"]: j for j in res_all["jobs"]}
+            self.assertEqual(by_id["job_all_b"]["status"], "completed")
+
+            self._save_fake_job(data, "job_any_a", status="running")
+            self._save_fake_job(data, "job_any_b", status="running")
+            timer = threading.Timer(0.15, self._mark_completed, args=(data, "job_any_a"))
+            timer.start()
+            try:
+                res_any = jobs.await_jobs(
+                    ["job_any_a", "job_any_b"],
+                    any_mode=True,
+                    timeout_sec=3,
+                    poll_interval_sec=0.05,
+                    data_dir=data,
+                )
+            finally:
+                timer.cancel()
+            self.assertFalse(res_any["timed_out"])
+            self.assertTrue(res_any["any_done"])
+            any_by_id = {j["job_id"]: j for j in res_any["jobs"]}
+            self.assertEqual(any_by_id["job_any_a"]["status"], "completed")
+            self.assertEqual(any_by_id["job_any_b"]["status"], "running")
+
+            self._save_fake_job(data, "job_timeout_v14", status="running")
+            res_timeout = jobs.await_jobs(
+                ["job_timeout_v14"],
+                timeout_sec=1,
+                poll_interval_sec=0.05,
+                data_dir=data,
+            )
+            self.assertTrue(res_timeout["timed_out"])
+            self.assertFalse(res_timeout["all_done"])
+
+    def test_mcp_tool_calls_and_manual_policy(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            work = base / "work"
+            data.mkdir()
+            work.mkdir()
+            dummy_job = {
+                "job_id": "job_mcp_v14",
+                "status": "completed",
+                "backend": "dsh",
+                "mode": "ro",
+                "changed_files": [],
+                "exit_code": 0,
+                "duration_ms": 5,
+                "auto_applied": False,
+                "summary": "done",
+            }
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                with patch("server.turnout_mcp.start_job", return_value=dummy_job) as mocked_start:
+                    resp_run = turnout_mcp.handle_tool_call(
+                        "turnout_run",
+                        {
+                            "cwd": str(work),
+                            "prompt": "edit scoped files",
+                            "task_type": "edit",
+                            "files": ["server/ctl.py"],
+                            "context": "v1.4 wiring",
+                            "verify": "python -m unittest",
+                            "wait_sec": 30,
+                        },
+                    )
+                self.assertFalse(resp_run["isError"])
+                mocked_start.assert_called_once()
+                kwargs = mocked_start.call_args.kwargs
+                self.assertEqual(kwargs.get("task_type"), "edit")
+                self.assertEqual(kwargs.get("files"), ["server/ctl.py"])
+                self.assertEqual(kwargs.get("context"), "v1.4 wiring")
+                self.assertEqual(kwargs.get("verify"), "python -m unittest")
+                self.assertEqual(kwargs.get("wait_sec"), 30)
+
+                self._save_fake_job(data, "job_v14_a", status="completed")
+                self._save_fake_job(data, "job_v14_b", status="completed")
+                resp_batch = turnout_mcp.handle_tool_call(
+                    "turnout_status",
+                    {"job_ids": ["job_v14_a", "job_v14_b"], "wait_sec": 1, "tail_chars": 400},
+                )
+                self.assertFalse(resp_batch["isError"])
+                sc = resp_batch["structuredContent"]
+                self.assertEqual([j["job_id"] for j in sc["jobs"]], ["job_v14_a", "job_v14_b"])
+                self.assertTrue(sc["all_done"])
+                self.assertFalse(sc["timed_out"])
+                self.assertIn("job=job_v14_a", resp_batch["content"][0]["text"])
+
+                resp_batch0 = turnout_mcp.handle_tool_call(
+                    "turnout_status", {"job_ids": ["job_v14_a"], "wait_sec": 0}
+                )
+                self.assertFalse(resp_batch0["isError"])
+                self.assertEqual(len(resp_batch0["structuredContent"]["jobs"]), 1)
+
+                resp_single = turnout_mcp.handle_tool_call(
+                    "turnout_status", {"job_id": "job_v14_b", "wait_sec": 1}
+                )
+                self.assertFalse(resp_single["isError"])
+                self.assertEqual(resp_single["structuredContent"]["job_id"], "job_v14_b")
+
+                config.set_modes(dispatch_mode="manual", data_dir=data)
+                resp_list = turnout_mcp.handle_tool_call("turnout_list", {})
+                self.assertFalse(resp_list["isError"])
+                text = resp_list["content"][0]["text"]
+                self.assertIn("dispatch=manual", text)
+                self.assertIn("policy:", text)
+                self.assertIn(config.MANUAL_DISPATCH_POLICY, text)
+
+    def test_ctl_await_exit_codes_and_worktree_base(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            self._save_fake_job(data, "job_ctl_done", status="completed")
+            self._save_fake_job(data, "job_ctl_running", status="running")
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = ctl.main(["await", "job_ctl_done", "--timeout", "1", "--json"])
+                self.assertEqual(rc, 0)
+                self.assertIn("job_ctl_done", buf.getvalue())
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_timeout = ctl.main(["await", "job_ctl_running", "--timeout", "1"])
+                self.assertEqual(rc_timeout, 124)
+                out = buf.getvalue()
+                self.assertIn("job=job_ctl_running", out)
+                self.assertIn("[AWAIT TIMEOUT]", out)
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_cfg = ctl.main(["config", "set-timeouts", "--worktree-base", "head"])
+                self.assertEqual(rc_cfg, 0)
+                loaded = config.load_config(data)[0]
+                self.assertEqual(loaded.get("limits", {}).get("worktree_base"), "head")
+
+    def test_await_dynamic_timeout_and_orphan_recovery(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+
+            # 1. Dynamic timeout alignment: max(job.timeout_sec) + 15s, or config default + 15s
+            config.save_backend_settings(limits={"default_timeout_sec": 420}, data_dir=data)
+            self._save_fake_job(data, "job_t1", status="completed", timeout_sec=180)
+            self._save_fake_job(data, "job_t2", status="completed", timeout_sec=600)
+            res_dyn = jobs.await_jobs(["job_t1", "job_t2"], timeout_sec=None, data_dir=data)
+            self.assertEqual(res_dyn["effective_timeout_sec"], 615)
+
+            self._save_fake_job(data, "job_t3", status="completed")
+            res_cfg = jobs.await_jobs(["job_t3"], timeout_sec=None, data_dir=data)
+            self.assertEqual(res_cfg["effective_timeout_sec"], 435)
+
+            res_explicit = jobs.await_jobs(["job_t3"], timeout_sec=90, data_dir=data)
+            self.assertEqual(res_explicit["effective_timeout_sec"], 90)
+
+            # 2. Cross-platform OS PID liveness check
+            self.assertTrue(jobs._is_pid_alive(os.getpid()))
+            dead_proc = subprocess.Popen([sys.executable, "-c", "pass"], shell=False)
+            dead_proc.wait(timeout=10)
+            self.assertFalse(jobs._is_pid_alive(dead_proc.pid))
+
+            # 3. Dead child + dead monitor -> fast ORPHANED_JOB recovery with log tail preserved
+            log_file = config.logs_dir(data) / "job_orphan_dead.log"
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file.write_text("last line before crash\n", encoding="utf-8")
+            self._save_fake_job(
+                data,
+                "job_orphan_dead",
+                status="running",
+                pid=dead_proc.pid,
+                monitor_pid=dead_proc.pid,
+                log_path=str(log_file),
+            )
+            res_orphan = jobs.await_jobs(
+                ["job_orphan_dead"],
+                timeout_sec=5,
+                poll_interval_sec=0.05,
+                orphan_grace_sec=0.1,
+                data_dir=data,
+            )
+            self.assertFalse(res_orphan["timed_out"])
+            self.assertTrue(res_orphan["all_done"])
+            j_orphan = res_orphan["jobs"][0]
+            self.assertEqual(j_orphan["status"], "failed")
+            self.assertEqual((j_orphan.get("error") or {}).get("code"), "ORPHANED_JOB")
+            self.assertIn("last line before crash", j_orphan.get("summary") or "")
+            # Persisted on disk so panel & CLI no longer show zombie running state
+            persisted = jobs.load_job("job_orphan_dead", data_dir=data)
+            self.assertEqual(persisted["status"], "failed")
+            self.assertEqual((persisted.get("error") or {}).get("code"), "ORPHANED_JOB")
+
+            # 4. Alive child PID must NOT be marked orphaned
+            self._save_fake_job(
+                data,
+                "job_alive_pid",
+                status="running",
+                pid=os.getpid(),
+                monitor_pid=dead_proc.pid,
+            )
+            res_alive = jobs.await_jobs(
+                ["job_alive_pid"],
+                timeout_sec=1,
+                poll_interval_sec=0.05,
+                orphan_grace_sec=0.05,
+                data_dir=data,
+            )
+            self.assertTrue(res_alive["timed_out"])
+            self.assertEqual(res_alive["jobs"][0]["status"], "running")
+
+            # 5. Dead child but ALIVE monitor_pid gets extended grace (protects auto_apply post-processing)
+            self._save_fake_job(
+                data,
+                "job_live_monitor",
+                status="running",
+                pid=dead_proc.pid,
+                monitor_pid=os.getpid(),
+            )
+            res_mon = jobs.await_jobs(
+                ["job_live_monitor"],
+                timeout_sec=1,
+                poll_interval_sec=0.05,
+                orphan_grace_sec=0.05,
+                data_dir=data,
+            )
+            self.assertTrue(res_mon["timed_out"])
+            self.assertEqual(res_mon["jobs"][0]["status"], "running")
+
+
+if __name__ == "__main__":
+    unittest.main()

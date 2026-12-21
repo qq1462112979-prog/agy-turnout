@@ -40,6 +40,7 @@ from server.config import (  # noqa: E402
 )
 from server.jobs import (  # noqa: E402
     apply_job,
+    await_jobs,
     diff_job,
     discard_job,
     get_job_status,
@@ -66,12 +67,12 @@ TOOLS: list[dict[str, Any]] = [
     # --- 3 LLM-visible tools (keep descriptions compact for token budget <= 430) ---
     {
         "name": "turnout_list",
-        "description": "List dispatch/view modes and enabled backend CLIs.",
+        "description": "List modes and enabled backends.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "turnout_run",
-        "description": "Delegate a scoped task to an external CLI (ro default; rw uses worktree).",
+        "description": "Delegate scoped task to external CLI (ro default; rw=worktree).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -84,7 +85,11 @@ TOOLS: list[dict[str, Any]] = [
                 "session_id": {"type": ["string", "null"]},
                 "conversation_id": {"type": ["string", "null"]},
                 "timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 300},
-                "wait_sec": {"type": "integer", "minimum": 0, "maximum": 30, "default": 10},
+                "wait_sec": {"type": "integer", "minimum": 0, "maximum": 300, "default": 10},
+                "task_type": {"type": "string", "enum": ["edit", "explore", "review", "test"]},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "context": {"type": "string"},
+                "verify": {"type": "string"},
             },
             "required": ["cwd", "prompt"],
             "additionalProperties": False,
@@ -93,11 +98,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "turnout_status",
-        "description": "Get job status and truncated summary (empty opens panel overview).",
+        "description": "Get job status/summary (empty opens panel).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string"},
+                "job_ids": {"type": "array", "items": {"type": "string"}},
+                "wait_sec": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0},
                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 4000, "default": 1500},
                 "conversation_id": {"type": ["string", "null"]},
             },
@@ -289,7 +296,7 @@ def _compact_list_text(summary: dict[str, Any]) -> str:
         active_routes.append((slot, b))
     if active_routes:
         lines.append(f"routing: {' '.join(f'{k}={v}' for k, v in active_routes)}")
-    if summary.get("dispatch_mode") == "auto" and summary.get("delegation_policy"):
+    if summary.get("delegation_policy"):
         lines.append(f"policy: {summary['delegation_policy']}")
     if off:
         lines.append(f"unavailable_or_disabled: {', '.join(off)}")
@@ -463,18 +470,51 @@ def handle_tool_call(
                 conversation_id=params.get("conversation_id") or meta_conv,
                 timeout_sec=int(params["timeout_sec"]) if params.get("timeout_sec") is not None else None,
                 wait_sec=int(params.get("wait_sec", 10)),
+                task_type=params.get("task_type"),
+                files=params.get("files"),
+                context=params.get("context"),
+                verify=params.get("verify"),
             )
             return _ok_result(_compact_job_text(res), res)
 
         if name == "turnout_status":
             job_id = params.get("job_id")
+            job_ids = params.get("job_ids")
+            wait_sec = int(params.get("wait_sec") or 0)
+            tail_chars = int(params.get("tail_chars", 1500))
+            if isinstance(job_ids, list) and job_ids:
+                if wait_sec > 0:
+                    res = await_jobs(
+                        [str(jid) for jid in job_ids],
+                        any_mode=False,
+                        timeout_sec=wait_sec,
+                        tail_chars=tail_chars,
+                    )
+                    return _ok_result("\n---\n".join(_compact_job_text(j) for j in res["jobs"]), res)
+                items = [get_job_status(str(jid), tail_chars=tail_chars) for jid in job_ids]
+                res = {
+                    "jobs": items,
+                    "all_done": all(item.get("status") != "running" for item in items),
+                    "timed_out": False,
+                }
+                return _ok_result("\n---\n".join(_compact_job_text(j) for j in items), res)
+            if job_id:
+                if wait_sec > 0:
+                    aw = await_jobs(
+                        [str(job_id)],
+                        any_mode=False,
+                        timeout_sec=wait_sec,
+                        tail_chars=tail_chars,
+                    )
+                    res = aw["jobs"][0]
+                    return _ok_result(_compact_job_text(res), res)
+                res = get_job_status(str(job_id), tail_chars=tail_chars)
+                return _ok_result(_compact_job_text(res), res)
             if not job_id:
                 state = _ui_state(active_conversation_id=params.get("conversation_id") or meta_conv)
                 sel = state.get("selected")
                 text = _compact_job_text(sel) if sel else "No jobs yet."
                 return _ok_result(text, state)
-            res = get_job_status(str(job_id), tail_chars=int(params.get("tail_chars", 1500)))
-            return _ok_result(_compact_job_text(res), res)
 
         if name == "turnout_ui_state":
             state = _ui_state(
@@ -725,7 +765,15 @@ def main() -> int:
             if msg.get("method") == "tools/call" and msg.get("id") is not None:
                 params = msg.get("params")
                 tname = str(params.get("name", "")) if isinstance(params, dict) else ""
-                if tname in _ASYNC_TOOL_NAMES:
+                async_call = tname in _ASYNC_TOOL_NAMES
+                if not async_call and tname == "turnout_status" and isinstance(params, dict):
+                    targs = params.get("arguments")
+                    if isinstance(targs, dict):
+                        try:
+                            async_call = int(targs.get("wait_sec") or 0) > 0
+                        except (TypeError, ValueError):
+                            async_call = False
+                if async_call:
                     executor.submit(_process_tools_call, msg)
                     continue
             resp = handle_request(msg)

@@ -4,12 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.3.0 核心升级与实测热修落地：对话/项目作用域隔离、80-token 默认无头前置声明（移出冗余 UI 开关，保留底层 `config.json`/CLI 覆盖）、DSH `danger-full-access` 简洁标签、MCP 并发非阻塞派发，以及 `aux_pane` 侧栏防单任务内嵌卡劫持锁；56/56 单测全过，`ui/panel.html` 编译为 921.7 KB 并已同步本机插件目录。
+- **当前阶段**：v1.4.0 调用架构全面升级落地：零轮询事件唤醒（`turnoutctl await` 后台自动唤醒、动态对齐 `max(job.timeout_sec)+15s` 与 `ORPHANED_JOB` 孤儿进程自愈 + `wait_sec` 上限 300s + 批量/阻塞 `turnout_status`）、Antigravity 生命周期 `hooks.json` + `server/hook_runner.py`（`PreInvocation` 变更去重注入状态 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`，临时 `GIT_INDEX_FILE` + `git commit-tree` + 非 `HEAD` 原始字节冲突校验）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级；73/73 单测全过并同步本机插件目录。
 - **下一步动作**：
-  1. 重启/刷新 Antigravity 加载最新 `ui/panel.html` 与 `dsh.py`，实测侧栏执行中不再被 `turnout_status(job_id)` 劫持成单卡，以及 DSH `写入权限` 三档正常无挤压。
-  2. 后续按需推进扩展后端适配器（Codex / Claude Code）或打标签发布 GitHub `v1.3.0` Release。
+  1. 重启/刷新 Antigravity 加载最新 `hooks.json`、`server/`、`rules/` 与 `skills/`，实测 `PreInvocation` 自动注入 `[Turnout State]` 与 `PreToolUse` 手动模式门禁/`conversation_id` 自动补全。
+  2. 后续按需推进扩展后端适配器（Codex / Claude Code）或打标签发布 GitHub `v1.4.0` Release。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：是否打标签发布 GitHub `v1.3.0` Release。
+- **待用户决策**：是否打标签发布 GitHub `v1.4.0` Release。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -26,7 +26,8 @@
 - [x] v1.1 核心升级：后门 `apply_policy`（`review`/`auto_apply` + 冲突安全回退）、多后端 `routing.{cheap,strong,ro}` 分流、成本感知 4 档委派与技术总监读码外包、`AGY_TURNOUT_DEPTH` 递归守卫、`session_id` 续接闭环与面板/CLI 全量同步（43/43 单测，`ui/panel.html` 907.9 KB）
 - [x] v1.2 核心升级：连接层/路由层分离的原子 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、降级附 `warning`）、双时钟活动看门狗（`idle_timeout_sec`/`default_timeout_sec`/实时步数遥测）、超时部分改动人工抢救与 6 项代码审计根治（50/50 单测，`ui/panel.html` 915.6 KB）
 - [x] v1.3 核心升级：对话/项目作用域隔离（`conversation_id` + `repo_root` + `_meta.conversationId` 提取 + 面板 3 档切换与联动统计）、80-token 无头前置声明（防 `AGENTS.md` 误伤，可配置开关）、DSH `danger-full-access` 适配 Windows Worktree、`turnout_mcp.py` 线程池并发派发（仅异步长耗时工具，保持配置写入有序）与 Surgical Brief 技能升级（56/56 单测，`ui/panel.html` 919.9 KB）
-- [x] 自动化测试矩阵（`tests/` 共 56 个测试全部通过，覆盖对话/项目隔离、无头前置声明、MCP 并发非阻塞派发、DSH `danger-full-access` 与 `ro` 只读强制、统一任务路由与降级告警、双时钟看门狗与超时抢救、自动合入回滚、递归守卫与会话续接保护、多槽位密钥库、快照冲突保护与前置 Token 预算）
+- [x] v1.4 调用架构升级：零轮询唤醒（`turnoutctl await` 后台自动唤醒、动态超时对齐看门狗与 `ORPHANED_JOB` 孤儿自愈 + `wait_sec<=300` + 批量 `turnout_status`）、`hooks.json` + `server/hook_runner.py`（`PreInvocation` 去重注入 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`）与 `turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）（73/73 单测全过）
+- [x] 自动化测试矩阵（`tests/` 共 73 个测试全部通过，覆盖 `await` 看门狗联动与孤儿自愈、Worktree 隐式基底与非 HEAD 冲突校验、`hooks.json` 生命周期钩子、结构化 Brief 与 `turnoutctl await`、对话/项目隔离、MCP 并发派发、DSH 沙箱与 `ro` 强制、任务路由、看门狗、自动合入回滚、多槽位密钥库与 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -60,8 +61,11 @@
 | MCP 并发与 DSH Windows ACL | 旧版 `turnout_mcp.py` 单线程循环在并发 `wait_sec>0` 时串行阻塞，但若把所有工具无差别扔进线程池会导致 `set_modes`→`list` 乱序竞态；DSH `workspace-write` 在非提权 Windows Worktree 跑 `pwsh` 触发 `SetNamedSecurityInfoW` Win32 Error 5 | 仅对长耗时阻塞工具（`turnout_run` / `turnout_ui_models`）走线程池并发、本地状态读写在主读取线程线性执行并用 `_STDOUT_LOCK` 保护输出；DSH 开放 `danger-full-access` 预设供隔离 Worktree 选用，且 `ro` 模式始终强制 `read-only` |
 | 仓库 `AGENTS.md` 误伤子代理 | `dsh`/`opencode` 自动加载根目录 `AGENTS.md` 中的主控规则，导致子代理多跑 3–5 步通读 `PROGRESS.md`/`API_SPEC.md` 浪费 1.5w–3w Token | Turnout 执行层对新会话默认注入 ~80-token `HEADLESS_WORKER_PREAMBLE`（默认常开，不在 UI 暴露冗余开关，仅留 `config.json`/CLI 隐藏覆写），同时在 `AGENTS.md` 声明子代理豁免 |
 | 侧栏 `aux_pane` 被单任务卡劫持 | `turnout_status` 声明为 `aux_pane` 入口后，主控调 `turnout_status(job_id)` 会把 `job_id` 推入已打开的侧栏 iframe，旧前端无条件 `setInlineJobId(jid)` 致侧栏塌缩为单卡且 `lockedInlineId` 切不回 | 依据 MCP Apps `hostContext.containerDimensions.maxHeight`（仅内嵌对话卡有该字段）+ 面板态锁定区分 `panel`/`inline`，`panel` 收到 `job_id` 仅在总控面板内聚焦高亮而不切 `InlineJobCard`，且「总控面板」按钮彻底清空 `inlineJobId` |
+| Worktree 非 `HEAD` 基底冲突校验与 CRLF | `worktree_base="workspace"` 从主工作区隐式提交建 Worktree 后，`is_file_dirty_in_repo` 对比的是旧 `HEAD` 会误报 `APPLY_CONFLICT`；Windows `core.autocrlf=true` 会改写临时索引换行符 | 临时索引阶段与 Worktree 检出均传 `-c core.autocrlf=false -c core.safecrlf=false` 保原始字节；`apply_worktree_changes` 在 `base_commit != HEAD` 时改为比对主工作区当前 SHA-256 与 `git cat-file -p <base_commit>:<rel>` |
+| 插件 `hooks.json` 位置与热发现 | 临时 `.agents/hooks.json` 在已运行 Turn 内不会热加载；原生插件必须把 `hooks.json` 放插件根目录且 `server/hook_runner.py` 需同时兼容直接 `turnout_run` 与 `call_mcp_tool` 包装格式 | `hooks.json` 置于插件根目录（同步拷贝至本机插件目录生效）；`PreToolUse` `matcher` 匹配 `.*(mcp|turnout).*` 并双格式解析 `toolCall`；`PreInvocation` 借 `scratch/.turnout_hook_state.json` 按配置指纹去重防刷屏 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：完成 v1.4.0 调用架构升级（全程经 Turnout 两波共 4 个并发子任务 + 零轮询后台自动唤醒自举过关，73/73 单测全过并同步本机部署）：落地 `turnoutctl await` 后台事件唤醒（动态对齐 `max(job.timeout_sec)+15s` + `ORPHANED_JOB` 孤儿进程自愈）与 `wait_sec<=300`/批量 `turnout_status`、插件 `hooks.json` + `server/hook_runner.py`（`PreInvocation` 动态状态去重注入 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`）与 `turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`），并收口正交无冲突优先级规则。
 - `2026-12-21`：完成 v1.3.0 升级（全程经 Turnout 两波共 7 个并发子任务 18s–107s 一次自举过关，56/56 单测 + `tsc` 0 错 + 919.9 KB 面板构建全通过并同步本机部署）：落地 `conversation_id`/`repo_root` 作用域隔离与面板「当前对话 / 当前项目 / 全部」联动筛选、可开关 80-token 无头工人前置声明、DSH `danger-full-access` 预设（解 Windows Worktree ACL 5）、MCP 线程池并发派发（`turnout_run`/`turnout_ui_models` 非阻塞 + 状态写入有序）与 Surgical Brief 技能升级。
 - `2026-12-21`：完成 v1.2.0 升级（50/50 单测 + `tsc` 0 错 + 915.6 KB 单文件面板构建全通过并同步本机部署）：落地连接层/路由层分离的 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、目标不可用降级并附 `warning`）、双时钟活动看门狗（`idle_timeout_sec=90s` + `default_timeout_sec=300s` + 实时步数遥测）与超时/停止 Worktree 部分改动「审阅应用」抢救，修复顶卡多后端显示错配、`limits.default_timeout_sec` 死配置及 `DshAdapter.default_config()` 硬编码模型残留。
 - `2026-12-21`：完成 v1.1 核心升级（全程经 Turnout 并发自举，43/43 单测 + 907.9 KB 单文件面板构建全通过）：落地后门 `apply_policy`（审阅/自动合入 + SHA-256 快照与冲突回退）、多后端 `routing.{cheap,strong,ro}` 分流路由、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 防递归守卫、`session_id` 续接透出与跨后端/未合入工作树保护，并根修 `_monitor()` 与 `wait_sec` 竞态。
