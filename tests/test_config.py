@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -47,6 +48,96 @@ class TestConfig(unittest.TestCase):
             with self.assertRaises(config.TurnoutError) as ctx2:
                 config.set_modes(delegation_level="ultra", data_dir=Path(tmp))
             self.assertEqual(ctx2.exception.code, "INVALID_ARGUMENT")
+
+    def test_load_config_validation_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "config.json").write_text(
+                json.dumps(
+                    {
+                        "apply_policy": "yolo",
+                        "limits": {
+                            "headless_preamble": "false",
+                            "worktree_base": "invalid-base",
+                        },
+                        "backends": ["not", "a", "dict"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg, exists, _ = config.load_config(data)
+            self.assertTrue(exists)
+            self.assertEqual(cfg["apply_policy"], "review")
+            self.assertIs(cfg["limits"]["headless_preamble"], True)
+            self.assertEqual(cfg["limits"]["worktree_base"], "workspace")
+            self.assertIsInstance(cfg["backends"], dict)
+
+            (data / "config.json").write_text(
+                json.dumps(
+                    {
+                        "limits": {"headless_preamble": False, "worktree_base": "head"},
+                        "backends": {
+                            "broken": "not-a-dict",
+                            "opencode": {
+                                "enabled": False,
+                                "type": "opencode",
+                                "command": "opencode",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg2, _, _ = config.load_config(data)
+            self.assertNotIn("broken", cfg2["backends"])
+            self.assertIn("opencode", cfg2["backends"])
+            self.assertIs(cfg2["limits"]["headless_preamble"], False)
+            self.assertEqual(cfg2["limits"]["worktree_base"], "head")
+
+    def test_validate_cwd_rejects_null_byte_as_invalid_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(config.validate_cwd(tmp), Path(tmp).resolve())
+            with self.assertRaises(config.TurnoutError) as ctx:
+                config.validate_cwd(str(Path(tmp) / "bad\x00name"))
+            self.assertEqual(ctx.exception.code, "INVALID_CWD")
+            with self.assertRaises(config.TurnoutError) as ctx2:
+                config.validate_cwd("relative/path")
+            self.assertEqual(ctx2.exception.code, "INVALID_CWD")
+
+    def test_auto_model_discovery_skips_unavailable_enabled_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            cfg = {
+                "version": 1,
+                "default_backend": "auto",
+                "backends": {
+                    "broken": {
+                        "enabled": True,
+                        "type": "dsh",
+                        "command": "definitely-missing-cli-xyz-1984",
+                        "profile": "headless",
+                        "extra_args": [],
+                    },
+                    "working": {
+                        "enabled": True,
+                        "type": "dsh",
+                        "command": sys.executable,
+                        "profile": "headless",
+                        "extra_args": [],
+                    },
+                },
+            }
+            config.save_config(cfg, data)
+            calls: list[str] = []
+
+            def _fake_list_models(backend, bcfg, env=None):
+                calls.append(backend)
+                return {"backend": backend, "models": []}
+
+            with mock.patch("server.adapters.list_models_for_backend", side_effect=_fake_list_models):
+                res = config.list_backend_models("auto", data_dir=data)
+            self.assertEqual(calls, ["working"])
+            self.assertEqual(res["backend"], "working")
 
     def test_secret_redaction(self) -> None:
         raw = "Authorization: Bearer abcdefghij12345 sk-1234567890abcdef API_KEY=supersecretvalue"

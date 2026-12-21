@@ -3,7 +3,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import server.snapshot as snapshot_module
 from server.config import TurnoutError
 from server.snapshot import apply_worktree_changes, sha256_file, undo_snapshot
 from server.worktree import create_worktree, remove_worktree
@@ -284,6 +286,183 @@ class TestSnapshot(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, "APPLY_CONFLICT")
                 self.assertTrue((repo / "dir_target").is_dir())
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_apply_rejects_missing_worktree_file_without_deleting_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_missing_wt", repo, data_dir=data)
+            try:
+                original = (repo / "mod.txt").read_bytes()
+                (wt / "mod.txt").unlink()
+                fake_changes = [{"path": "mod.txt", "status": " M", "op": "modified"}]
+                with patch("server.snapshot.get_changed_files", return_value=fake_changes):
+                    with self.assertRaises(TurnoutError) as ctx:
+                        apply_worktree_changes(
+                            "job_snap_missing_wt", repo_root, wt, commit, force=True, data_dir=data
+                        )
+                self.assertEqual(ctx.exception.code, "APPLY_CONFLICT")
+                self.assertEqual((repo / "mod.txt").read_bytes(), original)
+                self.assertFalse((data / "snapshots" / "job_snap_missing_wt").exists())
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_apply_rollback_failure_retains_tmp_snap_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_rbfail", repo, data_dir=data)
+            try:
+                original_mod = (repo / "mod.txt").read_bytes()
+                new_mod = b"new mod bytes\n"
+                (wt / "mod.txt").write_bytes(new_mod)
+                (wt / "zz_new.txt").write_bytes(b"new file\n")
+                real_write = snapshot_module._write_bytes_atomic
+
+                def flaky_write(target: Path, data_bytes: bytes) -> None:
+                    if target.name == "zz_new.txt":
+                        raise OSError("simulated apply write failure")
+                    if target.name == "mod.txt" and data_bytes == original_mod:
+                        raise OSError("simulated rollback write failure")
+                    real_write(target, data_bytes)
+
+                with patch("server.snapshot._write_bytes_atomic", side_effect=flaky_write):
+                    with self.assertRaises(TurnoutError) as ctx:
+                        apply_worktree_changes(
+                            "job_snap_rbfail", repo_root, wt, commit, data_dir=data
+                        )
+                self.assertEqual(ctx.exception.code, "APPLY_ROLLBACK_FAILED")
+                tmp_snap_dir = Path(ctx.exception.details["tmp_snap_dir"])
+                self.assertTrue(tmp_snap_dir.is_dir())
+                self.assertTrue((tmp_snap_dir / "backups" / "mod.txt").is_file())
+                self.assertTrue(
+                    any(item["path"] == "mod.txt" for item in ctx.exception.details["rollback_errors"])
+                )
+                self.assertEqual((repo / "mod.txt").read_bytes(), new_mod)
+                self.assertFalse((repo / "zz_new.txt").exists())
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_undo_rejects_corrupted_backup_hash_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_corrupt", repo, data_dir=data)
+            try:
+                (wt / "mod.txt").write_bytes(b"post apply bytes\n")
+                (wt / "created_extra.txt").write_bytes(b"created\n")
+                apply_worktree_changes("job_snap_corrupt", repo_root, wt, commit, data_dir=data)
+                manifest_path = data / "snapshots" / "job_snap_corrupt" / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                mod_entry = next(entry for entry in manifest["files"] if entry["path"] == "mod.txt")
+                backup_path = manifest_path.parent / mod_entry["backup_relpath"]
+                backup_path.write_bytes(b"corrupted backup bytes\n")
+
+                with self.assertRaises(TurnoutError) as ctx:
+                    undo_snapshot("job_snap_corrupt", data_dir=data)
+                self.assertEqual(ctx.exception.code, "SNAPSHOT_CORRUPT")
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"post apply bytes\n")
+                self.assertEqual((repo / "created_extra.txt").read_bytes(), b"created\n")
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_undo_mid_failure_rolls_back_to_applied_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_undofail", repo, data_dir=data)
+            try:
+                (wt / "mod.txt").write_bytes(b"post apply mod\n")
+                (wt / "del.txt").unlink()
+                (wt / "zz_created.txt").write_bytes(b"post apply created\n")
+                apply_worktree_changes("job_snap_undofail", repo_root, wt, commit, data_dir=data)
+                self.assertFalse((repo / "del.txt").exists())
+
+                real_write = snapshot_module._write_bytes_atomic
+                state = {"failed": False}
+
+                def flaky_write(target: Path, data_bytes: bytes) -> None:
+                    if (
+                        target.name == "mod.txt"
+                        and not state["failed"]
+                        and data_bytes != b"post apply mod\n"
+                    ):
+                        state["failed"] = True
+                        raise OSError("simulated undo write failure")
+                    real_write(target, data_bytes)
+
+                with patch("server.snapshot._write_bytes_atomic", side_effect=flaky_write):
+                    with self.assertRaises(OSError):
+                        undo_snapshot("job_snap_undofail", data_dir=data)
+                self.assertTrue(state["failed"])
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"post apply mod\n")
+                self.assertFalse((repo / "del.txt").exists())
+                self.assertEqual((repo / "zz_created.txt").read_bytes(), b"post apply created\n")
+                leftover = [
+                    path
+                    for path in (data / "snapshots").iterdir()
+                    if path.name.startswith(".job_snap_undofail.undo.")
+                ]
+                self.assertEqual(leftover, [])
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_apply_rejects_missing_base_commit_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_nobase", repo, data_dir=data)
+            try:
+                original = (repo / "mod.txt").read_bytes()
+                (wt / "mod.txt").write_bytes(b"changed\n")
+
+                with self.assertRaises(TurnoutError) as ctx:
+                    apply_worktree_changes("job_snap_nobase", repo_root, wt, "", data_dir=data)
+                self.assertEqual(ctx.exception.code, "APPLY_CONFLICT")
+                self.assertEqual((repo / "mod.txt").read_bytes(), original)
+                self.assertFalse((data / "snapshots" / "job_snap_nobase").exists())
+
+                with patch(
+                    "server.snapshot.get_head_commit",
+                    side_effect=TurnoutError("WORKTREE_ERROR", "no head"),
+                ):
+                    with self.assertRaises(TurnoutError) as ctx2:
+                        apply_worktree_changes("job_snap_nobase", repo_root, wt, commit, data_dir=data)
+                self.assertEqual(ctx2.exception.code, "APPLY_CONFLICT")
+                self.assertEqual((repo / "mod.txt").read_bytes(), original)
+
+                res = apply_worktree_changes(
+                    "job_snap_nobase", repo_root, wt, "", force=True, data_dir=data
+                )
+                self.assertEqual(res["count"], 1)
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"changed\n")
             finally:
                 remove_worktree(repo, wt, data_dir=data)
 

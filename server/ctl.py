@@ -41,6 +41,22 @@ from server.jobs import (  # noqa: E402
     undo_job,
 )
 
+_SUCCESS_JOB_STATUSES = frozenset({"completed", "applied"})
+_TERMINAL_JOB_STATUSES = frozenset(
+    {"completed", "applied", "reverted", "failed", "timed_out", "stopped", "discarded"}
+)
+
+
+def _await_exit_code(res: dict[str, Any]) -> int:
+    if res.get("timed_out"):
+        return 124
+    jobs = [j for j in (res.get("jobs") or []) if isinstance(j, dict)]
+    statuses = [str(j.get("status") or "") for j in jobs]
+    if statuses and all(s in _TERMINAL_JOB_STATUSES for s in statuses):
+        if any(s not in _SUCCESS_JOB_STATUSES for s in statuses):
+            return 1
+    return 0
+
 
 def _estimate_tokens(text: str) -> int:
     # Conservative heuristic for English/JSON/code mixes (~3.6 chars/token)
@@ -97,8 +113,9 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 sys.stdout.flush()
             offset = int(res.get("next_offset", offset))
             if res.get("status") != "running" and res.get("eof"):
-                print(f"\n[turnoutctl] 任务已结束：{res.get('status')}")
-                return 0
+                final_status = str(res.get("status") or "")
+                print(f"\n[turnoutctl] 任务已结束：{final_status}")
+                return 0 if final_status in _SUCCESS_JOB_STATUSES else 1
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("\n[turnoutctl] 已退出日志跟踪（后台任务不受影响）。")
@@ -126,9 +143,10 @@ def _cmd_await(args: argparse.Namespace) -> int:
         tail_chars=args.tail,
     )
     timed_out = bool(res.get("timed_out"))
+    exit_code = _await_exit_code(res)
     if args.json:
         _print_json(res)
-        return 124 if timed_out else 0
+        return exit_code
     for j in res.get("jobs") or []:
         changed = j.get("changed_files") or []
         print(
@@ -164,7 +182,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
             )
     if timed_out:
         print("[AWAIT TIMEOUT] 部分任务仍在运行中。")
-    return 124 if timed_out else 0
+    return exit_code
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -384,7 +402,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             if action == "set-timeouts":
-                _require_range("--idle", args.idle, 0, 600)
+                if args.idle is not None and args.idle != 0 and not (15 <= args.idle <= 600):
+                    raise TurnoutError("INVALID_ARGUMENT", "--idle 必须为 0 或 15-600。")
                 _require_range("--hard", args.hard, 30, 1800)
                 _require_range("--max-steps", args.max_steps, 0, 200)
                 lim: dict[str, Any] = {}
@@ -416,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(exc.to_dict(), ensure_ascii=False), file=sys.stderr)
         return 1
     except Exception as exc:
-        print(f"未预期错误：{exc}", file=sys.stderr)
+        print(f"未预期错误：{type(exc).__name__}（详情已脱敏）", file=sys.stderr)
         return 1
 
 

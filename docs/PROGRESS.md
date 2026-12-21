@@ -4,12 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.2 全仓审查 Wave A 安全与核心边界修复完成（166/166 单测全过）：① 根治 P0 Windows Node `.cmd` shim（如 `dsh.cmd`）回落 `cmd.exe` 命令注入（`resolve_executable_argv` 解包原生 `.exe` 或 `[node.exe, entry.js]`，拒绝无法解包的 `.cmd`/`.bat`/`.ps1`，`session_id`/`profile` 严格白名单校验）；② 加固 `opencode` `ro` 模式（强制 `--agent plan`、禁自定义 agent、拦 `--worktree`/`-w`）与 `worktree` 删除强校验（严格限定 `${PLUGIN_DATA}/worktrees/` 内且禁 symlink 越界）；③ 补全 `secret_vault` Git/信任链高危环境变量黑名单；④ 加固 `hook_runner` 单端行读拦截、持锁写合并、可信 `conversation_id` 覆写与否定语境收紧；⑤ 加固 `turnout_mcp` 畸形 JSON-RPC 防崩、版本协商、`force` 严格布尔解析与参数校验；⑥ 修复 `dsh` `turn_end` 重复计步、`opencode` `step_finish(tool-calls)` 相位保持及看门狗 `effective_idle` 超时文案。
+- **当前阶段**：v1.4.2 全仓审查 Wave A（基线 `6157e9f`）与 Wave B 均已修复通过（197/197 单测全过）：① 新建统一跨进程锁与抗共享冲突读底座 `server/file_lock.py`（线程重入 `RLock` + Windows `msvcrt`/POSIX `flock` + `read_text_with_retry`/`read_json_with_retry`），根治 Windows 跨进程读 `job_*.json` 瞬时 `PermissionError`；② `snapshot.py` 升级跨进程仓锁、`apply` 写前登记与回滚失败保留 `tmp_snap_dir`、`undo` 备份 `pre_sha256` 校验与暂存回滚、禁止 `wt_file` 缺失降级删除与缺失 `base_commit` 静默放行；③ `jobs.py` 全面接入任务锁/仓锁/读重试、外部 `stop_requested` 保留变更供抢救、POSIX `SIGTERM->SIGKILL` 校验 `pid>0`、收尾心跳续期与回收 `ORPHANED_JOB` 清空旧 `error`、时钟回拨宽限保护与消除 `start_job` 僵尸 `running`/临时文件泄漏；④ `secret_vault.py` 跨进程锁、空 vault 禁止回退 legacy `.env`、`.env` 写入失败回滚与带时间戳 `0600` 损坏备份；⑤ `config.py` 跨进程锁与字段/路径严格校验，`ctl.py` `await`/`watch` 失败终态返回退出码 `1` 并修正 `--idle` 校验。
 - **下一步动作**：
-  1. 推进全仓审查 **Wave B**（统一跨进程文件锁、快照回滚/撤销事务与 `pre_sha256` 校验、`jobs.py` 外部 `stop`/孤儿回收/僵尸态收敛）。
-  2. 推进 **Wave C**（前端 `api.ts` 24 并发限流与禁 iframe Mock、`App.tsx` 日志竞态、`SettingsDrawer` 清除后端硬编码与密钥草稿清理、全仓版本号/CI/文档校准），全量提交后发版 v1.4.2。
+  1. 提交 Wave B 基线并推进 **Wave C**（前端 `api.ts` 24 并发限流/超时/禁 iframe Mock、`App.tsx` 日志竞态、`SettingsDrawer` 清除硬编码后端与密钥草稿清理、键盘无障碍并重编 `ui/panel.html`；同步 `server/__init__.py`/`docs/API_SPEC.md`/`docs/PRD.md`/`README.md`/`rules/AGENTS.md` 与 CI）。
+  2. Wave C 验证并提交后，按需同步部署插件并发布 v1.4.2 Release。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：确认是否按计划提交 Wave A 基线并继续推进 Wave B。
+- **待用户决策**：确认是否提交 Wave B 基线并直接推进 Wave C。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -36,7 +36,7 @@
 | :--- | :--- | :--- |
 | Windows `python3` | `WindowsApps\python3.exe` 为微软商店占位符，执行无输出失败 | 本机与 `mcp_config.json` 默认使用 `python`（3.14.7）；POSIX `bin/turnoutctl` 自动优先 `python3` |
 | Windows npm shim | `opencode`/`dsh` 在 PATH 中指向 `.ps1`/`.cmd`，Node shim 经 `cmd.exe` 执行未校验参数（如 `session_id`）存在命令注入风险 | `resolve_executable_argv()` 解包为原生 `.exe` 或 `[node.exe, entry.js]`，拒绝无法解包的 `.cmd`/`.bat`/`.ps1`；`session_id`/`profile` 走 `validate_cli_token` 白名单校验，严格 `shell=False` |
-| Windows `os.replace` 竞态 | 轮询读取 `job_*.json` 时偶发 `PermissionError [WinError 32]` | `atomic_write_text()` 内置短暂退避重试，且 `jobs.py` 读写加 `_JOB_IO_LOCK` |
+| Windows `os.replace` 竞态 | 跨进程轮询读取 `job_*.json`/配置时偶发 `PermissionError [WinError 5/32]`，仅靠进程内锁无法防止 MCP 与 CLI 相互覆写 | 统一收口至 `server/file_lock.py`：`interprocess_file_lock`/`require_file_lock`（线程重入 `RLock` + `msvcrt`/`flock`）+ `read_text_with_retry`/`read_json_with_retry` 退避读 + `atomic_write_text()` |
 | `stop_job()` 时序 | `terminate_process_tree()` 返回时 `_monitor` 线程尚未写回 `stopped` | `stop_job()` 等待 `_MONITOR_THREADS[job_id].join()` 并显式关闭 `proc.stdout` |
 | 后端范围（v1.0） | 初期做 5 类适配器易成半成品；`dsh` 未入 `PATH` | v1.0 聚焦 `opencode` + `dsh`（均已完成可插拔适配器与真实无头端到端验证） |
 | `${PLUGIN_DATA}` 路径对齐 | Antigravity 实际传入 `~/.gemini/antigravity/plugin_data/agy-turnout`，CLI 回退路径若不对齐会分裂两份配置 | `get_data_dir()` 在未显式传环境变量时优先探测 `~/.gemini/antigravity/plugin_data/agy-turnout` |
@@ -71,7 +71,8 @@
 | 跨 Worktree `session_id` 路径强绑定 | `opencode`（`Location not found`）与 `dsh`（`recorded in wt1, not wt2`）均将会话硬绑定至创建时的 `cwd`；跨 Worktree 或 `ro → rw` 传 `session_id` 在 1.5–1.9s 内直接报错 | `session_id` 仅允许同后端、同 `cwd`（如连续 `ro → ro` 追问且 `steps <= 12`）复用，严禁跨 `ro → rw` 或跨 Worktree 传递 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
-- `2026-12-21`：完成全仓审查 Wave A 安全与核心边界修复（166/166 单测全过）：根治 Windows Node `.cmd` shim（`dsh.cmd`）命令注入 P0，加固 `opencode` `ro`/Worktree 删除路径/`secret_vault` 环境变量黑名单/`hook_runner` 单端读与锁合并/`turnout_mcp` 畸形请求与 `force` 布尔解析，并修复 `dsh` `turn_end` 计步与看门狗相位/文案缺陷。
+- `2026-12-21`：完成全仓审查 Wave B 跨进程锁与事务一致性硬化（197/197 单测全过）：新建 `server/file_lock.py` 统一接入 `snapshot`/`jobs`/`secret_vault`/`config`，加固 `apply`/`undo` 回滚事务与备份 `pre_sha256` 校验，收敛 `jobs` 外部 `stop`/孤儿回收/僵尸态与时钟回拨保护，修复空 vault 密钥复活及 `ctl await` 非零失败退出码。
+- `2026-12-21`：完成全仓审查 Wave A 安全与核心边界修复（基线 `6157e9f`，166/166 单测全过）：根治 Windows Node `.cmd` shim（`dsh.cmd`）命令注入 P0，加固 `opencode` `ro`/Worktree 删除路径/`secret_vault` 环境变量黑名单/`hook_runner` 单端读与锁合并/`turnout_mcp` 畸形请求与 `force` 布尔解析，并修复 `dsh` `turn_end` 计步与看门狗相位/文案缺陷。
 - `2026-12-21`：完成 v1.4.2 稳定化与降本收口（139/139 单测全过）：实盘验证 `PreToolUse` 原生硬门禁（超行与并发文件锁均实时 `deny`）；提交基线 `b735c4f`；根治 `auto_apply > 15s` 误判 `ORPHANED_JOB` 竞态（120s 存活监控宽限 + 终态回收）；清除核心层 `default="opencode"` 兜底；落地 L1/L2/L3 异常分级与 5–12 步甜点规范，瘦身 `AGENTS.md` 约 46%。
 - `2026-12-21`：落地 v1.4.2（基线 `b735c4f`，136/136 单测 + 935.4 KB 面板）：`PreToolUse` 原生硬门禁、`StreamSignal` / `parse_log_events` 适配层全解耦、实时计时器/TPS、完整提示词折叠预览、结构化「执行过程」时间线与异常任务必报闭环。
 - `2026-12-21`：完成全仓 Review（5 路并发只读自举）与 v1.4.1 安全稳定性全面硬化（109/109 单测 + 921.8 KB 面板）：相位感知看门狗、`stdin` 防死锁、孤儿自愈 CAS、`WaitForSingleObject` 判活、CRLF `git hash-object` 假冲突根治。

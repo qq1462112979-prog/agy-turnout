@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from server.file_lock import read_text_with_retry, require_file_lock
+
 VALID_DISPATCH_MODES = ("auto", "manual")
 VALID_VIEW_MODES = ("minimal", "monitor")
 VALID_DELEGATION_LEVELS = ("conservative", "balanced", "aggressive", "max")
@@ -190,12 +192,17 @@ def validate_job_id(job_id: str) -> str:
 def validate_cwd(cwd: str) -> Path:
     if not isinstance(cwd, str) or not cwd.strip():
         raise TurnoutError("INVALID_CWD", "cwd 不能为空。")
-    raw = Path(cwd)
-    if not raw.is_absolute():
-        raise TurnoutError("INVALID_CWD", f"cwd 必须是绝对路径：{cwd}")
-    resolved = raw.resolve()
-    if not resolved.exists() or not resolved.is_dir():
-        raise TurnoutError("INVALID_CWD", f"cwd 不存在或不是目录：{resolved}")
+    try:
+        raw = Path(cwd)
+        if not raw.is_absolute():
+            raise TurnoutError("INVALID_CWD", "cwd 必须是绝对路径。")
+        resolved = raw.resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            raise TurnoutError("INVALID_CWD", "cwd 不存在或不是目录。")
+    except TurnoutError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise TurnoutError("INVALID_CWD", "cwd 路径非法或无法解析。") from exc
     return resolved
 
 
@@ -298,13 +305,17 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     if not path.exists():
         return copy.deepcopy(DEFAULT_CONFIG), False, path
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(read_text_with_retry(path, encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise TurnoutError("CONFIG_INVALID", f"读取或解析 config.json 失败：{exc}", {"path": str(path)}) from exc
     if not isinstance(raw, dict):
         raise TurnoutError("CONFIG_INVALID", "config.json 顶层必须是 JSON 对象。", {"path": str(path)})
     cfg = _deep_merge(DEFAULT_CONFIG, raw)
     cfg["routing"] = normalize_routing(raw.get("routing")) if "routing" in raw else copy.deepcopy(DEFAULT_ROUTING)
+    backends = cfg.get("backends")
+    if not isinstance(backends, dict):
+        backends = {}
+    cfg["backends"] = {name: bcfg for name, bcfg in backends.items() if isinstance(bcfg, dict)}
     limits = cfg.get("limits")
     if not isinstance(limits, dict):
         limits = {}
@@ -324,7 +335,10 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     if steps is None or not (0 <= steps <= 500):
         steps = DEFAULT_MAX_STEPS
     limits["max_steps"] = steps
-    limits["headless_preamble"] = bool(limits.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE))
+    preamble = limits.get("headless_preamble")
+    limits["headless_preamble"] = preamble if isinstance(preamble, bool) else DEFAULT_HEADLESS_PREAMBLE
+    worktree_base = limits.get("worktree_base")
+    limits["worktree_base"] = worktree_base if worktree_base in VALID_WORKTREE_BASES else DEFAULT_WORKTREE_BASE
 
     if cfg.get("dispatch_mode") not in VALID_DISPATCH_MODES:
         cfg["dispatch_mode"] = DEFAULT_CONFIG["dispatch_mode"]
@@ -332,6 +346,8 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
         cfg["delegation_level"] = DEFAULT_CONFIG["delegation_level"]
     if cfg.get("view_mode") not in VALID_VIEW_MODES:
         cfg["view_mode"] = DEFAULT_CONFIG["view_mode"]
+    if cfg.get("apply_policy") not in VALID_APPLY_POLICIES:
+        cfg["apply_policy"] = DEFAULT_CONFIG["apply_policy"]
     return cfg, True, path
 
 
@@ -348,32 +364,34 @@ def set_modes(
     apply_policy: str | None = None,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
-    cfg, _, path = load_config(data_dir)
-    if dispatch_mode is not None:
-        if dispatch_mode not in VALID_DISPATCH_MODES:
-            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 dispatch_mode：{dispatch_mode}")
-        cfg["dispatch_mode"] = dispatch_mode
-    if view_mode is not None:
-        if view_mode not in VALID_VIEW_MODES:
-            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 view_mode：{view_mode}")
-        cfg["view_mode"] = view_mode
-    if delegation_level is not None:
-        if delegation_level not in VALID_DELEGATION_LEVELS:
-            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 delegation_level：{delegation_level}")
-        cfg["delegation_level"] = delegation_level
-    if apply_policy is not None:
-        if apply_policy not in VALID_APPLY_POLICIES:
-            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 apply_policy：{apply_policy}")
-        cfg["apply_policy"] = apply_policy
-    save_config(cfg, data_dir)
-    return {
-        "dispatch_mode": cfg["dispatch_mode"],
-        "delegation_level": cfg["delegation_level"],
-        "view_mode": cfg["view_mode"],
-        "apply_policy": cfg.get("apply_policy", "review"),
-        "config_path": str(path),
-        "rules_sync": "skipped_pending_poc",
-    }
+    ddir = data_dir or get_data_dir()
+    with require_file_lock(ddir / "locks" / "config.lock", timeout_sec=10.0, resource_label="config.json"):
+        cfg, _, path = load_config(ddir)
+        if dispatch_mode is not None:
+            if dispatch_mode not in VALID_DISPATCH_MODES:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 dispatch_mode：{dispatch_mode}")
+            cfg["dispatch_mode"] = dispatch_mode
+        if view_mode is not None:
+            if view_mode not in VALID_VIEW_MODES:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 view_mode：{view_mode}")
+            cfg["view_mode"] = view_mode
+        if delegation_level is not None:
+            if delegation_level not in VALID_DELEGATION_LEVELS:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 delegation_level：{delegation_level}")
+            cfg["delegation_level"] = delegation_level
+        if apply_policy is not None:
+            if apply_policy not in VALID_APPLY_POLICIES:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 apply_policy：{apply_policy}")
+            cfg["apply_policy"] = apply_policy
+        save_config(cfg, ddir)
+        return {
+            "dispatch_mode": cfg["dispatch_mode"],
+            "delegation_level": cfg["delegation_level"],
+            "view_mode": cfg["view_mode"],
+            "apply_policy": cfg.get("apply_policy", "review"),
+            "config_path": str(path),
+            "rules_sync": "skipped_pending_poc",
+        }
 
 
 def _wrapper_source_candidates(resolved: Path) -> list[Path]:
@@ -455,7 +473,35 @@ def save_backend_settings(
     default_model: str | None = None,
     limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Update non-secret backend settings in config.json."""
+    """Update non-secret backend settings in config.json under the config lock."""
+    ddir = data_dir or get_data_dir()
+    with require_file_lock(ddir / "locks" / "config.lock", timeout_sec=10.0, resource_label="config.json"):
+        return _save_backend_settings_locked(
+            backend=backend,
+            enabled=enabled,
+            default_backend=default_backend,
+            cheap_model=cheap_model,
+            strong_model=strong_model,
+            mode_options=mode_options,
+            routing=routing,
+            data_dir=ddir,
+            default_model=default_model,
+            limits=limits,
+        )
+
+
+def _save_backend_settings_locked(
+    backend: str | None = None,
+    enabled: bool | None = None,
+    default_backend: str | None = None,
+    cheap_model: str | None = None,
+    strong_model: str | None = None,
+    mode_options: dict[str, Any] | None = None,
+    routing: dict[str, Any] | None = None,
+    data_dir: Path | None = None,
+    default_model: str | None = None,
+    limits: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     cfg, _, path = load_config(data_dir)
     backends = cfg.setdefault("backends", {})
 
@@ -586,7 +632,17 @@ def resolve_default_models_backend(cfg: dict[str, Any] | None = None) -> str:
     if default and default.lower() != "auto" and isinstance(backends.get(default), dict):
         return default
     for name, bcfg in backends.items():
-        if isinstance(bcfg, dict) and bool(bcfg.get("enabled", False)):
+        if not isinstance(bcfg, dict) or not bool(bcfg.get("enabled", False)):
+            continue
+        exe_path, _ = resolve_executable(str(bcfg.get("command", "") or "").strip())
+        if exe_path is None:
+            continue
+        return str(name)
+    for name, bcfg in backends.items():
+        if not isinstance(bcfg, dict):
+            continue
+        exe_path, _ = resolve_executable(str(bcfg.get("command", "") or "").strip())
+        if exe_path is not None:
             return str(name)
     for name in backends.keys():
         return str(name)

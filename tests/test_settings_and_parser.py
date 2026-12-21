@@ -249,9 +249,10 @@ class TestSettingsAndParser(unittest.TestCase):
                 config.load_secrets(ddir)
             self.assertEqual(ctx.exception.code, "CONFIG_INVALID")
             self.assertEqual(vault.read_text(encoding="utf-8"), corrupt)
-            backup = ddir / "secrets_vault.json.corrupt"
-            self.assertTrue(backup.exists())
-            self.assertEqual(backup.read_text(encoding="utf-8"), corrupt)
+            backups = sorted(ddir.glob("secrets_vault.json.corrupt.*"))
+            self.assertEqual(len(backups), 1)
+            self.assertFalse((ddir / "secrets_vault.json.corrupt").exists())
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), corrupt)
 
             malformed = json.dumps({"version": 1, "slots": "not-a-list"})
             vault.write_text(malformed, encoding="utf-8")
@@ -259,7 +260,99 @@ class TestSettingsAndParser(unittest.TestCase):
                 config.list_secret_slots(data_dir=ddir)
             self.assertEqual(ctx2.exception.code, "CONFIG_INVALID")
             self.assertEqual(vault.read_text(encoding="utf-8"), malformed)
-            self.assertEqual(backup.read_text(encoding="utf-8"), malformed)
+            backups = sorted(ddir.glob("secrets_vault.json.corrupt.*"))
+            self.assertEqual(len(backups), 2)
+            self.assertIn(corrupt, {p.read_text(encoding="utf-8") for p in backups})
+            self.assertIn(malformed, {p.read_text(encoding="utf-8") for p in backups})
+
+    def test_empty_vault_does_not_fallback_to_legacy_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            (ddir / ".env").write_text(
+                "DEEPSEEK_API_KEY=sk-legacy-revived\nOPENCODE_API_KEY=sk-legacy-opencode\n",
+                encoding="utf-8",
+            )
+            (ddir / "secrets_vault.json").write_text(
+                json.dumps({"version": 1, "slots": []}), encoding="utf-8"
+            )
+            self.assertEqual(config.load_secrets(ddir), {})
+            self.assertEqual(config.load_secrets(ddir, backend="dsh"), {})
+            self.assertEqual(config.list_secret_slots(data_dir=ddir), [])
+            with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}, clear=False):
+                cleared = config.clear_secret("DEEPSEEK_API_KEY", data_dir=ddir)
+            self.assertFalse(cleared["configured"])
+            self.assertEqual(config.load_secrets(ddir), {})
+
+    def test_env_sync_failure_rolls_back_vault(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            config.set_secret("DEEPSEEK_API_KEY", "sk-keep-1", data_dir=ddir)
+            vault = ddir / "secrets_vault.json"
+            before_vault = vault.read_text(encoding="utf-8")
+            before_env = (ddir / ".env").read_text(encoding="utf-8")
+            with mock.patch.object(secret_vault, "_write_env_file", side_effect=OSError("disk full")):
+                with self.assertRaises(config.TurnoutError):
+                    config.set_secret("OPENCODE_API_KEY", "sk-new-2", data_dir=ddir, backend="opencode")
+            self.assertEqual(vault.read_text(encoding="utf-8"), before_vault)
+            self.assertEqual((ddir / ".env").read_text(encoding="utf-8"), before_env)
+            self.assertEqual(config.load_secrets(ddir), {"DEEPSEEK_API_KEY": "sk-keep-1"})
+
+            with mock.patch.object(secret_vault, "_write_env_file", side_effect=OSError("disk full")):
+                with self.assertRaises(config.TurnoutError):
+                    config.clear_secret("DEEPSEEK_API_KEY", data_dir=ddir)
+            self.assertEqual(vault.read_text(encoding="utf-8"), before_vault)
+            self.assertEqual(config.load_secrets(ddir), {"DEEPSEEK_API_KEY": "sk-keep-1"})
+
+    def test_invalid_slot_timestamp_is_treated_as_corrupt_vault(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            vault = ddir / "secrets_vault.json"
+            payload = {
+                "version": 1,
+                "slots": [
+                    {
+                        "id": "sec_00000001",
+                        "backend": "dsh",
+                        "env_key": "DEEPSEEK_API_KEY",
+                        "label": "slot",
+                        "value": "sk-test",
+                        "active": True,
+                        "created_at": "not-a-timestamp",
+                        "updated_at": 1000.0,
+                    }
+                ],
+            }
+            raw_text = json.dumps(payload)
+            vault.write_text(raw_text, encoding="utf-8")
+            with self.assertRaises(config.TurnoutError) as ctx:
+                config.load_secrets(ddir)
+            self.assertEqual(ctx.exception.code, "CONFIG_INVALID")
+            self.assertEqual(vault.read_text(encoding="utf-8"), raw_text)
+            backups = sorted(ddir.glob("secrets_vault.json.corrupt.*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), raw_text)
+
+    def test_delete_specific_slot_keeps_global_slot_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
+                config.add_secret_slot(
+                    "OPENAI_API_KEY", "sk-global", backend="*", label="global", data_dir=ddir
+                )
+                specific = config.add_secret_slot(
+                    "OPENAI_API_KEY", "sk-opencode", backend="opencode", label="specific", data_dir=ddir
+                )
+                deleted = config.delete_secret_slot(specific["id"], data_dir=ddir)
+                self.assertTrue(deleted["configured"])
+
+                specific2 = config.add_secret_slot(
+                    "OPENAI_API_KEY", "sk-opencode-2", backend="opencode", label="specific2", data_dir=ddir
+                )
+                cleared = config.clear_secret("OPENAI_API_KEY", data_dir=ddir, backend="opencode")
+                self.assertTrue(cleared["configured"])
+                self.assertEqual(cleared["source"], "vault")
+                self.assertEqual(config.load_secrets(ddir, backend="opencode"), {"OPENAI_API_KEY": "sk-global"})
+                self.assertEqual(specific2["env_key"], "OPENAI_API_KEY")
 
     def test_save_backend_settings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

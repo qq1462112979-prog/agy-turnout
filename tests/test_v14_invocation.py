@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import io
+import json
 import os
 import sys
 import tempfile
@@ -279,6 +280,77 @@ class TestV14Invocation(unittest.TestCase):
                 self.assertEqual(rc_cfg, 0)
                 loaded = config.load_config(data)[0]
                 self.assertEqual(loaded.get("limits", {}).get("worktree_base"), "head")
+
+    def test_ctl_await_failure_exit_codes_and_watch(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            for jid, status in (
+                ("job_fail_ctl", "failed"),
+                ("job_timeout_ctl", "timed_out"),
+                ("job_stop_ctl", "stopped"),
+            ):
+                log_file = config.logs_dir(data) / f"{jid}.log"
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                log_file.write_text("sample log line\n", encoding="utf-8")
+                self._save_fake_job(data, jid, status=status, log_path=str(log_file))
+            self._save_fake_job(data, "job_applied_ctl", status="applied")
+            self._save_fake_job(data, "job_ok_ctl", status="completed")
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                for jid in ("job_fail_ctl", "job_timeout_ctl", "job_stop_ctl"):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc_text = ctl.main(["await", jid, "--timeout", "1"])
+                    self.assertEqual(rc_text, 1, jid)
+                    self.assertIn("status=", buf.getvalue())
+                    buf_json = io.StringIO()
+                    with contextlib.redirect_stdout(buf_json):
+                        rc_json = ctl.main(["await", jid, "--timeout", "1", "--json"])
+                    self.assertEqual(rc_json, 1, jid)
+                    payload = json.loads(buf_json.getvalue())
+                    self.assertEqual(payload["jobs"][0]["job_id"], jid)
+
+                for jid in ("job_ok_ctl", "job_applied_ctl"):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc_ok = ctl.main(["await", jid, "--timeout", "1", "--json"])
+                    self.assertEqual(rc_ok, 0, jid)
+
+                buf_watch = io.StringIO()
+                with contextlib.redirect_stdout(buf_watch):
+                    rc_watch = ctl.main(["watch", "job_fail_ctl"])
+                self.assertEqual(rc_watch, 1)
+                self.assertIn("任务已结束：failed", buf_watch.getvalue())
+
+    def test_ctl_idle_boundary_validation(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                for bad in ("1", "5", "14", "-1", "601"):
+                    err = io.StringIO()
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                        rc = ctl.main(["config", "set-timeouts", "--idle", bad])
+                    self.assertNotEqual(rc, 0, bad)
+                    self.assertIn("INVALID_ARGUMENT", err.getvalue(), bad)
+                for good in ("0", "15", "600"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc = ctl.main(["config", "set-timeouts", "--idle", good])
+                    self.assertEqual(rc, 0, good)
+                loaded = config.load_config(data)[0]
+                self.assertEqual(loaded["limits"]["idle_timeout_sec"], 600)
+
+    def test_ctl_unexpected_exception_is_sanitized(self) -> None:
+        secret = "sk-super-secret-value-1234567890"
+        err = io.StringIO()
+        with patch("server.ctl.list_jobs", side_effect=RuntimeError(f"boom {secret}")):
+            with contextlib.redirect_stderr(err):
+                rc = ctl.main(["list"])
+        self.assertEqual(rc, 1)
+        text = err.getvalue()
+        self.assertIn("RuntimeError", text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn("Traceback", text)
 
     def test_v14_mcp_validation_and_batch_any_done(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

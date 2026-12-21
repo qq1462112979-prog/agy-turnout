@@ -3,31 +3,23 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import stat
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from server.config import TurnoutError, atomic_write_json, snapshots_dir, validate_job_id
+from server.config import (
+    TurnoutError,
+    atomic_write_json,
+    get_data_dir,
+    snapshots_dir,
+    validate_job_id,
+)
+from server.file_lock import read_json_with_retry, repo_lock_path, require_file_lock
 from server.worktree import get_changed_files, get_head_commit, is_file_dirty_in_repo, read_blob_at_commit
-
-_REPO_LOCKS_GUARD = threading.Lock()
-_REPO_LOCKS: dict[str, threading.Lock] = {}
-
-
-def _repo_lock(repo_root: Path) -> threading.Lock:
-    key = str(Path(repo_root).resolve())
-    with _REPO_LOCKS_GUARD:
-        lock = _REPO_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _REPO_LOCKS[key] = lock
-        return lock
 
 
 def sha256_file(path: Path) -> str:
@@ -183,7 +175,12 @@ def apply_worktree_changes(
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Check conflicts, snapshot raw bytes of main workspace files, and apply worktree edits."""
-    with _repo_lock(repo_root):
+    ddir = data_dir or get_data_dir()
+    with require_file_lock(
+        repo_lock_path(ddir, repo_root),
+        timeout_sec=30.0,
+        resource_label=str(repo_root),
+    ):
         return _apply_worktree_changes_locked(
             job_id,
             repo_root,
@@ -215,6 +212,12 @@ def _apply_worktree_changes_locked(
         head_commit = get_head_commit(repo_root)
     except TurnoutError:
         head_commit = ""
+    if not force and (not base_commit or not head_commit):
+        raise TurnoutError(
+            "APPLY_CONFLICT",
+            "缺少 Worktree 基准 commit 或无法获取当前仓库 HEAD，无法校验主工作区冲突，已中止合入（如确认覆盖请传 --force）。",
+            {"base_commit": base_commit, "head_commit": head_commit},
+        )
     use_base_blob_check = bool(base_commit and head_commit and base_commit != head_commit)
 
     conflicts: list[str] = []
@@ -231,6 +234,9 @@ def _apply_worktree_changes_locked(
 
         if _is_unsafe_target(wt_file):
             unsafe.append(f"{rel}（Worktree 目标不是普通文件）")
+            continue
+        if item["op"] != "deleted" and (not wt_file.exists() or not wt_file.is_file()):
+            unsafe.append(f"{rel}（Worktree 目标文件不存在或不是普通文件）")
             continue
         if _is_unsafe_target(repo_file):
             unsafe.append(f"{rel}（主工作区目标不是普通文件）")
@@ -302,6 +308,8 @@ def _apply_worktree_changes_locked(
                 raise TurnoutError("APPLY_CONFLICT", f"主工作区目标不是普通文件：{rel}")
             if _is_unsafe_target(wt_file):
                 raise TurnoutError("APPLY_CONFLICT", f"Worktree 目标不是普通文件：{rel}")
+            if op != "deleted" and (not wt_file.exists() or not wt_file.is_file()):
+                raise TurnoutError("APPLY_CONFLICT", f"Worktree 目标文件不存在或不是普通文件：{rel}")
 
             if op == "created" and not repo_file.exists():
                 manifest_files.append({"path": rel, "op": "created", "post_sha256": None})
@@ -310,7 +318,7 @@ def _apply_worktree_changes_locked(
                 backup_path = _safe_join(tmp_snap_dir, backup_rel)
                 backup_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(repo_file, backup_path)
-                effective_op = "deleted" if op == "deleted" or not wt_file.exists() else "modified"
+                effective_op = "deleted" if op == "deleted" else "modified"
                 manifest_files.append(
                     {
                         "path": rel,
@@ -336,16 +344,17 @@ def _apply_worktree_changes_locked(
             if _is_unsafe_target(repo_file):
                 raise TurnoutError("APPLY_CONFLICT", f"主工作区目标不是普通文件：{rel}")
             if op == "deleted":
+                applied_records.append(entry)
                 if repo_file.exists():
                     repo_file.unlink()
                     _cleanup_empty_parents(repo_file, repo_root)
             else:
                 if _is_unsafe_target(wt_file) or not wt_file.is_file():
-                    raise TurnoutError("APPLY_CONFLICT", f"Worktree 目标不是普通文件：{rel}")
+                    raise TurnoutError("APPLY_CONFLICT", f"Worktree 目标文件不存在或不是普通文件：{rel}")
                 raw_bytes = wt_file.read_bytes()
+                applied_records.append(entry)
                 _write_bytes_atomic(repo_file, raw_bytes)
                 entry["post_sha256"] = sha256_file(repo_file)
-            applied_records.append(entry)
 
         manifest = {
             "version": 1,
@@ -380,24 +389,36 @@ def _apply_worktree_changes_locked(
             "snapshot_path": str(_manifest_path(job_id, data_dir)),
             "count": len(manifest_files),
         }
-    except Exception:
+    except Exception as exc:
         if not switched:
-            # Best-effort rollback for partial apply; one failed entry must not block the rest.
+            rollback_errors: list[dict[str, str]] = []
             for entry in reversed(applied_records):
+                rel = entry.get("path", "")
                 try:
-                    rel = entry["path"]
                     repo_file = _safe_join(repo_root, rel)
                     backup_rel = entry.get("backup_relpath")
                     if backup_rel:
                         backup_path = _safe_join(tmp_snap_dir, backup_rel)
-                        if backup_path.exists():
-                            _write_bytes_atomic(repo_file, backup_path.read_bytes())
+                        if not backup_path.exists():
+                            raise TurnoutError("SNAPSHOT_MISSING", f"回滚备份文件丢失：{rel}")
+                        _write_bytes_atomic(repo_file, backup_path.read_bytes())
                     elif entry.get("op") == "created" and not repo_file.is_dir() and not repo_file.is_symlink():
                         if repo_file.exists():
                             repo_file.unlink(missing_ok=True)
                             _cleanup_empty_parents(repo_file, repo_root)
-                except Exception:
-                    continue
+                except Exception as rollback_exc:
+                    rollback_errors.append({"path": rel, "error": str(rollback_exc)})
+            if rollback_errors:
+                raise TurnoutError(
+                    "APPLY_ROLLBACK_FAILED",
+                    f"合入失败且回滚未完全成功，已保留临时快照目录以供人工抢救：{tmp_snap_dir}",
+                    {
+                        "original_error": str(exc),
+                        "original_code": getattr(exc, "code", None),
+                        "rollback_errors": rollback_errors,
+                        "tmp_snap_dir": str(tmp_snap_dir),
+                    },
+                ) from exc
             _remove_tree_quiet(tmp_snap_dir)
         raise
 
@@ -408,9 +429,14 @@ def undo_snapshot(job_id: str, force: bool = False, data_dir: Path | None = None
     if not mpath.exists():
         raise TurnoutError("SNAPSHOT_MISSING", f"未找到任务 {job_id} 的快照清单。")
 
-    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest = read_json_with_retry(mpath)
     repo_root = Path(manifest["repo_root"]).resolve()
-    with _repo_lock(repo_root):
+    ddir = data_dir or get_data_dir()
+    with require_file_lock(
+        repo_lock_path(ddir, repo_root),
+        timeout_sec=30.0,
+        resource_label=str(repo_root),
+    ):
         return _undo_snapshot_locked(job_id, force, mpath, manifest, repo_root)
 
 
@@ -485,23 +511,88 @@ def _undo_snapshot_locked(
                 pass
         except OSError as exc:
             raise TurnoutError("SNAPSHOT_MISSING", f"快照备份文件不可读：{backup_path}") from exc
+        pre_sha256 = entry.get("pre_sha256")
+        if pre_sha256:
+            try:
+                actual_sha256 = sha256_file(backup_path)
+            except OSError as exc:
+                raise TurnoutError("SNAPSHOT_MISSING", f"快照备份文件不可读：{backup_path}") from exc
+            if actual_sha256 != pre_sha256:
+                raise TurnoutError(
+                    "SNAPSHOT_CORRUPT",
+                    f"快照备份文件 SHA-256 校验不匹配，已中止撤回：{rel}",
+                    {"path": rel, "expected": pre_sha256, "actual": actual_sha256},
+                )
         backups[rel] = backup_path
 
+    rollback_dir = Path(
+        tempfile.mkdtemp(dir=str(snap_dir.parent), prefix=f".{snap_dir.name}.undo.", suffix=".tmp")
+    )
+    stage_root = rollback_dir / "files"
+    rollback_records: list[dict[str, Any]] = []
     restored: list[str] = []
     removed: list[str] = []
-    for entry in files:
-        rel = entry["path"]
-        op = entry["op"]
-        repo_file = _safe_join(repo_root, rel)
-        if op == "created":
-            if repo_file.exists():
-                repo_file.unlink()
-                _cleanup_empty_parents(repo_file, repo_root)
-                removed.append(rel)
-        else:
-            backup_path = backups[rel]
-            _write_bytes_atomic(repo_file, backup_path.read_bytes())
-            restored.append(rel)
+    try:
+        stage_root.mkdir(parents=True, exist_ok=True)
+        for idx, entry in enumerate(files):
+            rel = entry["path"]
+            repo_file = _safe_join(repo_root, rel)
+            record: dict[str, Any] = {
+                "path": rel,
+                "op": entry["op"],
+                "existed": False,
+                "stage_path": None,
+            }
+            if repo_file.exists() and repo_file.is_file():
+                stage_path = stage_root / f"{idx}.bin"
+                shutil.copy2(repo_file, stage_path)
+                record["existed"] = True
+                record["stage_path"] = stage_path
+            rollback_records.append(record)
+
+        for entry in files:
+            rel = entry["path"]
+            op = entry["op"]
+            repo_file = _safe_join(repo_root, rel)
+            if op == "created":
+                if repo_file.exists():
+                    repo_file.unlink()
+                    _cleanup_empty_parents(repo_file, repo_root)
+                    removed.append(rel)
+            else:
+                backup_path = backups[rel]
+                _write_bytes_atomic(repo_file, backup_path.read_bytes())
+                restored.append(rel)
+    except Exception as exc:
+        rollback_errors: list[dict[str, str]] = []
+        for record in reversed(rollback_records):
+            rel = record["path"]
+            try:
+                repo_file = _safe_join(repo_root, rel)
+                if record["existed"]:
+                    stage_path = record.get("stage_path")
+                    if stage_path is None or not Path(stage_path).is_file():
+                        raise TurnoutError("SNAPSHOT_MISSING", f"撤回回滚暂存文件丢失：{rel}")
+                    _write_bytes_atomic(repo_file, Path(stage_path).read_bytes())
+                elif repo_file.exists() and repo_file.is_file() and not repo_file.is_symlink():
+                    repo_file.unlink()
+                    _cleanup_empty_parents(repo_file, repo_root)
+            except Exception as rollback_exc:
+                rollback_errors.append({"path": rel, "error": str(rollback_exc)})
+        if rollback_errors:
+            raise TurnoutError(
+                "UNDO_ROLLBACK_FAILED",
+                f"撤回失败且自动恢复未完全成功，已保留暂存目录以供人工抢救：{rollback_dir}",
+                {
+                    "original_error": str(exc),
+                    "original_code": getattr(exc, "code", None),
+                    "rollback_errors": rollback_errors,
+                    "rollback_dir": str(rollback_dir),
+                },
+            ) from exc
+        _remove_tree_quiet(rollback_dir)
+        raise
+    _remove_tree_quiet(rollback_dir)
 
     return {
         "job_id": job_id,

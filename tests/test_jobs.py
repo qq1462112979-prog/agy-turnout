@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from server import adapters, config, jobs
+from server.config import TurnoutError
 
 
 class TestJobs(unittest.TestCase):
@@ -33,6 +35,26 @@ class TestJobs(unittest.TestCase):
             },
         }
         config.save_config(cfg, data_dir)
+
+    def _init_git_repo(self, root: Path) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+
+        def _git(*args: str) -> None:
+            subprocess.run(
+                ["git", *args],
+                cwd=str(root),
+                check=True,
+                capture_output=True,
+                shell=False,
+            )
+
+        _git("init")
+        _git("config", "user.name", "Turnout Test")
+        _git("config", "user.email", "turnout-test@example.com")
+        _git("config", "core.autocrlf", "false")
+        (root / "hello.txt").write_bytes(b"v1\n")
+        _git("add", "hello.txt")
+        _git("commit", "-m", "init hello")
 
     def test_large_output_truncated_and_secret_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -621,6 +643,308 @@ class TestJobs(unittest.TestCase):
                     current = jobs.load_job(job_id, data_dir=data)
                     if current.get("status") == "running":
                         jobs.stop_job(job_id, data_dir=data)
+
+    def test_start_job_prep_failure_leaves_no_zombie_and_cleans_plan_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            self._write_cfg(data)
+
+            temp_file = Path(tmp) / "prompt_tmp.txt"
+            temp_file.write_text("tmp", encoding="utf-8")
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", "print('never')"],
+                resolved_command=sys.executable,
+                cleanup_files=(str(temp_file),),
+            )
+            with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                    with mock.patch("server.jobs.build_child_env", side_effect=RuntimeError("env boom")):
+                        with self.assertRaises(TurnoutError) as ctx:
+                            jobs.start_job(str(work), "prep fail", mode="ro", wait_sec=0, data_dir=data)
+            self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+            self.assertFalse(temp_file.exists())
+            self.assertEqual(jobs.list_jobs(data_dir=data), [])
+            self.assertEqual(list(config.jobs_dir(data).glob("job_*.json")), [])
+
+            temp_file2 = Path(tmp) / "prompt_tmp2.txt"
+            temp_file2.write_text("tmp", encoding="utf-8")
+            fake_plan2 = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", "print('never')"],
+                resolved_command=sys.executable,
+                cleanup_files=(str(temp_file2),),
+            )
+            with mock.patch("server.jobs.build_command", return_value=fake_plan2):
+                with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                    with mock.patch(
+                        "server.jobs.create_worktree",
+                        side_effect=TurnoutError("WORKTREE_FAILED", "no worktree"),
+                    ):
+                        with self.assertRaises(TurnoutError) as ctx2:
+                            jobs.start_job(
+                                str(work),
+                                "prep fail worktree",
+                                mode="rw",
+                                use_worktree=True,
+                                wait_sec=0,
+                                data_dir=data,
+                            )
+            self.assertEqual(ctx2.exception.code, "WORKTREE_FAILED")
+            self.assertFalse(temp_file2.exists())
+            self.assertEqual(jobs.list_jobs(data_dir=data), [])
+
+    def test_monitor_reclaims_orphaned_job_and_clears_error(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            self._write_cfg(data)
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", "print('ok')"],
+                resolved_command=sys.executable,
+            )
+
+            def _overwrite_orphan(log_path, **kwargs):
+                jid = Path(str(log_path)).stem
+                cur = jobs.load_job(jid, data_dir=data)
+                cur["status"] = "failed"
+                cur["error"] = {"code": "ORPHANED_JOB", "message": "premature"}
+                cur["finished_at"] = time.time()
+                jobs.save_job(cur, data_dir=data)
+                return {"summary": "final summary", "session_id": None, "usage": None}
+
+            with mock.patch("server.jobs.parse_ndjson_summary", side_effect=_overwrite_orphan):
+                with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                    with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res = jobs.start_job(
+                            str(work), "reclaim orphan", mode="ro", wait_sec=10, data_dir=data
+                        )
+            self.assertEqual(res["status"], "completed")
+            self.assertIsNone(res["error"])
+            persisted = jobs.load_job(res["job_id"], data_dir=data)
+            self.assertEqual(persisted["status"], "completed")
+            self.assertIsNone(persisted.get("error"))
+
+    def test_orphan_grace_clock_rollback_uses_monotonic_elapsed(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            dead_proc = subprocess.Popen([sys.executable, "-c", "pass"], shell=False)
+            dead_proc.wait(timeout=10)
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            job_id = "job_clock_rollback"
+            jobs.save_job(
+                {
+                    "job_id": job_id,
+                    "status": "running",
+                    "pid": dead_proc.pid,
+                    "monitor_pid": os.getpid(),
+                    "created_at": now_wall,
+                    "last_activity_at": now_wall - 10.0,
+                    "changed_files": [],
+                },
+                data_dir=data,
+            )
+            job_path = jobs._job_path(job_id, data)
+            os.utime(job_path, (now_wall - 10.0, now_wall - 10.0))
+            job = jobs.load_job(job_id, data_dir=data)
+            with mock.patch("server.jobs.time.time", return_value=now_wall - 1000.0):
+                result = jobs._try_reconcile_orphaned_job(
+                    job_id,
+                    job,
+                    {job_id: now_mono - 130.0},
+                    now_mono,
+                    orphan_grace_sec=0.05,
+                    tail_chars=1500,
+                    data_dir=data,
+                )
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual((result.get("error") or {}).get("code"), "ORPHANED_JOB")
+
+            job_id2 = "job_clock_rollback_recent"
+            jobs.save_job(
+                {
+                    "job_id": job_id2,
+                    "status": "running",
+                    "pid": dead_proc.pid,
+                    "monitor_pid": os.getpid(),
+                    "created_at": now_wall,
+                    "last_activity_at": now_wall - 10.0,
+                    "changed_files": [],
+                },
+                data_dir=data,
+            )
+            job_path2 = jobs._job_path(job_id2, data)
+            os.utime(job_path2, (now_wall - 10.0, now_wall - 10.0))
+            job2 = jobs.load_job(job_id2, data_dir=data)
+            with mock.patch("server.jobs.time.time", return_value=now_wall - 1000.0):
+                result2 = jobs._try_reconcile_orphaned_job(
+                    job_id2,
+                    job2,
+                    {job_id2: now_mono - 10.0},
+                    now_mono,
+                    orphan_grace_sec=0.05,
+                    tail_chars=1500,
+                    data_dir=data,
+                )
+            self.assertEqual(result2["status"], "running")
+
+    def test_external_stop_requested_preserves_changed_files(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            data.mkdir()
+            self._init_git_repo(repo)
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; Path('hello.txt').write_text('v2\\n', encoding='utf-8'); print('done')",
+                ],
+                resolved_command=sys.executable,
+            )
+
+            def _mark_stop(log_path, **kwargs):
+                jid = Path(str(log_path)).stem
+                cur = jobs.load_job(jid, data_dir=data)
+                cur["stop_requested"] = True
+                jobs.save_job(cur, data_dir=data)
+                return {
+                    "summary": "final summary",
+                    "session_id": None,
+                    "usage": {"input_tokens": 2, "output_tokens": 5},
+                }
+
+            try:
+                with mock.patch("server.jobs.parse_ndjson_summary", side_effect=_mark_stop):
+                    with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                        with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                            res = jobs.start_job(
+                                str(repo),
+                                "write then external stop",
+                                mode="rw",
+                                use_worktree=True,
+                                wait_sec=10,
+                                data_dir=data,
+                            )
+                self.assertEqual(res["status"], "stopped")
+                self.assertIsNone(res["error"])
+                self.assertEqual(res["changed_files"], ["hello.txt"])
+                self.assertEqual(res["summary"], "final summary")
+                self.assertIsNotNone(res["usage"])
+                persisted = jobs.load_job(res["job_id"], data_dir=data)
+                self.assertEqual(persisted["status"], "stopped")
+                self.assertEqual(persisted.get("changed_files"), ["hello.txt"])
+                self.assertEqual((repo / "hello.txt").read_text(encoding="utf-8"), "v1\n")
+            finally:
+                from server.worktree import remove_worktree
+
+                wt_root = config.worktrees_dir(data)
+                if wt_root.exists():
+                    for child in wt_root.iterdir():
+                        if child.is_dir():
+                            remove_worktree(repo, child, data_dir=data)
+
+    def test_stream_heartbeat_does_not_overwrite_terminal_status(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            self._write_cfg(data)
+            script = (
+                "import time\n"
+                "for i in range(9):\n"
+                "    print(f'line {i}', flush=True)\n"
+                "    time.sleep(0.25)\n"
+            )
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            job_id = None
+            try:
+                with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                    with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res = jobs.start_job(
+                            str(work), "heartbeat guard", mode="ro", wait_sec=0, data_dir=data
+                        )
+                job_id = res["job_id"]
+                cur = jobs.load_job(job_id, data_dir=data)
+                cur["status"] = "stopped"
+                cur["current_activity"] = "terminal-marker"
+                cur["steps_count"] = 99
+                jobs.save_job(cur, data_dir=data)
+
+                time.sleep(1.8)
+                persisted = jobs.load_job(job_id, data_dir=data)
+                self.assertEqual(persisted["status"], "stopped")
+                self.assertEqual(persisted["current_activity"], "terminal-marker")
+                self.assertEqual(persisted["steps_count"], 99)
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    with jobs._LOCK:
+                        thread = jobs._MONITOR_THREADS.get(job_id)
+                    if thread is None or not thread.is_alive():
+                        break
+                    time.sleep(0.05)
+            finally:
+                if job_id:
+                    cur = jobs.load_job(job_id, data_dir=data)
+                    if cur.get("status") == "running":
+                        jobs.stop_job(job_id, data_dir=data)
+
+    def test_job_reads_retry_transient_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            jobs.save_job(
+                {
+                    "job_id": "job_retry_read",
+                    "status": "completed",
+                    "created_at": 1.0,
+                },
+                data_dir=data,
+            )
+            original_read_text = Path.read_text
+            attempts = {"count": 0}
+
+            def _flaky_read_text(self_path, *args, **kwargs):
+                attempts["count"] += 1
+                if attempts["count"] <= 2:
+                    raise PermissionError(13, "sharing violation")
+                return original_read_text(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", _flaky_read_text):
+                loaded = jobs.load_job("job_retry_read", data_dir=data)
+                listed = jobs.list_jobs(data_dir=data)
+            self.assertEqual(loaded["status"], "completed")
+            self.assertEqual(len(listed), 1)
+            self.assertGreaterEqual(attempts["count"], 3)
 
 
 if __name__ == "__main__":

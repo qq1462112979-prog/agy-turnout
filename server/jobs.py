@@ -45,6 +45,12 @@ from server.config import (
     validate_cwd,
     validate_job_id,
 )
+from server.file_lock import (
+    interprocess_file_lock,
+    read_json_with_retry,
+    repo_lock_path,
+    require_file_lock,
+)
 from server.snapshot import apply_worktree_changes, undo_snapshot
 from server.worktree import (
     create_worktree,
@@ -78,6 +84,19 @@ def _log_path(job_id: str, data_dir: Path | None = None) -> Path:
     return logs_dir(data_dir) / f"{validate_job_id(job_id)}.log"
 
 
+def _job_lock_path(job_id: str, data_dir: Path | None = None) -> Path:
+    ddir = data_dir or get_data_dir()
+    return Path(ddir) / "locks" / f"job_{validate_job_id(job_id)}.lock"
+
+
+def _cleanup_plan_files(plan: Any) -> None:
+    for temp_file in getattr(plan, "cleanup_files", None) or []:
+        try:
+            Path(temp_file).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def new_job_id() -> str:
     return f"job_{int(time.time())}_{secrets.token_hex(4)}"
 
@@ -98,8 +117,8 @@ def _find_latest_job_by_session(session_id: str, data_dir: Path) -> dict[str, An
     with _JOB_IO_LOCK:
         for p in jdir.glob("job_*.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                data = read_json_with_retry(p)
+            except (OSError, json.JSONDecodeError, ValueError):
                 continue
             if not isinstance(data, dict) or data.get("session_id") != session_id:
                 continue
@@ -118,7 +137,7 @@ def load_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     with _JOB_IO_LOCK:
         if not path.exists():
             raise TurnoutError("JOB_NOT_FOUND", f"未找到任务：{job_id}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return read_json_with_retry(path)
 
 
 def save_job(job: dict[str, Any], data_dir: Path | None = None) -> Path:
@@ -146,8 +165,8 @@ def list_jobs(
     items: list[dict[str, Any]] = []
     for p in jdir.glob("job_*.json"):
         try:
-            job = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            job = read_json_with_retry(p)
+        except (OSError, json.JSONDecodeError, ValueError):
             continue
         if isinstance(job, dict):
             job["conversation_id"] = job.get("conversation_id")
@@ -292,8 +311,16 @@ def terminate_process_tree(proc: subprocess.Popen[Any], grace_sec: float = 3.0) 
         except subprocess.TimeoutExpired:
             pass
         return
+    if proc.pid <= 0:
+        return
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        return
+    if pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, OSError):
         return
     deadline = time.monotonic() + grace_sec
@@ -302,7 +329,47 @@ def terminate_process_tree(proc: subprocess.Popen[Any], grace_sec: float = 3.0) 
             return
         time.sleep(0.05)
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def _terminate_external_process(pid: Any, grace_sec: float = 1.0) -> None:
+    """Best-effort process-tree kill for a job whose monitor runs in another process."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            shell=False,
+            check=False,
+        )
+        return
+    pgid: int | None = None
+    try:
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, OSError):
+        pgid = None
+    use_group = pgid is not None and pgid > 0 and pgid != os.getpgrp()
+    try:
+        if use_group:
+            os.killpg(pgid, signal.SIGTERM)  # type: ignore[arg-type]
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        return
+    wait_sec = max(0.5, min(float(grace_sec), 1.5))
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return
+        time.sleep(0.05)
+    try:
+        if use_group:
+            os.killpg(pgid, signal.SIGKILL)  # type: ignore[arg-type]
+        else:
+            os.kill(pid, signal.SIGKILL)
     except (ProcessLookupError, OSError):
         pass
 
@@ -598,89 +665,90 @@ def start_job(
     repo_root: Path | None = None
     base_commit: str | None = None
     run_cwd = target_cwd
-
-    if mode == "rw" and use_worktree:
-        supports_kwargs = create_worktree is _ORIG_CREATE_WORKTREE
-        if supports_kwargs:
-            try:
-                params = inspect.signature(create_worktree).parameters
-                supports_kwargs = "worktree_base" in params and "max_file_bytes" in params
-            except (TypeError, ValueError):
-                supports_kwargs = False
-        if supports_kwargs:
-            wt_path, repo_root, base_commit = create_worktree(
-                job_id,
-                target_cwd,
-                data_dir=ddir,
-                worktree_base=worktree_base,
-                max_file_bytes=int(limits.get("max_snapshot_file_bytes", 10485760)),
-            )
-        else:
-            wt_path, repo_root, base_commit = create_worktree(job_id, target_cwd, data_dir=ddir)
-        run_cwd = wt_path
-
     ro_pre_dirty: list[str] | None = None
-    if mode == "ro":
-        try:
-            rr = detect_repo_root(target_cwd)
-            ro_pre_dirty = has_uncommitted_changes(rr)
-            repo_root = rr
-        except TurnoutError:
-            ro_pre_dirty = None
-
-    lpath = _log_path(job_id, ddir)
-    lpath.parent.mkdir(parents=True, exist_ok=True)
-    lpath.write_text("", encoding="utf-8")
-
     started = time.time()
-    job: dict[str, Any] = {
-        "job_id": job_id,
-        "status": "running",
-        "backend": plan.backend,
-        "backend_type": plan.backend_type,
-        "model": plan.model,
-        "mode": mode,
-        "task_type": task_type,
-        "worktree_base": worktree_base,
-        "prompt_preview": _make_prompt_preview(prompt),
-        "prompt": raw_prompt[:65536],
-        "assembled_prompt": effective_prompt[:65536],
-        "prompt_files": list(norm_files),
-        "prompt_context": norm_context[:16384],
-        "prompt_verify": norm_verify[:4096],
-        "current_activity": "",
-        "recent_activities": [],
-        "cwd": str(target_cwd),
-        "run_cwd": str(run_cwd),
-        "repo_root": str(repo_root) if repo_root else None,
-        "base_commit": base_commit,
-        "worktree_path": str(wt_path) if wt_path else None,
-        "session_id": session_id,
-        "conversation_id": conv_id,
-        "timeout_sec": timeout_sec,
-        "idle_timeout_sec": idle_timeout_sec,
-        "steps_count": 0,
-        "last_activity_at": started,
-        "timeout_reason": None,
-        "created_at": started,
-        "finished_at": None,
-        "duration_ms": None,
-        "exit_code": None,
-        "changed_files": [],
-        "summary": "",
-        "log_path": str(lpath),
-        "warning": initial_warning,
-        "auto_applied": False,
-        "error": None,
-        "pid": None,
-    }
-    save_job(job, ddir)
-
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    env = build_child_env(bcfg, data_dir=ddir, backend_name=str(job.get("backend") or ""))
+    lpath = _log_path(job_id, ddir)
+    job: dict[str, Any] = {}
+    persisted_job = False
     use_stdin_pipe = plan.stdin_text is not None
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
 
     try:
+        if mode == "rw" and use_worktree:
+            supports_kwargs = create_worktree is _ORIG_CREATE_WORKTREE
+            if supports_kwargs:
+                try:
+                    params = inspect.signature(create_worktree).parameters
+                    supports_kwargs = "worktree_base" in params and "max_file_bytes" in params
+                except (TypeError, ValueError):
+                    supports_kwargs = False
+            if supports_kwargs:
+                wt_path, repo_root, base_commit = create_worktree(
+                    job_id,
+                    target_cwd,
+                    data_dir=ddir,
+                    worktree_base=worktree_base,
+                    max_file_bytes=int(limits.get("max_snapshot_file_bytes", 10485760)),
+                )
+            else:
+                wt_path, repo_root, base_commit = create_worktree(job_id, target_cwd, data_dir=ddir)
+            run_cwd = wt_path
+
+        if mode == "ro":
+            try:
+                rr = detect_repo_root(target_cwd)
+                ro_pre_dirty = has_uncommitted_changes(rr)
+                repo_root = rr
+            except TurnoutError:
+                ro_pre_dirty = None
+
+        lpath.parent.mkdir(parents=True, exist_ok=True)
+        lpath.write_text("", encoding="utf-8")
+
+        job = {
+            "job_id": job_id,
+            "status": "running",
+            "backend": plan.backend,
+            "backend_type": plan.backend_type,
+            "model": plan.model,
+            "mode": mode,
+            "task_type": task_type,
+            "worktree_base": worktree_base,
+            "prompt_preview": _make_prompt_preview(prompt),
+            "prompt": raw_prompt[:65536],
+            "assembled_prompt": effective_prompt[:65536],
+            "prompt_files": list(norm_files),
+            "prompt_context": norm_context[:16384],
+            "prompt_verify": norm_verify[:4096],
+            "current_activity": "",
+            "recent_activities": [],
+            "cwd": str(target_cwd),
+            "run_cwd": str(run_cwd),
+            "repo_root": str(repo_root) if repo_root else None,
+            "base_commit": base_commit,
+            "worktree_path": str(wt_path) if wt_path else None,
+            "session_id": session_id,
+            "conversation_id": conv_id,
+            "timeout_sec": timeout_sec,
+            "idle_timeout_sec": idle_timeout_sec,
+            "steps_count": 0,
+            "last_activity_at": started,
+            "timeout_reason": None,
+            "created_at": started,
+            "finished_at": None,
+            "duration_ms": None,
+            "exit_code": None,
+            "changed_files": [],
+            "summary": "",
+            "log_path": str(lpath),
+            "warning": initial_warning,
+            "auto_applied": False,
+            "error": None,
+            "pid": None,
+        }
+        env = build_child_env(bcfg, data_dir=ddir, backend_name=str(job.get("backend") or ""))
+        save_job(job, ddir)
+        persisted_job = True
         proc = subprocess.Popen(
             plan.argv,
             cwd=str(run_cwd),
@@ -692,11 +760,21 @@ def start_job(
             start_new_session=(os.name != "nt"),
             creationflags=creationflags,
         )
-    except OSError as exc:
-        job["status"] = "failed"
-        job["error"] = {"code": "ADAPTER_ERROR", "message": f"启动外部 CLI 失败：{exc}"}
-        job["finished_at"] = time.time()
-        save_job(job, ddir)
+    except Exception as exc:
+        if persisted_job and job:
+            job["status"] = "failed"
+            if isinstance(exc, TurnoutError):
+                job["error"] = {"code": exc.code, "message": exc.message}
+            else:
+                job["error"] = {"code": "ADAPTER_ERROR", "message": f"启动外部 CLI 失败：{exc}"}
+            job["finished_at"] = time.time()
+            try:
+                save_job(job, ddir)
+            except Exception:
+                pass
+        _cleanup_plan_files(plan)
+        if isinstance(exc, TurnoutError):
+            raise
         raise TurnoutError("ADAPTER_ERROR", f"启动外部 CLI 失败：{exc}") from exc
 
     job["pid"] = proc.pid
@@ -759,16 +837,20 @@ def start_job(
                                 del recent_activities[:-10]
                     if now_mono - last_flush_mono[0] >= 1.5:
                         last_flush_mono[0] = now_mono
-                        try:
-                            cur = load_job(job_id, ddir)
-                        except TurnoutError:
-                            cur = None
-                        if cur is not None and cur.get("status") == "running":
-                            cur["steps_count"] = steps_count[0]
-                            cur["last_activity_at"] = last_activity_wall[0]
-                            cur["current_activity"] = current_activity[0]
-                            cur["recent_activities"] = list(recent_activities)
-                            save_job(cur, ddir)
+                        with interprocess_file_lock(
+                            _job_lock_path(job_id, ddir), timeout_sec=10.0
+                        ) as acquired:
+                            if acquired:
+                                try:
+                                    cur = load_job(job_id, ddir)
+                                except TurnoutError:
+                                    cur = None
+                                if cur is not None and cur.get("status") == "running":
+                                    cur["steps_count"] = steps_count[0]
+                                    cur["last_activity_at"] = last_activity_wall[0]
+                                    cur["current_activity"] = current_activity[0]
+                                    cur["recent_activities"] = list(recent_activities)
+                                    save_job(cur, ddir)
         finally:
             try:
                 proc.stdout.close()
@@ -784,6 +866,43 @@ def start_job(
         triggered_idle_sec = idle_timeout_sec
         exit_code: int | None = None
         current: dict[str, Any] | None = None
+
+        def _finalization_heartbeat(stop_event: threading.Event, activity: str) -> None:
+            while not stop_event.wait(0.8):
+                ts = time.time()
+                try:
+                    with interprocess_file_lock(
+                        _job_lock_path(job_id, ddir), timeout_sec=1.0
+                    ) as acquired:
+                        if not acquired:
+                            continue
+                        hb_path = _job_path(job_id, ddir)
+                        if not hb_path.exists():
+                            continue
+                        raw_hb = read_json_with_retry(hb_path)
+                        if not isinstance(raw_hb, dict):
+                            continue
+                        hb_status = raw_hb.get("status")
+                        hb_error = raw_hb.get("error")
+                        premature = (
+                            hb_status == "failed"
+                            and isinstance(hb_error, dict)
+                            and hb_error.get("code") == "ORPHANED_JOB"
+                        )
+                        if hb_status == "running":
+                            raw_hb["last_activity_at"] = ts
+                            raw_hb["current_activity"] = activity
+                            atomic_write_json(hb_path, raw_hb)
+                        elif premature:
+                            raw_hb["status"] = "running"
+                            raw_hb["error"] = None
+                            raw_hb["finished_at"] = None
+                            raw_hb["last_activity_at"] = ts
+                            raw_hb["current_activity"] = activity
+                            atomic_write_json(hb_path, raw_hb)
+                except (OSError, json.JSONDecodeError, ValueError):
+                    continue
+
         try:
             while True:
                 rc = proc.poll()
@@ -827,15 +946,18 @@ def start_job(
             # Refresh in-flight finalization state before parsing/applying so external waiters see activity.
             finalize_ts = time.time()
             try:
-                with _JOB_IO_LOCK:
-                    touch_path = _job_path(job_id, ddir)
-                    if touch_path.exists():
-                        raw_touch = json.loads(touch_path.read_text(encoding="utf-8"))
-                        if isinstance(raw_touch, dict) and raw_touch.get("status") == "running":
-                            raw_touch["last_activity_at"] = finalize_ts
-                            raw_touch["current_activity"] = "正在解析结果与应用变更…"
-                            atomic_write_json(touch_path, raw_touch)
-            except (OSError, json.JSONDecodeError):
+                with interprocess_file_lock(
+                    _job_lock_path(job_id, ddir), timeout_sec=10.0
+                ) as acquired:
+                    if acquired:
+                        touch_path = _job_path(job_id, ddir)
+                        if touch_path.exists():
+                            raw_touch = read_json_with_retry(touch_path)
+                            if isinstance(raw_touch, dict) and raw_touch.get("status") == "running":
+                                raw_touch["last_activity_at"] = finalize_ts
+                                raw_touch["current_activity"] = "正在解析结果与应用变更…"
+                                atomic_write_json(touch_path, raw_touch)
+            except (OSError, json.JSONDecodeError, ValueError):
                 pass
             last_activity_wall[0] = max(last_activity_wall[0], finalize_ts)
             current = load_job(job_id, ddir)
@@ -850,8 +972,20 @@ def start_job(
 
             parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=12000)
 
+            disk_stop_requested = False
+            try:
+                raw_disk = read_json_with_retry(_job_path(job_id, ddir))
+                if isinstance(raw_disk, dict):
+                    disk_stop_requested = bool(raw_disk.get("stop_requested"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                disk_stop_requested = False
+            stopped = stopped or disk_stop_requested
+
             if stopped:
                 current["status"] = "stopped"
+                current["error"] = None
+                if disk_stop_requested:
+                    current["stop_requested"] = True
             elif timed_out:
                 current["status"] = "timed_out"
                 if timeout_reason == "idle":
@@ -862,6 +996,7 @@ def start_job(
                     current["error"] = {"code": "TIMEOUT", "message": f"任务超过总时长上限 {timeout_sec}s，已自动终止回收。"}
             elif exit_code == 0:
                 current["status"] = "completed"
+                current["error"] = None
             else:
                 current["status"] = "failed"
                 current["error"] = {"code": "ADAPTER_ERROR", "message": f"外部 CLI 退出码：{exit_code}"}
@@ -907,26 +1042,45 @@ def start_job(
                 ):
                     max_snap = int(latest_cfg.get("limits", {}).get("max_snapshot_file_bytes", 10485760))
                     try:
-                        apply_res = apply_worktree_changes(
-                            job_id=job_id,
-                            repo_root=repo_root,
-                            worktree_path=wt_path,
-                            base_commit=str(base_commit or ""),
-                            force=False,
-                            max_file_bytes=max_snap,
-                            data_dir=ddir,
-                        )
+                        with require_file_lock(
+                            repo_lock_path(ddir, repo_root),
+                            timeout_sec=30.0,
+                        ):
+                            hb_stop = threading.Event()
+                            hb_thread = threading.Thread(
+                                target=_finalization_heartbeat,
+                                args=(hb_stop, "正在自动应用变更（auto_apply）…"),
+                                daemon=True,
+                            )
+                            hb_thread.start()
+                            try:
+                                apply_res = apply_worktree_changes(
+                                    job_id=job_id,
+                                    repo_root=repo_root,
+                                    worktree_path=wt_path,
+                                    base_commit=str(base_commit or ""),
+                                    force=False,
+                                    max_file_bytes=max_snap,
+                                    data_dir=ddir,
+                                )
+                            finally:
+                                hb_stop.set()
+                                hb_thread.join(timeout=2.0)
                         current["status"] = "applied"
                         current["applied_at"] = time.time()
                         current["auto_applied"] = True
                         current["snapshot_path"] = apply_res.get("snapshot_path")
+                        current["error"] = None
                     except TurnoutError as exc:
                         current["status"] = "completed"
+                        current["error"] = None
                         warn_msg = f"自动合入已跳过（{exc.code}：{exc.message}），请在面板审阅后手动应用。"
                         if current.get("warning"):
                             current["warning"] = f"{current['warning']}；{warn_msg}"
                         else:
                             current["warning"] = warn_msg
+                    last_activity_wall[0] = max(last_activity_wall[0], time.time())
+                    current["last_activity_at"] = last_activity_wall[0]
         except Exception as exc:
             if current is None:
                 try:
@@ -955,31 +1109,40 @@ def start_job(
                 except Exception:
                     current = {"job_id": job_id, "status": "failed"}
             try:
-                with _JOB_IO_LOCK:
-                    path = _job_path(job_id, ddir)
-                    latest: dict[str, Any] | None = None
-                    try:
-                        if path.exists():
-                            raw_latest = json.loads(path.read_text(encoding="utf-8"))
-                            if isinstance(raw_latest, dict):
-                                latest = raw_latest
-                    except (OSError, json.JSONDecodeError):
-                        latest = None
-                    latest_status = latest.get("status") if latest is not None else None
-                    latest_error = latest.get("error") if latest is not None else None
-                    premature_orphan = (
-                        latest_status == "failed"
-                        and isinstance(latest_error, dict)
-                        and latest_error.get("code") == "ORPHANED_JOB"
-                    )
-                    if latest is not None and (latest_status == "running" or premature_orphan):
-                        atomic_write_json(path, current)
+                with interprocess_file_lock(
+                    _job_lock_path(job_id, ddir), timeout_sec=10.0
+                ) as acquired:
+                    if acquired:
+                        path = _job_path(job_id, ddir)
+                        latest: dict[str, Any] | None = None
+                        try:
+                            if path.exists():
+                                raw_latest = read_json_with_retry(path)
+                                if isinstance(raw_latest, dict):
+                                    latest = raw_latest
+                        except (OSError, json.JSONDecodeError, ValueError):
+                            latest = None
+                        latest_status = latest.get("status") if latest is not None else None
+                        latest_error = latest.get("error") if latest is not None else None
+                        premature_orphan = (
+                            latest_status == "failed"
+                            and isinstance(latest_error, dict)
+                            and latest_error.get("code") == "ORPHANED_JOB"
+                        )
+                        latest_stop_requested = (
+                            bool(latest.get("stop_requested")) if latest is not None else False
+                        )
+                        if latest_stop_requested:
+                            current["stop_requested"] = True
+                            if current.get("status") not in ("applied",):
+                                current["status"] = "stopped"
+                                current["error"] = None
+                        if latest is not None and (latest_status == "running" or premature_orphan):
+                            if current.get("status") in ("completed", "applied", "stopped"):
+                                current["error"] = None
+                            atomic_write_json(path, current)
             finally:
-                for temp_file in plan.cleanup_files:
-                    try:
-                        Path(temp_file).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                _cleanup_plan_files(plan)
                 with _LOCK:
                     _MONITOR_THREADS.pop(job_id, None)
 
@@ -1135,20 +1298,28 @@ def _try_reconcile_orphaned_job(
         except (TypeError, ValueError):
             last_activity = 0.0
         latest_seen = max(last_activity, job_mtime)
-        if (time.time() - latest_seen) < required_grace:
+        wall_elapsed = time.time() - latest_seen
+        if wall_elapsed < 0 or wall_elapsed > max(required_grace * 10.0, 3600.0):
+            # Wall clock rolled back or jumped abnormally: fall back to monotonic elapsed since
+            # the child was first observed dead instead of trusting wall-clock deltas.
+            if (now_mono - first_seen) < required_grace:
+                return job
+        elif wall_elapsed < required_grace:
             return job
 
     finished = time.time()
-    # Atomic read-check-write under _JOB_IO_LOCK: only overwrite if disk status is still 'running'.
-    with _JOB_IO_LOCK:
+    # Atomic read-check-write under per-job interprocess lock: only overwrite if disk status is still 'running'.
+    with interprocess_file_lock(_job_lock_path(jid, data_dir), timeout_sec=10.0) as acquired:
+        if not acquired:
+            return job
         path = _job_path(jid, data_dir)
         latest: dict[str, Any] | None = None
         try:
             if path.exists():
-                raw_latest = json.loads(path.read_text(encoding="utf-8"))
+                raw_latest = read_json_with_retry(path)
                 if isinstance(raw_latest, dict):
                     latest = raw_latest
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, ValueError):
             latest = None
         if latest is None or latest.get("status") != "running":
             dead_since.pop(jid, None)
@@ -1255,7 +1426,8 @@ def get_job_status(
 
 
 def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
-    job = load_job(job_id, data_dir)
+    ddir = data_dir or get_data_dir()
+    job = load_job(job_id, ddir)
     if job["status"] != "running":
         raise TurnoutError("INVALID_STATE", f"任务当前状态为 {job['status']}，无法停止。")
     with _LOCK:
@@ -1267,20 +1439,75 @@ def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
         terminate_process_tree(proc)
         if mon is not None:
             mon.join(timeout=5.0)
-    elif job.get("pid"):
-        # Best-effort external process-tree kill when invoked from turnoutctl CLI
-        pid = int(job["pid"])
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, shell=False, check=False)
-        else:
+        return get_job_status(job_id, data_dir=ddir)
+
+    child_pid = job.get("pid")
+    monitor_pid = job.get("monitor_pid")
+    mon_alive = (
+        isinstance(monitor_pid, int)
+        and not isinstance(monitor_pid, bool)
+        and monitor_pid > 0
+        and _is_pid_alive(monitor_pid)
+    )
+
+    if mon_alive:
+        # Persist stop_requested before signaling the child so the live monitor can never
+        # race ahead and finalize the job as completed/failed after the child exits.
+        with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{job_id}")
+            latest = load_job(job_id, ddir)
+            if latest.get("status") != "running":
+                raise TurnoutError("INVALID_STATE", f"任务当前状态为 {latest.get('status')}，无法停止。")
+            latest["stop_requested"] = True
+            save_job(latest, ddir)
+        _terminate_external_process(child_pid)
+    else:
+        # Best-effort external process-tree kill when invoked from turnoutctl CLI.
+        _terminate_external_process(child_pid)
+        with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{job_id}")
+            latest = load_job(job_id, ddir)
+            if latest.get("status") != "running":
+                raise TurnoutError("INVALID_STATE", f"任务当前状态为 {latest.get('status')}，无法停止。")
+            finished = time.time()
+            created = float(latest.get("created_at") or finished)
+            latest["status"] = "stopped"
+            latest["finished_at"] = finished
+            latest["duration_ms"] = max(0, int((finished - created) * 1000))
+            latest["error"] = None
+            save_job(latest, ddir)
+
+    if mon_alive and monitor_pid != os.getpid():
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
             try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except OSError:
-                pass
-        job["status"] = "stopped"
-        job["finished_at"] = time.time()
-        save_job(job, data_dir)
-    return get_job_status(job_id, data_dir=data_dir)
+                cur = load_job(job_id, ddir)
+            except TurnoutError:
+                break
+            if cur.get("status") != "running":
+                break
+            if not _is_pid_alive(monitor_pid):
+                break
+            time.sleep(0.05)
+        try:
+            cur = load_job(job_id, ddir)
+        except TurnoutError:
+            cur = {}
+        if cur.get("status") == "running" and not _is_pid_alive(monitor_pid):
+            with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+                if acquired:
+                    latest = load_job(job_id, ddir)
+                    if latest.get("status") == "running":
+                        finished = time.time()
+                        created = float(latest.get("created_at") or finished)
+                        latest["status"] = "stopped"
+                        latest["finished_at"] = finished
+                        latest["duration_ms"] = max(0, int((finished - created) * 1000))
+                        latest["error"] = None
+                        save_job(latest, ddir)
+    return get_job_status(job_id, data_dir=ddir)
 
 
 def diff_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
@@ -1294,8 +1521,9 @@ def diff_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
 
 
 def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> dict[str, Any]:
-    cfg, _, _ = load_config(data_dir)
-    job = load_job(job_id, data_dir)
+    ddir = data_dir or get_data_dir()
+    cfg, _, _ = load_config(ddir)
+    job = load_job(job_id, ddir)
     if job["status"] not in ("completed", "reverted", "timed_out", "stopped"):
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
     if job["status"] in ("timed_out", "stopped") and not bool(job.get("changed_files")):
@@ -1304,32 +1532,76 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
     if not Path(str(job["worktree_path"])).exists():
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 关联的隔离工作树已不存在，无法重新应用。")
+    repo_root = Path(str(job["repo_root"]))
     max_snap = int(cfg.get("limits", {}).get("max_snapshot_file_bytes", 10485760))
-    res = apply_worktree_changes(
-        job_id=job_id,
-        repo_root=Path(job["repo_root"]),
-        worktree_path=Path(job["worktree_path"]),
-        base_commit=str(job.get("base_commit") or ""),
-        force=force,
-        max_file_bytes=max_snap,
-        data_dir=data_dir,
-    )
-    job["status"] = "applied"
-    job["applied_at"] = time.time()
-    job["snapshot_path"] = res.get("snapshot_path")
-    save_job(job, data_dir)
+    with require_file_lock(
+        repo_lock_path(ddir, repo_root),
+        timeout_sec=30.0,
+    ):
+        with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{job_id}")
+            job = load_job(job_id, ddir)
+            if job["status"] not in ("completed", "reverted", "timed_out", "stopped"):
+                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+            if job["status"] in ("timed_out", "stopped") and not bool(job.get("changed_files")):
+                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+            if not job.get("worktree_path") or not job.get("repo_root"):
+                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+            if not Path(str(job["worktree_path"])).exists():
+                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 关联的隔离工作树已不存在，无法重新应用。")
+            res = apply_worktree_changes(
+                job_id=job_id,
+                repo_root=Path(job["repo_root"]),
+                worktree_path=Path(job["worktree_path"]),
+                base_commit=str(job.get("base_commit") or ""),
+                force=force,
+                max_file_bytes=max_snap,
+                data_dir=ddir,
+            )
+            job["status"] = "applied"
+            job["applied_at"] = time.time()
+            job["snapshot_path"] = res.get("snapshot_path")
+            job["error"] = None
+            save_job(job, ddir)
     return {"job_id": job_id, "status": "applied", **res}
 
 
 def undo_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> dict[str, Any]:
-    job = load_job(job_id, data_dir)
+    ddir = data_dir or get_data_dir()
+    job = load_job(job_id, ddir)
     if job["status"] != "applied":
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，无法撤回。")
-    res = undo_snapshot(job_id, force=force, data_dir=data_dir)
-    job["status"] = "reverted"
-    job["reverted_at"] = time.time()
-    save_job(job, data_dir)
-    return {"job_id": job_id, "status": "reverted", **res}
+    repo_root_raw = job.get("repo_root")
+    if not repo_root_raw:
+        try:
+            manifest = read_json_with_retry(snapshots_dir(ddir) / validate_job_id(job_id) / "manifest.json")
+            if isinstance(manifest, dict) and manifest.get("repo_root"):
+                repo_root_raw = manifest["repo_root"]
+        except (OSError, json.JSONDecodeError, ValueError):
+            repo_root_raw = None
+    repo_root = Path(str(repo_root_raw)) if repo_root_raw else None
+
+    def _do_undo() -> dict[str, Any]:
+        with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{job_id}")
+            cur = load_job(job_id, ddir)
+            if cur["status"] != "applied":
+                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {cur['status']}，无法撤回。")
+            res = undo_snapshot(job_id, force=force, data_dir=ddir)
+            cur["status"] = "reverted"
+            cur["reverted_at"] = time.time()
+            save_job(cur, ddir)
+            return {"job_id": job_id, "status": "reverted", **res}
+
+    if repo_root is not None:
+        with require_file_lock(
+            repo_lock_path(ddir, repo_root),
+            timeout_sec=30.0,
+        ):
+            return _do_undo()
+    return _do_undo()
 
 
 def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
@@ -1341,12 +1613,41 @@ def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
         raise TurnoutError("INVALID_STATE", "已合入的任务请先执行 undo 撤回后再丢弃。")
     wt = job.get("worktree_path")
     rr = job.get("repo_root")
-    if wt:
-        remove_worktree(Path(rr) if rr else Path(wt).parent, Path(wt), data_dir=ddir)
-    job["status"] = "discarded"
-    job["worktree_path"] = None
-    save_job(job, ddir)
-    return {"job_id": job_id, "status": "discarded"}
+    lock_repo: Path | None = None
+    if rr:
+        lock_repo = Path(str(rr))
+    elif wt:
+        lock_repo = Path(str(wt)).parent
+
+    def _do_discard() -> dict[str, Any]:
+        with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{job_id}")
+            cur = load_job(job_id, ddir)
+            if cur["status"] == "running":
+                raise TurnoutError("INVALID_STATE", "运行中的任务请先执行 stop。")
+            if cur["status"] == "applied":
+                raise TurnoutError("INVALID_STATE", "已合入的任务请先执行 undo 撤回后再丢弃。")
+            wt_now = cur.get("worktree_path")
+            rr_now = cur.get("repo_root")
+            if wt_now:
+                remove_worktree(
+                    Path(rr_now) if rr_now else Path(wt_now).parent,
+                    Path(wt_now),
+                    data_dir=ddir,
+                )
+            cur["status"] = "discarded"
+            cur["worktree_path"] = None
+            save_job(cur, ddir)
+            return {"job_id": job_id, "status": "discarded"}
+
+    if lock_repo is not None:
+        with require_file_lock(
+            repo_lock_path(ddir, lock_repo),
+            timeout_sec=30.0,
+        ):
+            return _do_discard()
+    return _do_discard()
 
 
 def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
