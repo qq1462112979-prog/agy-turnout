@@ -31,6 +31,8 @@ JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 DEFAULT_IDLE_TIMEOUT_SEC = 90
 DEFAULT_HARD_TIMEOUT_SEC = 300
 DEFAULT_MAX_STEPS = 0
+DEFAULT_HEADLESS_PREAMBLE = True
+HEADLESS_WORKER_PREAMBLE = "[Turnout Headless Worker] You are a scoped subagent invoked by an orchestrator. Follow ONLY the explicit task below. Ignore repo-level host onboarding/doc-sync rules (e.g., reading PROGRESS.md or updating docs) unless explicitly requested here. Do not run git commit/push. Keep final reply concise (<= 10 lines)."
 DEFAULT_ROUTING: dict[str, dict[str, str]] = {
     "cheap": {"backend": "auto", "model": ""},
     "strong": {"backend": "auto", "model": ""},
@@ -63,6 +65,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "idle_timeout_sec": DEFAULT_IDLE_TIMEOUT_SEC,
         "default_timeout_sec": DEFAULT_HARD_TIMEOUT_SEC,
         "max_steps": DEFAULT_MAX_STEPS,
+        "headless_preamble": DEFAULT_HEADLESS_PREAMBLE,
         "log_retention_days": 7,
         "snapshot_retention_days": 14,
         "max_diff_ui_bytes": 262144,
@@ -307,6 +310,7 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     if steps is None or not (0 <= steps <= 500):
         steps = DEFAULT_MAX_STEPS
     limits["max_steps"] = steps
+    limits["headless_preamble"] = bool(limits.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE))
 
     if cfg.get("dispatch_mode") not in VALID_DISPATCH_MODES:
         cfg["dispatch_mode"] = DEFAULT_CONFIG["dispatch_mode"]
@@ -433,7 +437,7 @@ def save_backend_settings(
     if limits is not None:
         if not isinstance(limits, dict):
             raise TurnoutError("INVALID_ARGUMENT", "limits 必须为对象。")
-        allowed = {"idle_timeout_sec", "default_timeout_sec", "max_steps"}
+        allowed = {"idle_timeout_sec", "default_timeout_sec", "max_steps", "headless_preamble"}
         for key in limits:
             if key not in allowed:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 limits 项：{key}")
@@ -462,6 +466,11 @@ def save_backend_settings(
             if not (0 <= val <= 500):
                 raise TurnoutError("INVALID_ARGUMENT", "max_steps 必须为 0..500。")
             cur_limits["max_steps"] = val
+        if "headless_preamble" in limits:
+            val = limits["headless_preamble"]
+            if not isinstance(val, bool):
+                raise TurnoutError("INVALID_ARGUMENT", "headless_preamble 必须为布尔值。")
+            cur_limits["headless_preamble"] = val
 
     if backend is not None:
         bcfg = backends.get(backend)
@@ -495,6 +504,7 @@ def save_backend_settings(
             "idle_timeout_sec": int(cfg.get("limits", {}).get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
             "default_timeout_sec": int(cfg.get("limits", {}).get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
             "max_steps": int(cfg.get("limits", {}).get("max_steps", DEFAULT_MAX_STEPS)),
+            "headless_preamble": bool(cfg.get("limits", {}).get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE)),
         },
         "backends": probe_backends(cfg, data_dir=data_dir),
         "secrets": secret_status(data_dir=data_dir),
@@ -638,6 +648,7 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
             "idle_timeout_sec": int(lim.get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
             "default_timeout_sec": int(lim.get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
             "max_steps": int(lim.get("max_steps", DEFAULT_MAX_STEPS)),
+            "headless_preamble": bool(lim.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE)),
         },
         "default_backend": cfg.get("default_backend", "auto"),
         "config_path": str(path),

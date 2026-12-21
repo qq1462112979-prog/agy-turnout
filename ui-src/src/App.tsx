@@ -18,6 +18,7 @@ import {
 import type {
   ApplyPolicy,
   BackendSummary,
+  ConversationSummary,
   DelegationLevel,
   DiffResponse,
   DispatchMode,
@@ -41,6 +42,29 @@ const APPLY_POLICY_OPTIONS = [
   { value: 'review', label: '审阅合入' },
   { value: 'auto_apply', label: '自动合入' },
 ] as const;
+
+type JobScope = 'conversation' | 'workspace' | 'all';
+
+const SCOPE_OPTIONS = [
+  { value: 'conversation', label: '当前对话' },
+  { value: 'workspace', label: '当前项目' },
+  { value: 'all', label: '全部' },
+] as const;
+
+function normalizePathKey(p?: string | null): string {
+  return (p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function shortConvId(id: string): string {
+  return `#${id.slice(0, 8)}`;
+}
+
+function repoBaseName(p?: string | null): string {
+  const normalized = normalizePathKey(p);
+  if (!normalized) return '';
+  const segments = normalized.split('/');
+  return segments[segments.length - 1] || normalized;
+}
 
 interface DelegationTierMeta {
   level: DelegationLevel;
@@ -133,6 +157,10 @@ export function App() {
   const [visibleJobCount, setVisibleJobCount] = useState(PAGE_STEP);
   const [viewerTab, setViewerTab] = useState<ViewerTab>('summary');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [boundConvId, setBoundConvId] = useState<string | null>(null);
+  const [boundRepoRoot, setBoundRepoRoot] = useState<string | null>(null);
+  const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [jobScope, setJobScope] = useState<JobScope>('all');
 
   // Per-job caches so collapsing accordion cards keep stable content mid-close (zero jump)
   const [logsByJob, setLogsByJob] = useState<Record<string, { text: string; offset: number }>>({});
@@ -153,11 +181,14 @@ export function App() {
   const selectedIdRef = useRef<string | null>(null);
   const inlineJobIdRef = useRef<string | null>(null);
   const userTouchedThemeRef = useRef(false);
+  const userTouchedScopeRef = useRef(false);
   const knownJobIdsRef = useRef<Set<string>>(new Set());
+  const boundConvIdRef = useRef<string | null>(null);
   const logsByJobRef = useRef(logsByJob);
 
   selectedIdRef.current = selectedJobId;
   inlineJobIdRef.current = inlineJobId;
+  boundConvIdRef.current = boundConvId;
   logsByJobRef.current = logsByJob;
 
   useEffect(() => {
@@ -188,7 +219,7 @@ export function App() {
       if (!silent) setLoading((prev) => prev);
       try {
         const targetId = overrideJobId !== undefined ? overrideJobId : selectedIdRef.current;
-        const next = await turnoutApi.getState(targetId ?? undefined);
+        const next = await turnoutApi.getState(targetId ?? undefined, boundConvIdRef.current);
         const prevKnown = knownJobIdsRef.current;
         const freshRunning =
           prevKnown.size > 0
@@ -201,6 +232,13 @@ export function App() {
 
         const lockedInlineId = inlineJobIdRef.current;
         setState(next);
+        const activeCidRaw = next.active_conversation_id;
+        if (activeCidRaw && activeCidRaw.trim() && !boundConvIdRef.current) {
+          const activeCid = activeCidRaw.trim();
+          boundConvIdRef.current = activeCid;
+          setBoundConvId(activeCid);
+          if (!userTouchedScopeRef.current) setJobScope('conversation');
+        }
         if (lockedInlineId) {
           setSelectedJobId(lockedInlineId);
         } else if (freshRunning) {
@@ -236,6 +274,16 @@ export function App() {
           }
         },
         onToolInput: (args) => {
+          if (typeof args.conversation_id === 'string' && args.conversation_id.trim()) {
+            const cid = args.conversation_id.trim();
+            boundConvIdRef.current = cid;
+            setBoundConvId(cid);
+            if (!userTouchedScopeRef.current) setJobScope('conversation');
+          }
+          if (typeof args.cwd === 'string' && args.cwd.trim()) {
+            const cwd = args.cwd.trim();
+            setBoundRepoRoot((prev) => prev ?? cwd);
+          }
           if (typeof args.job_id === 'string' && args.job_id.trim()) {
             const jid = args.job_id.trim();
             setInlineJobId(jid);
@@ -244,6 +292,24 @@ export function App() {
           }
         },
         onToolResult: (structured) => {
+          const cid =
+            (typeof structured.conversation_id === 'string' && structured.conversation_id.trim()) ||
+            (typeof structured.active_conversation_id === 'string' &&
+              structured.active_conversation_id.trim()) ||
+            null;
+          if (cid) {
+            boundConvIdRef.current = cid;
+            setBoundConvId(cid);
+            setSelectedConvId(cid);
+            if (!userTouchedScopeRef.current) setJobScope('conversation');
+          }
+          const rr =
+            (typeof structured.repo_root === 'string' && structured.repo_root.trim()) ||
+            (typeof structured.cwd === 'string' && structured.cwd.trim()) ||
+            null;
+          if (rr) {
+            setBoundRepoRoot(rr);
+          }
           if (typeof structured.job_id === 'string' && structured.job_id.trim()) {
             const jid = structured.job_id.trim();
             setInlineJobId(jid);
@@ -263,16 +329,77 @@ export function App() {
     };
   }, [refreshState, updateConfig]);
 
+  const conversationOptions = useMemo<ConversationSummary[]>(() => {
+    if (state?.conversations && state.conversations.length > 0) {
+      return state.conversations;
+    }
+    const byConv = new Map<string, ConversationSummary>();
+    for (const job of state?.jobs ?? []) {
+      const cid = job.conversation_id;
+      if (typeof cid !== 'string' || !cid.trim()) continue;
+      const key = cid.trim();
+      const createdAt = job.created_at ?? 0;
+      const existing = byConv.get(key);
+      if (existing) {
+        existing.count += 1;
+        if (createdAt > existing.last_at) existing.last_at = createdAt;
+      } else {
+        byConv.set(key, { conversation_id: key, count: 1, last_at: createdAt });
+      }
+    }
+    return Array.from(byConv.values()).sort((a, b) => b.last_at - a.last_at);
+  }, [state?.conversations, state?.jobs]);
+
+  const effectiveConvId =
+    selectedConvId || boundConvId || conversationOptions[0]?.conversation_id || null;
+  const effectiveRepoRoot =
+    boundRepoRoot ||
+    (state?.selected?.repo_root ?? state?.selected?.cwd) ||
+    (state?.jobs[0]?.repo_root ?? state?.jobs[0]?.cwd) ||
+    null;
+
+  const scopedJobs = useMemo(() => {
+    const allJobs = state?.jobs ?? [];
+    if (jobScope === 'conversation' && effectiveConvId) {
+      return allJobs.filter((j) => j.conversation_id === effectiveConvId);
+    }
+    if (jobScope === 'workspace' && effectiveRepoRoot) {
+      const targetKey = normalizePathKey(effectiveRepoRoot);
+      return allJobs.filter((j) => normalizePathKey(j.repo_root || j.cwd) === targetKey);
+    }
+    return allJobs;
+  }, [state?.jobs, jobScope, effectiveConvId, effectiveRepoRoot]);
+
+  useEffect(() => {
+    setVisibleJobCount(PAGE_STEP);
+  }, [jobScope, selectedConvId]);
+
   const selectedJob = useMemo(() => {
     if (!state) return null;
     if (selectedJobId) {
+      const inScoped = scopedJobs.some((j) => j.job_id === selectedJobId);
+      if (inScoped) {
+        if (state.selected && state.selected.job_id === selectedJobId) {
+          return state.selected;
+        }
+        return scopedJobs.find((j) => j.job_id === selectedJobId) ?? null;
+      }
+      if (!inlineJobId) {
+        return scopedJobs[0] ?? null;
+      }
       if (state.selected && state.selected.job_id === selectedJobId) {
         return state.selected;
       }
       return state.jobs.find((j) => j.job_id === selectedJobId) ?? state.selected;
     }
+    if (!inlineJobId) {
+      if (state.selected && scopedJobs.some((j) => j.job_id === state.selected?.job_id)) {
+        return state.selected;
+      }
+      return scopedJobs[0] ?? null;
+    }
     return state.selected ?? state.jobs[0] ?? null;
-  }, [state, selectedJobId]);
+  }, [state, selectedJobId, scopedJobs, inlineJobId]);
 
   const hasRunningJobs = useMemo(
     () => Boolean(state?.jobs.some((j) => j.status === 'running' || j.status === 'queued')),
@@ -593,9 +720,9 @@ export function App() {
   );
 
   const totalOffloadedTokens = useMemo(() => {
-    if (!state?.jobs.length) return 0;
-    return state.jobs.reduce((acc, job) => acc + (job.usage?.total_tokens ?? 0), 0);
-  }, [state]);
+    if (!scopedJobs.length) return 0;
+    return scopedJobs.reduce((acc, job) => acc + (job.usage?.total_tokens ?? 0), 0);
+  }, [scopedJobs]);
 
   const activeBackendInfo = useMemo(() => {
     if (!readyBackends.length) return null;
@@ -628,8 +755,43 @@ export function App() {
       ? `轻 ${cheapTarget.model} · 重 ${strongTarget.model}`
       : (cheapTarget?.model || strongTarget?.model || '未配置模型');
   const visibleJobs = useMemo(
-    () => (state?.jobs ?? []).slice(0, visibleJobCount),
-    [state?.jobs, visibleJobCount],
+    () => scopedJobs.slice(0, visibleJobCount),
+    [scopedJobs, visibleJobCount],
+  );
+
+  const scopeFilterBar = (title: string) => (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+      <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+        {title} · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
+        <span className="optical-tabular">{scopedJobs.length}</span>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <OpticalSegmentedControl
+          ariaLabel="任务作用域"
+          options={SCOPE_OPTIONS}
+          value={jobScope}
+          onChange={(value) => {
+            userTouchedScopeRef.current = true;
+            setJobScope(value);
+          }}
+          tabClassName="px-2 py-0.5 text-[10px]"
+        />
+        {jobScope === 'conversation' && conversationOptions.length > 0 ? (
+          <select
+            aria-label="选择对话"
+            value={effectiveConvId ?? ''}
+            onChange={(e) => setSelectedConvId(e.target.value || null)}
+            className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-mono text-ink-secondary outline-none cursor-pointer"
+          >
+            {conversationOptions.map((c) => (
+              <option key={c.conversation_id} value={c.conversation_id}>
+                {shortConvId(c.conversation_id)} ({c.count})
+              </option>
+            ))}
+          </select>
+        ) : null}
+      </div>
+    </div>
   );
 
   const inlineJob = useMemo(() => {
@@ -835,7 +997,16 @@ export function App() {
 
                   <div className="flex items-center gap-3 shrink-0 text-[11px] pt-0.5">
                     <span className="text-ink-muted whitespace-nowrap">
-                      任务 <strong className="font-semibold text-ink-primary optical-tabular">{state.jobs.length}</strong>
+                      任务 <strong className="font-semibold text-ink-primary optical-tabular">{scopedJobs.length}</strong>
+                      {jobScope === 'conversation' && effectiveConvId ? (
+                        <span className="ml-1 font-mono text-[10px] text-ink-subtle">
+                          {shortConvId(effectiveConvId)}
+                        </span>
+                      ) : jobScope === 'workspace' && effectiveRepoRoot ? (
+                        <span className="ml-1 font-mono text-[10px] text-ink-subtle">
+                          {repoBaseName(effectiveRepoRoot)}
+                        </span>
+                      ) : null}
                     </span>
                     <span className="text-ink-muted whitespace-nowrap">
                       Token <strong className="font-semibold text-accent-fg optical-tabular">{formatTokens(totalOffloadedTokens)}</strong>
@@ -914,17 +1085,12 @@ export function App() {
               <OpticalCollapse open contentKey={state.view_mode} slide allowOverflowWhenSettled>
                 {state.view_mode === 'minimal' ? (
                   <section className="space-y-2">
-                    <div className="flex items-center justify-between px-1">
-                      <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                        任务列表 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
-                        <span className="optical-tabular">{state.jobs.length}</span>
-                      </div>
-                    </div>
+                    {scopeFilterBar('任务列表')}
 
                     <JobListPanel
                       mode="accordion"
                       jobs={visibleJobs}
-                      totalCount={state.jobs.length}
+                      totalCount={scopedJobs.length}
                       stepSize={PAGE_STEP}
                       selectedJobId={selectedJob?.job_id ?? null}
                       expandedJobId={expandedJobId}
@@ -968,7 +1134,7 @@ export function App() {
                       onUndo={(id) => void handleUndoJob(id, false)}
                       onDiscard={(id) => void handleDiscardJob(id)}
                       onLoadMore={
-                        state.jobs.length > visibleJobCount
+                        scopedJobs.length > visibleJobCount
                           ? () => setVisibleJobCount((prev) => prev + PAGE_STEP)
                           : undefined
                       }
@@ -1010,15 +1176,12 @@ export function App() {
                     </section>
 
                     <section className="space-y-2">
-                      <div className="px-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-                        02 / 任务队列 · <span className="optical-tabular">{visibleJobs.length}</span> /{' '}
-                        <span className="optical-tabular">{state.jobs.length}</span>
-                      </div>
+                      {scopeFilterBar('02 / 任务队列')}
 
                       <JobListPanel
                         mode="compact"
                         jobs={visibleJobs}
-                        totalCount={state.jobs.length}
+                        totalCount={scopedJobs.length}
                         stepSize={PAGE_STEP}
                         selectedJobId={selectedJob?.job_id ?? null}
                         busyJobId={busyJobId}
@@ -1031,7 +1194,7 @@ export function App() {
                         onUndo={(id) => void handleUndoJob(id, false)}
                         onDiscard={(id) => void handleDiscardJob(id)}
                         onLoadMore={
-                          state.jobs.length > visibleJobCount
+                          scopedJobs.length > visibleJobCount
                             ? () => setVisibleJobCount((prev) => prev + PAGE_STEP)
                             : undefined
                         }

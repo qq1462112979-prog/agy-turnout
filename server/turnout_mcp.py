@@ -8,8 +8,10 @@ Exposes:
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +82,7 @@ TOOLS: list[dict[str, Any]] = [
                 "mode": {"type": "string", "enum": ["ro", "rw"], "default": "ro"},
                 "use_worktree": {"type": "boolean", "default": True},
                 "session_id": {"type": ["string", "null"]},
+                "conversation_id": {"type": ["string", "null"]},
                 "timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 300},
                 "wait_sec": {"type": "integer", "minimum": 0, "maximum": 30, "default": 10},
             },
@@ -96,6 +99,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "job_id": {"type": "string"},
                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 4000, "default": 1500},
+                "conversation_id": {"type": ["string", "null"]},
             },
             "additionalProperties": False,
         },
@@ -107,7 +111,11 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Return modes, job list, and optional selected job metadata.",
         "inputSchema": {
             "type": "object",
-            "properties": {"job_id": {"type": "string"}},
+            "properties": {
+                "job_id": {"type": "string"},
+                "conversation_id": {"type": ["string", "null"]},
+                "repo_root": {"type": ["string", "null"]},
+            },
             "additionalProperties": False,
         },
         "_meta": APP_ONLY_META,
@@ -336,14 +344,67 @@ def _err_result(err: TurnoutError) -> dict[str, Any]:
     }
 
 
-def _ui_state(job_id: str | None = None) -> dict[str, Any]:
+_STDOUT_LOCK = threading.Lock()
+
+
+def _write_json_line(payload: dict[str, Any]) -> None:
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def _extract_meta_conversation_id(meta: Any) -> str | None:
+    if isinstance(meta, dict):
+        for key in ("conversationId", "conversation_id", "threadId", "thread_id"):
+            val = meta.get(key)
+            if isinstance(val, str):
+                stripped = val.strip()
+                if stripped:
+                    return stripped[:128]
+    return None
+
+
+def _ui_state(job_id: str | None = None, active_conversation_id: str | None = None) -> dict[str, Any]:
     summary = list_summary()
-    jobs = list_jobs(limit=100)
+    jobs = list_jobs(limit=150)
+    conv_map: dict[str, dict[str, Any]] = {}
+    for j in jobs:
+        raw_cid = j.get("conversation_id")
+        if not isinstance(raw_cid, str) or not raw_cid.strip():
+            continue
+        cid = raw_cid.strip()
+        try:
+            created = float(j.get("created_at") or 0.0)
+        except (TypeError, ValueError):
+            created = 0.0
+        repo = j.get("repo_root") or j.get("cwd") or ""
+        entry = conv_map.get(cid)
+        if entry is None:
+            conv_map[cid] = {
+                "conversation_id": cid,
+                "count": 1,
+                "last_at": created,
+                "repo_root": repo,
+            }
+        else:
+            entry["count"] += 1
+            if created >= float(entry.get("last_at") or 0.0):
+                entry["last_at"] = created
+                entry["repo_root"] = repo or entry.get("repo_root", "")
+    conversations = sorted(
+        conv_map.values(), key=lambda x: float(x.get("last_at") or 0.0), reverse=True
+    )
     selected = None
     if job_id:
         selected = get_job_status(job_id)
     elif jobs:
-        selected = get_job_status(jobs[0]["job_id"])
+        preferred = (
+            next((j for j in jobs if j.get("conversation_id") == active_conversation_id), jobs[0])
+            if active_conversation_id
+            else jobs[0]
+        )
+        selected = get_job_status(preferred["job_id"])
     return {
         "dispatch_mode": summary["dispatch_mode"],
         "delegation_level": summary.get("delegation_level", "balanced"),
@@ -357,7 +418,15 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
                 "ro": {"backend": "follow_cheap", "model": ""},
             },
         ),
-        "limits": summary.get("limits", {"idle_timeout_sec": 90, "default_timeout_sec": 300, "max_steps": 0}),
+        "limits": summary.get(
+            "limits",
+            {
+                "idle_timeout_sec": 90,
+                "default_timeout_sec": 300,
+                "max_steps": 0,
+                "headless_preamble": True,
+            },
+        ),
         "default_backend": summary.get("default_backend", "auto"),
         "backends": summary["backends"],
         "secrets": summary.get("secrets", {}),
@@ -367,11 +436,16 @@ def _ui_state(job_id: str | None = None) -> dict[str, Any]:
         "secret_specs": get_secret_specs(),
         "jobs": jobs,
         "selected": selected,
+        "active_conversation_id": active_conversation_id,
+        "conversations": conversations,
     }
 
 
-def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
+def handle_tool_call(
+    name: str, args: dict[str, Any] | None, meta: dict[str, Any] | None = None
+) -> dict[str, Any]:
     params = args or {}
+    meta_conv = _extract_meta_conversation_id(meta)
     try:
         if name == "turnout_list":
             res = list_summary()
@@ -386,6 +460,7 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
                 mode=str(params.get("mode", "ro")),
                 use_worktree=bool(params.get("use_worktree", True)),
                 session_id=params.get("session_id"),
+                conversation_id=params.get("conversation_id") or meta_conv,
                 timeout_sec=int(params["timeout_sec"]) if params.get("timeout_sec") is not None else None,
                 wait_sec=int(params.get("wait_sec", 10)),
             )
@@ -394,7 +469,7 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         if name == "turnout_status":
             job_id = params.get("job_id")
             if not job_id:
-                state = _ui_state()
+                state = _ui_state(active_conversation_id=params.get("conversation_id") or meta_conv)
                 sel = state.get("selected")
                 text = _compact_job_text(sel) if sel else "No jobs yet."
                 return _ok_result(text, state)
@@ -402,7 +477,10 @@ def handle_tool_call(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
             return _ok_result(_compact_job_text(res), res)
 
         if name == "turnout_ui_state":
-            state = _ui_state(params.get("job_id"))
+            state = _ui_state(
+                params.get("job_id"),
+                active_conversation_id=params.get("conversation_id") or meta_conv,
+            )
             return _ok_result("ok", state)
 
         if name == "turnout_ui_tail":
@@ -542,7 +620,12 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/call":
         tname = str(params.get("name", ""))
         targs = params.get("arguments")
-        result = handle_tool_call(tname, targs if isinstance(targs, dict) else {})
+        meta = (
+            params.get("_meta")
+            if isinstance(params.get("_meta"), dict)
+            else (req.get("_meta") if isinstance(req.get("_meta"), dict) else None)
+        )
+        result = handle_tool_call(tname, targs if isinstance(targs, dict) else {}, meta=meta)
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     if method == "resources/list":
@@ -598,6 +681,23 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_ASYNC_TOOL_NAMES = frozenset({"turnout_run", "turnout_ui_models"})
+
+
+def _process_tools_call(msg: dict[str, Any]) -> None:
+    req_id = msg.get("id")
+    try:
+        resp = handle_request(msg)
+    except Exception as exc:
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32603, "message": f"Internal error: {exc}"},
+        }
+    if resp is not None:
+        _write_json_line(resp)
+
+
 def main() -> int:
     # Ensure UTF-8 stdio on Windows
     if hasattr(sys.stdin, "reconfigure"):
@@ -605,27 +705,32 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    for line in sys.stdin:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            msg = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-            continue
-        if not isinstance(msg, dict):
-            continue
-        resp = handle_request(msg)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="turnout-mcp") as executor:
+        for line in sys.stdin:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                msg = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+                _write_json_line(resp)
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("method") == "tools/call" and msg.get("id") is not None:
+                params = msg.get("params")
+                tname = str(params.get("name", "")) if isinstance(params, dict) else ""
+                if tname in _ASYNC_TOOL_NAMES:
+                    executor.submit(_process_tools_call, msg)
+                    continue
+            resp = handle_request(msg)
+            if resp is not None:
+                _write_json_line(resp)
     return 0
 
 

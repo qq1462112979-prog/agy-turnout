@@ -4,12 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.2.0 核心升级全量落地（统一任务路由表 + 双时钟活动看门狗 + 6 项审计缺陷根治）：将配置拆分为「连接层（单兜底模型）」与「任务路由表（`cheap`/`strong`/`ro` 原子绑定 `(backend, model)`，`ro` 默认 `follow_cheap`，目标不可用自动降级并透出 `warning`）」；新增双时钟活动看门狗（`idle_timeout_sec=90s` + `default_timeout_sec=300s` + 实时步数遥测）与超时/停止 Worktree 改动人工「审阅应用」抢救（绝不自动合入）；50/50 单测全过，`ui/panel.html` 编译为 915.6 KB 并已同步本机插件目录。
+- **当前阶段**：v1.3.0 核心升级全量落地（对话/项目作用域隔离 + 80-token 无头前置声明 + DSH `danger-full-access` Windows Worktree 适配 + MCP 并发非阻塞派发）：任务落盘 `conversation_id`/`repo_root` 且面板支持「当前对话 / 当前项目 / 全部」切换与联动统计；新会话自动注入无头前置声明防仓库 `AGENTS.md` 误伤（可配置开关）；`turnout_mcp.py` 改为线程池并发派发 `turnout_run`/`turnout_ui_models` 彻底消除多任务 `wait_sec` 互相阻塞；56/56 单测全过，`ui/panel.html` 编译为 919.9 KB 并已同步本机插件目录。
 - **下一步动作**：
-  1. 重启/刷新 Antigravity 加载本机已同步的 v1.2 服务端与面板，实测顶卡多后端真实路由显示、配置页任务路由表与双时钟超时设置。
-  2. 后续 v1.3 可按需推进 Windows Job Object 进程回收增强及扩展后端适配器（Codex / Claude Code）。
-- **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）；`dsh` 子代理在 `F:\AntigravityData\...` Worktree 内运行 `pwsh` 会触发 Windows ACL 沙箱错误 5（改由主控统一执行 `py_compile`/`unittest`/`npm build`）。
-- **待用户决策**：是否打标签发布 GitHub `v1.2.0` Release。
+  1. 重启/刷新 Antigravity 加载本机已同步的 v1.3.0 服务端与面板，实测侧栏「当前对话 / 当前项目 / 全部」筛选、设置页「无头工人前置声明」开关与 DSH `danger-full-access`。
+  2. 后续按需推进扩展后端适配器（Codex / Claude Code）或打标签发布 GitHub `v1.3.0` Release。
+- **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
+- **待用户决策**：是否打标签发布 GitHub `v1.3.0` Release。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -25,7 +25,8 @@
 - [x] 傻瓜式设置后端与可插拔适配器注册表：`server/adapters/`（`base.py` / `opencode.py` / `dsh.py` / `__init__.py`）实现新增 Agent 零核心代码改动扩展
 - [x] v1.1 核心升级：后门 `apply_policy`（`review`/`auto_apply` + 冲突安全回退）、多后端 `routing.{cheap,strong,ro}` 分流、成本感知 4 档委派与技术总监读码外包、`AGY_TURNOUT_DEPTH` 递归守卫、`session_id` 续接闭环与面板/CLI 全量同步（43/43 单测，`ui/panel.html` 907.9 KB）
 - [x] v1.2 核心升级：连接层/路由层分离的原子 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、降级附 `warning`）、双时钟活动看门狗（`idle_timeout_sec`/`default_timeout_sec`/实时步数遥测）、超时部分改动人工抢救与 6 项代码审计根治（50/50 单测，`ui/panel.html` 915.6 KB）
-- [x] 自动化测试矩阵（`tests/` 共 50 个测试全部通过，覆盖统一任务路由与降级告警、双时钟静音/活跃看门狗与超时部分抢救、可插拔适配器注册、自动合入回滚、递归守卫与会话续接保护、DSH `--patch` 与 JSON 流解析、防标准库遮蔽、限额识别、多槽位自定义密钥库、快照冲突与空父目录清理、前置 Token 预算）
+- [x] v1.3 核心升级：对话/项目作用域隔离（`conversation_id` + `repo_root` + `_meta.conversationId` 提取 + 面板 3 档切换与联动统计）、80-token 无头前置声明（防 `AGENTS.md` 误伤，可配置开关）、DSH `danger-full-access` 适配 Windows Worktree、`turnout_mcp.py` 线程池并发派发（仅异步长耗时工具，保持配置写入有序）与 Surgical Brief 技能升级（56/56 单测，`ui/panel.html` 919.9 KB）
+- [x] 自动化测试矩阵（`tests/` 共 56 个测试全部通过，覆盖对话/项目隔离、无头前置声明、MCP 并发非阻塞派发、DSH `danger-full-access` 与 `ro` 只读强制、统一任务路由与降级告警、双时钟看门狗与超时抢救、自动合入回滚、递归守卫与会话续接保护、多槽位密钥库、快照冲突保护与前置 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -56,9 +57,11 @@
 | 脚本入口遮蔽标准库 | 以 `python server/turnout_mcp.py` 启动时 `server/` 进入 `sys.path[0]`，导致 `server/secrets.py` 遮蔽标准库 `secrets.token_hex` | 严禁在 `server/` 下使用与 `sys.stdlib_module_names` 重名的文件（已改名为 `server/secret_vault.py` 并加 `test_server_modules_do_not_shadow_stdlib` 守卫） |
 | 卡片操作按钮层级与空间连续性 | 展开后把操作按钮塞入内嵌 `bg-surface-2` 灰框且无动画瞬移位置，破坏层级与视觉连续性 | 内嵌详情灰框仅放内容；底部操作栏回归外层 `bg-surface-1` 原生底色，持久按钮由单一 DOM 节点经 `.optical-spatial-dock` 与 `OpticalCollapse` 同步 `0.34s var(--opt-ease)` 连续位移（已回写模板规范） |
 | `_monitor()` 与 `wait_sec` 竞态 | `_monitor()` 在 `auto_apply` 执行前先落盘 `status="completed"`，导致 `start_job` 50ms 轮询提前返回旧状态 | 移除 `auto_apply` 前的提前落盘（改在 `try/finally` 收口单次原子写入），并将 `wait_sec` 等待改为 `monitor_thread.join(timeout=wait_sec)` 彻底消除竞态与磁盘轮询 |
-| 单线程 MCP 并发 fan-out 与 DSH 沙箱 ACL | `turnout_mcp.py` 为单线程 stdio 循环，`wait_sec=30` 并发调用会串行阻塞；且 `dsh` 在 `F:\AntigravityData` Worktree 跑 `pwsh` 触发 Win32 ACL 错误 5 | 并行 fan-out 一律传 `wait_sec=0` 秒发 + 定时唤醒；且提示子代理仅改文件不跑 `pwsh`/`npm`，由主控统一验证构建 |
+| MCP 并发与 DSH Windows ACL | 旧版 `turnout_mcp.py` 单线程循环在并发 `wait_sec>0` 时串行阻塞，但若把所有工具无差别扔进线程池会导致 `set_modes`→`list` 乱序竞态；DSH `workspace-write` 在非提权 Windows Worktree 跑 `pwsh` 触发 `SetNamedSecurityInfoW` Win32 Error 5 | 仅对长耗时阻塞工具（`turnout_run` / `turnout_ui_models`）走线程池并发、本地状态读写在主读取线程线性执行并用 `_STDOUT_LOCK` 保护输出；DSH 开放 `danger-full-access` 预设供隔离 Worktree 选用，且 `ro` 模式始终强制 `read-only` |
+| 仓库 `AGENTS.md` 误伤子代理 | `dsh`/`opencode` 自动加载根目录 `AGENTS.md` 中的主控规则，导致子代理多跑 3–5 步通读 `PROGRESS.md`/`API_SPEC.md` 浪费 1.5w–3w Token | Turnout 执行层对新会话默认注入 ~80-token `HEADLESS_WORKER_PREAMBLE`（`limits.headless_preamble` 可关闭，不影响 `prompt_preview`），同时在 `AGENTS.md` 声明子代理豁免 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：完成 v1.3.0 升级（全程经 Turnout 两波共 7 个并发子任务 18s–107s 一次自举过关，56/56 单测 + `tsc` 0 错 + 919.9 KB 面板构建全通过并同步本机部署）：落地 `conversation_id`/`repo_root` 作用域隔离与面板「当前对话 / 当前项目 / 全部」联动筛选、可开关 80-token 无头工人前置声明、DSH `danger-full-access` 预设（解 Windows Worktree ACL 5）、MCP 线程池并发派发（`turnout_run`/`turnout_ui_models` 非阻塞 + 状态写入有序）与 Surgical Brief 技能升级。
 - `2026-12-21`：完成 v1.2.0 升级（50/50 单测 + `tsc` 0 错 + 915.6 KB 单文件面板构建全通过并同步本机部署）：落地连接层/路由层分离的 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、目标不可用降级并附 `warning`）、双时钟活动看门狗（`idle_timeout_sec=90s` + `default_timeout_sec=300s` + 实时步数遥测）与超时/停止 Worktree 部分改动「审阅应用」抢救，修复顶卡多后端显示错配、`limits.default_timeout_sec` 死配置及 `DshAdapter.default_config()` 硬编码模型残留。
 - `2026-12-21`：完成 v1.1 核心升级（全程经 Turnout 并发自举，43/43 单测 + 907.9 KB 单文件面板构建全通过）：落地后门 `apply_policy`（审阅/自动合入 + SHA-256 快照与冲突回退）、多后端 `routing.{cheap,strong,ro}` 分流路由、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 防递归守卫、`session_id` 续接透出与跨后端/未合入工作树保护，并根修 `_monitor()` 与 `wait_sec` 竞态。
 - `2026-12-21`：实测自举修复 `select_backend("auto")` 忽略 `default_backend` 路由 Bug（新增回归单测，36/36 通过）；委派 Turnout 修复顶部「当前子代理」改为双档位显示（`轻 X · 重 Y`），强化 `rules/AGENTS.md` 硬触发门禁，并将 3 张面板实景截图嵌入 `README.md` 与 `v1.0.0` Release。

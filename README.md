@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.2.0 已落地 —— 升级统一 `(backend, model)` 任务路由表（连接层与路由层彻底解耦，`ro` 默认跟随轻任务、目标不可用自动降级并告警）、双时钟活动看门狗（`idle_timeout_sec=90s` 静音防卡死 + `default_timeout_sec=300s` 总上限 + 实时步数遥测）与超时/停止 Worktree 部分改动人工审阅抢救（50/50 单元测试、`tsc` 与 915.6 KB 单文件离线面板构建全通过）。
+> **当前状态**：v1.3.0 已落地 —— 新增按 Antigravity 对话/项目作用域隔离（`conversation_id` + `repo_root`，面板支持「当前对话 / 当前项目 / 全部」切换与联动统计）、80-token 无头工人前置声明（可配置防 `AGENTS.md` 误伤子代理）、DSH `danger-full-access` 预设（解决 Windows Worktree `Win32 Error 5` 沙箱权限限制）以及并发非阻塞 MCP 服务端派发（56/56 单元测试、`tsc` 与 919.9 KB 单文件离线面板构建全通过）。
 
 ### 面板预览
 
@@ -14,7 +14,7 @@
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
 - **双模式零 Token 控制面**：通过 MCP App 交互面板（`ui://agy-turnout/panel.html`）或本地命令行 `turnoutctl` 执行停止、实时日志查看、Diff 预览、合入、撤回、丢弃与模式切换，全程不触发主控模型轮次。
 - **隔离执行与可选自动合入**：写任务默认在独立 Git Worktree 副本内执行；支持「审阅合入」与「自动合入」两种后门策略——合入主工作区前一律拍摄文件级 SHA-256 原子快照，随时可一键无损撤回，遇到人工改动冲突时自动回退为待审阅状态并告警。
-- **统一任务路由表与双时钟看门狗**：支持 `opencode`（OpenCode Go）与 `dsh`（DeepSeek Harness）双后端，将后端连接配置（单一兜底模型）与任务路由表（`cheap` / `strong` / `ro` 原子绑定 `(backend, model)`，`ro` 默认跟随轻任务）彻底解耦，目标不可用时自动降级并附明确告警；内置静音超时（默认 90s）+ 总时长上限（默认 300s）双时钟活动看门狗与实时步数遥测，超时/停止后的 Worktree 改动支持面板人工审阅抢救（绝不自动合入），并透出 `session_id` 续接保护与 `AGY_TURNOUT_DEPTH` 递归守卫。
+- **统一任务路由表、双时钟看门狗与作用域隔离**：支持 `opencode`（OpenCode Go）与 `dsh`（DeepSeek Harness，含 `danger-full-access` 预设适配 Windows Worktree）双后端；连接层与任务路由表彻底解耦，目标不可用自动降级并告警；内置静音超时（90s）+ 总时长上限（300s）双时钟看门狗与部分改动审阅抢救；任务按 `conversation_id` / `repo_root` 隔离，面板支持「当前对话 / 当前项目 / 全部」一键切换与联动 Token 统计；内置可关闭的 80-token 无头工人前置声明防仓库规则误伤，MCP 服务端支持并发非阻塞派发 `turnout_run`。
 
 ## 2. 运行环境与前置配置
 - **目标平台**：Google Antigravity（Desktop App 与 CLI；插件规范 v1，兼容 MCP Apps / SEP-1865）
@@ -59,7 +59,7 @@ agy plugin list --json
 
 ### 零 Token 本地控制 CLI
 ```bash
-turnoutctl list                          # 列出最近任务与状态
+turnoutctl list [-c <conv_id>]           # 列出最近任务与状态（可按对话 ID 过滤）
 turnoutctl status <job_id>               # 查看单任务状态 JSON
 turnoutctl watch <job_id>                # 实时跟踪日志（Ctrl+C 不杀任务）
 turnoutctl diff <job_id>                 # 查看 Worktree 改动差异
@@ -71,7 +71,7 @@ turnoutctl mode <auto|manual>            # 切换派活模式
 turnoutctl apply-policy <review|auto_apply> # 切换写任务合入策略（审阅/自动合入）
 turnoutctl view <minimal|monitor>        # 切换显示模式
 turnoutctl config set-routing <cheap|strong|ro> <backend|auto|follow_cheap> [model] # 绑定任务路由后端与模型
-turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>]      # 配置双时钟超时与步数上限
+turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] # 配置双时钟超时与无头前置声明
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
 turnoutctl doctor                        # 环境自检
 ```
@@ -91,7 +91,7 @@ agy-turnout/
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   └── ...                    # config / secret_vault / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 9 组 unittest 自动化测试（50 用例）
+├── tests/                     # 10 组 unittest 自动化测试（56 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

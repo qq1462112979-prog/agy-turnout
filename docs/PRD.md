@@ -74,7 +74,8 @@
 | **FR-12** | 清理与自检 | 按保留天数清理过期日志与已完成记录（保留未清理 Worktree 与有效快照）；提供 `turnoutctl doctor`。 | P1 |
 | **FR-13** | 后门自动合入、多后端分流与会话闭环（v1.1） | 支持可选 `apply_policy="auto_apply"`（先拍快照再合入，冲突降级审阅）、按 `routing.{cheap,strong,ro}` 多后端分流、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 递归守卫以及 `session_id` 显式透出与跨后端/未合入工作树保护。 | P1 |
 | **FR-14** | 统一任务路由表与双时钟活动看门狗（v1.2） | 将设置解耦为「连接层（启停/选项/密钥/单一兜底模型）」与「任务路由表（`cheap`/`strong`/`ro` 原子绑定 `(backend, model)`，`ro` 默认 `follow_cheap`，目标不可用时自动降级并附带 `warning`）」；新增双时钟活动看门狗（`idle_timeout_sec=90s` 静音防卡死 + `default_timeout_sec=300s` 总时长上限 + 实时步数遥测）及超时/停止工作树改动的人工审阅抢救（严禁自动合入）。 | P1 |
-| **FR-15** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
+| **FR-15** | 对话/项目作用域隔离、无头交接提效与并发派发（v1.3） | 任务落盘 `conversation_id` 与 `repo_root`（支持 MCP `_meta.conversationId` 透传、续接自动继承与面板「当前对话 / 当前项目 / 全部」切换及联动统计）；新会话默认注入 ~80-token 无头工人前置声明（可配置防 `AGENTS.md` 误伤子代理）；DSH 暴露 `danger-full-access` 选项解决 Windows Worktree `Win32 Error 5` ACL 限制；MCP 服务端升级为线程池并发派发长耗时 `turnout_run`/`turnout_ui_models`（保持配置写入线性有序）。 | P1 |
+| **FR-16** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及多副手并行 Fan-out 与并排 Diff 对比。 | P2 |
 
 ---
 

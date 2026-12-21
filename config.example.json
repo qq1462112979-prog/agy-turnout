@@ -29,7 +29,8 @@
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
     "max_snapshot_file_bytes": 10485760,
-    "max_recursion_depth": 1
+    "max_recursion_depth": 1,
+    "headless_preamble": true
   },
   "backends": {
     "opencode": {

@@ -1,7 +1,7 @@
 # agy-turnout 契约规范（MCP / App UI / CLI / Config / Snapshot）
 
 > 本文件是跨模块联调与协议实现的唯一事实来源（SSOT）。任何工具名、参数、返回结构、字段名或错误码变更必须同步更新本文件。
-> **状态**：v1.0 生效基线（核心 MCP / App UI / CLI / 双后端契约均已实测验证）。
+> **状态**：v1.3 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / App UI / CLI / 双后端契约均已实测验证）。
 
 ---
 
@@ -96,10 +96,11 @@
 | `mode` | `"ro" \| "rw"` | 否 | `"ro"` | 默认只读；写入需显式传入 `"rw"`。 |
 | `use_worktree` | boolean | 否 | `true`（仅 `rw` 时生效） | `mode="rw"` 时默认开启隔离 Git Worktree。 |
 | `session_id` | string \| null | 否 | `null` | 多轮续接的外部 CLI 会话 ID。 |
+| `conversation_id` | string \| null | 否 | `null` | 宿主对话 ID（缺省时自动尝试提取 MCP `params._meta.conversationId`；续接会话时自动继承原任务的 `conversation_id`）。 |
 | `timeout_sec` | integer | 否 | `300` | 超时秒数（`10..1800`）。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..30`）。 |
 
-- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`error`、`can_apply`、`can_undo`、`can_discard`。
+- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`。
 - **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
 - **会话续接与嵌套防护（v1.1）**：
   - 传入 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
@@ -111,7 +112,8 @@
 
 ### 3.3 `turnout_status`
 查询任务最新状态与截断摘要。
-- **输入参数**：`job_id`（必填，匹配 `^job_[a-zA-Z0-9_]+$`）、`tail_chars`（可选，默认 `1500`，上限 `4000`）。
+- **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空时返回面板总览状态）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `1500`，上限 `4000`）。
+- **并发派发（v1.3）**：MCP stdio 循环使用 `ThreadPoolExecutor(max_workers=8)` + `_STDOUT_LOCK` 并发执行长耗时工具（`turnout_run`、`turnout_ui_models`），同时在读取主线程线性执行本地状态与配置写入工具，确保多路 `turnout_run` 不阻塞 `ping`/UI 刷新且不产生配置写入竞态。
 - **输出**：字段分层与 `turnout_run` 一致。
 
 ---
@@ -122,7 +124,7 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?` | 返回当前模式开关（含 `apply_policy`、`routing` 与 `limits`）、后端状态（含 `default_model`）、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、任务列表（含 `partial_changes` / `steps_count` / `last_activity_at` / `timeout_reason`）及选中任务元数据；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片。 |
+| `turnout_ui_state` | `job_id?`, `conversation_id?`, `repo_root?` | 返回当前模式开关（含 `apply_policy`、`routing` 与 `limits`）、后端状态（含 `default_model`）、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、最近 150 条任务列表（含 `conversation_id` / `repo_root` / `partial_changes` / `steps_count` / `last_activity_at` / `timeout_reason`）、`active_conversation_id`、`conversations` 聚合摘要及选中任务元数据（未指定 `job_id` 时优先选中当前对话最新任务）；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片，侧栏支持「当前对话 / 当前项目 / 全部」切换。 |
 | `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
@@ -131,7 +133,7 @@
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `apply_policy?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，`apply_policy` 支持 `review`/`auto_apply`，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `limits?`, `backend?`, `enabled?`, `default_model?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置（含兜底模型 `default_model`）、统一任务路由表（`routing.{cheap,strong,ro}` 支持 `{backend, model}` 原子绑定与旧字符串兼容）及双时钟看门狗上限（`limits.{idle_timeout_sec,default_timeout_sec,max_steps}`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（零回显）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `limits?`, `backend?`, `enabled?`, `default_model?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置（含兜底模型 `default_model`）、统一任务路由表（`routing.{cheap,strong,ro}` 支持 `{backend, model}` 原子绑定与旧字符串兼容）及双时钟看门狗/交接上限（`limits.{idle_timeout_sec,default_timeout_sec,max_steps,headless_preamble}`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（零回显）。 |
 
 ---
 
@@ -140,7 +142,7 @@
 与 App 专属工具共享 `server/` 核心模块，全程零大模型调用：
 
 ```bash
-turnoutctl list                          # 列出最近任务与状态（含是否可 apply/undo）
+turnoutctl list [-c <conv_id>]           # 列出最近任务与状态（支持按 conversation_id 过滤，显示 conv=# 短标识）
 turnoutctl watch <job_id>                # 实时跟踪任务日志（Ctrl+C 不杀后台任务）
 turnoutctl diff <job_id>                 # 查看隔离副本相对主项目的完整改动差异
 turnoutctl stop <job_id>                 # 立即终止运行中的任务进程组
@@ -157,7 +159,7 @@ turnoutctl config set-model <backend> <cheap|strong> <model_id>
 turnoutctl config enable <backend> <true|false>
 turnoutctl config set-mode <backend> <key> <value>
 turnoutctl config set-routing <cheap|strong|ro> <backend|auto|follow_cheap> [model] # 设置任务路由后端与可选模型
-turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>]      # 设置静音/总时长超时与步数上限
+turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] # 设置静音/总时长超时、步数上限与无头前置声明
 turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
 turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
@@ -189,6 +191,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
     "idle_timeout_sec": 90,
     "default_timeout_sec": 300,
     "max_steps": 0,
+    "headless_preamble": true,
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
@@ -234,7 +237,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
   - 自动从 NDJSON 输出流解析纯文本 `summary`、`session_id` 及 `usage`（input/output/reasoning/cache/cost）。
   - 注：当前本机 `opencode models` 仅返回 `opencode/*` 免费模型，接入 OpenCode Go 付费模型前需先在本地完成 CLI 登录并配置 `models.cheap` / `models.strong`。
 - **`dsh`（DeepSeek Harness，已实测 `@deepseek-ai/dsh@0.3.0-rc.4`）**：
-  - 使用 `[exe, "--profile", profile, "--json", "--permission-mode", ..., "-"]`，Prompt 通过 `stdin` 传入以规避 Windows `.cmd` 转义与命令行长度限制；支持 `--approval-policy`（`never` / `ask`）、`--session-id`、`--patch <path>`。
+  - 使用 `[exe, "--profile", profile, "--json", "--permission-mode", ..., "-"]`，Prompt 通过 `stdin` 传入以规避 Windows `.cmd` 转义与命令行长度限制；支持 `--permission-mode`（`read-only` / `workspace-write` / `danger-full-access`，其中 `ro` 任务始终强制 `read-only`，Windows 非提权 Worktree 遇到 `SetNamedSecurityInfoW` Win32 Error 5 时可在设置中切至 `danger-full-access`）、`--approval-policy`（`never` / `ask`）、`--session-id`、`--patch <path>`。
   - **实时模型探测（零硬编码）**：`list_models()` 依次探测 DeepSeek 实时 `/models` API（当 `DEEPSEEK_API_KEY` 已配置）、`dsh --profile <p> --dump-config` 生效配置及本机已安装 `@deepseek-ai/dsh-llm-deepseek` 目录并合并去重（返回 `source: "api+cli+bundle"` / `"cli+bundle"`）。
   - **动态模型切换（已通过 `--dump-config` 实测验证）**：当配置了 `models.cheap` / `models.strong`（如 `deepseek-flash`、`deepseek-v4-pro` 或 `<provider>/<model>`）时，适配器自动在 `${PLUGIN_DATA}/patches/<job_id>.yml` 生成无 BOM UTF-8 Cordis patchList（覆盖 `id: agent-default-model` 的 `provider`/`model`）并通过 `--patch` 注入，任务结束后自动清理。
   - **JSON 流解析（已对照 `@deepseek-ai/dsh-headless` 源码验证）**：从 `--json` 流解析 `session`/`final` 的 `sessionId`、`text`/`final` 摘要，以及 `step_end` 驼峰字段 `usage.{inputTokens,outputTokens,reasoningTokens,cacheReadTokens,cacheWriteTokens}`。

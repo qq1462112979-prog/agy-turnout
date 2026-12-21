@@ -2,6 +2,7 @@ import { App } from '@modelcontextprotocol/ext-apps';
 import type {
   ActionConflictError,
   ApplyPolicy,
+  ConversationSummary,
   DiffResponse,
   DelegationLevel,
   DispatchMode,
@@ -74,6 +75,33 @@ interface RawToolResult {
   structuredContent?: Record<string, unknown>;
 }
 
+function normalizeConversations(raw: unknown): ConversationSummary[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const items: ConversationSummary[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.conversation_id !== 'string' || !obj.conversation_id) {
+      continue;
+    }
+    const count = typeof obj.count === 'number' && Number.isFinite(obj.count) ? obj.count : 0;
+    const lastAt =
+      typeof obj.last_at === 'number' && Number.isFinite(obj.last_at) ? obj.last_at : 0;
+    const repoRoot = typeof obj.repo_root === 'string' ? obj.repo_root : null;
+    items.push({
+      conversation_id: obj.conversation_id,
+      count,
+      last_at: lastAt,
+      repo_root: repoRoot,
+    });
+  }
+  return items;
+}
+
 // Standalone preview mock state (only used when opened outside Antigravity iframe)
 const MOCK_STATE: UiStateResponse = {
   dispatch_mode: 'auto',
@@ -84,9 +112,18 @@ const MOCK_STATE: UiStateResponse = {
     strong: { backend: 'auto', model: '' },
     ro: { backend: 'follow_cheap', model: '' },
   },
-  limits: { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0 },
+  limits: { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0, headless_preamble: true },
   view_mode: 'monitor',
   default_backend: 'opencode',
+  active_conversation_id: 'conv_demo_01',
+  conversations: [
+    {
+      conversation_id: 'conv_demo_01',
+      count: 1,
+      last_at: Date.now() / 1000,
+      repo_root: 'F:\\demo-repo',
+    },
+  ],
   backends: [
     {
       name: 'opencode',
@@ -206,6 +243,8 @@ const MOCK_STATE: UiStateResponse = {
       model: 'opencode/deepseek-v4.1-flash-free',
       tier: 'cheap',
       mode: 'rw',
+      conversation_id: 'conv_demo_01',
+      repo_root: 'F:\\demo-repo',
       duration_ms: 42800,
       exit_code: 0,
       use_worktree: true,
@@ -446,14 +485,31 @@ class TurnoutBridge {
     return { ok: true } as T;
   }
 
-  async getState(jobId?: string): Promise<UiStateResponse> {
-    const res = await this.callTool<UiStateResponse>(
-      'turnout_ui_state',
-      jobId ? { job_id: jobId } : {}
-    );
+  async getState(jobId?: string, conversationId?: string | null): Promise<UiStateResponse> {
+    const args: Record<string, unknown> = {};
+    if (jobId) {
+      args.job_id = jobId;
+    }
+    if (typeof conversationId === 'string' && conversationId) {
+      args.conversation_id = conversationId;
+    }
+    const res = await this.callTool<UiStateResponse>('turnout_ui_state', args);
     res.routing = normalizeRouting(res.routing);
     if (!res.limits) {
-      res.limits = { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0 };
+      res.limits = {
+        idle_timeout_sec: 90,
+        default_timeout_sec: 300,
+        max_steps: 0,
+        headless_preamble: true,
+      };
+    } else if (typeof res.limits.headless_preamble !== 'boolean') {
+      res.limits.headless_preamble = true;
+    }
+    if (res.active_conversation_id !== undefined && typeof res.active_conversation_id !== 'string') {
+      res.active_conversation_id = null;
+    }
+    if (res.conversations !== undefined) {
+      res.conversations = normalizeConversations(res.conversations);
     }
     return res;
   }

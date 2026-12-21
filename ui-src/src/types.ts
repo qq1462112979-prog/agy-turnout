@@ -15,6 +15,7 @@ export interface LimitsConfig {
   idle_timeout_sec: number;
   default_timeout_sec: number;
   max_steps?: number;
+  headless_preamble?: boolean;
 }
 export type JobStatus =
   | 'queued'
@@ -106,6 +107,8 @@ export interface JobRecord {
   prompt?: string;
   prompt_preview?: string;
   session_id?: string | null;
+  conversation_id?: string | null;
+  repo_root?: string | null;
   created_at?: number;
   started_at?: number;
   finished_at?: number;
@@ -151,6 +154,8 @@ export interface UiStateResponse {
   limits?: LimitsConfig;
   view_mode: ViewMode;
   default_backend: string;
+  active_conversation_id?: string | null;
+  conversations?: ConversationSummary[];
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secret_slots?: SecretSlot[];
@@ -159,6 +164,13 @@ export interface UiStateResponse {
   secret_specs?: SecretSpec[];
   jobs: JobRecord[];
   selected: JobRecord | null;
+}
+
+export interface ConversationSummary {
+  conversation_id: string;
+  count: number;
+  last_at: number;
+  repo_root?: string | null;
 }
 
 export interface TailChunkResponse {

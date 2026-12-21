@@ -15,7 +15,9 @@ from typing import Any
 
 from server.adapters import build_command, parse_backend_output, resolve_route, select_backend
 from server.config import (
+    DEFAULT_HEADLESS_PREAMBLE,
     DEFAULT_MAX_RECURSION_DEPTH,
+    HEADLESS_WORKER_PREAMBLE,
     TurnoutError,
     atomic_write_json,
     build_child_env,
@@ -60,6 +62,13 @@ def new_job_id() -> str:
     return f"job_{int(time.time())}_{secrets.token_hex(4)}"
 
 
+def _sanitize_conversation_id(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    clean = re.sub(r"\s+", "_", raw.strip())
+    return clean[:128] if clean else None
+
+
 def _find_latest_job_by_session(session_id: str, data_dir: Path) -> dict[str, Any] | None:
     jdir = jobs_dir(data_dir)
     if not jdir.exists():
@@ -99,10 +108,21 @@ def save_job(job: dict[str, Any], data_dir: Path | None = None) -> Path:
     return path
 
 
-def list_jobs(limit: int = 30, data_dir: Path | None = None) -> list[dict[str, Any]]:
+def list_jobs(
+    limit: int = 30,
+    data_dir: Path | None = None,
+    conversation_id: str | None = None,
+    repo_root: str | None = None,
+) -> list[dict[str, Any]]:
     jdir = jobs_dir(data_dir)
     if not jdir.exists():
         return []
+    filter_conv = _sanitize_conversation_id(conversation_id)
+    filter_repo = (
+        str(Path(repo_root).resolve()).lower()
+        if (os.name == "nt" and repo_root)
+        else (str(Path(repo_root).resolve()) if repo_root else None)
+    )
     items: list[dict[str, Any]] = []
     for p in jdir.glob("job_*.json"):
         try:
@@ -110,6 +130,17 @@ def list_jobs(limit: int = 30, data_dir: Path | None = None) -> list[dict[str, A
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(job, dict):
+            job["conversation_id"] = job.get("conversation_id")
+            job["repo_root"] = job.get("repo_root")
+            if filter_conv is not None and job.get("conversation_id") != filter_conv:
+                continue
+            if filter_repo is not None:
+                raw_repo = job.get("repo_root") or job.get("cwd")
+                norm_repo = str(Path(str(raw_repo)).resolve()) if raw_repo else None
+                if os.name == "nt" and norm_repo is not None:
+                    norm_repo = norm_repo.lower()
+                if norm_repo != filter_repo:
+                    continue
             summary = job.get("summary")
             if isinstance(summary, str) and len(summary) > 1500:
                 job["summary"] = summary[-1500:]
@@ -277,6 +308,8 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         "prompt_preview": job.get("prompt_preview") or "",
         "worktree_path": job.get("worktree_path"),
         "session_id": job.get("session_id"),
+        "conversation_id": job.get("conversation_id"),
+        "repo_root": job.get("repo_root"),
         "created_at": job.get("created_at"),
         "finished_at": job.get("finished_at"),
         "exit_code": job.get("exit_code"),
@@ -314,6 +347,7 @@ def start_job(
     idle_timeout_sec: int | None = None,
     wait_sec: int = 10,
     data_dir: Path | None = None,
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     cfg, _, _ = load_config(ddir)
@@ -344,6 +378,9 @@ def start_job(
     if isinstance(session_id, str) and session_id.strip():
         session_id = session_id.strip()
         prior = _find_latest_job_by_session(session_id, ddir)
+    conv_id = _sanitize_conversation_id(conversation_id)
+    if conv_id is None and prior and prior.get("conversation_id"):
+        conv_id = _sanitize_conversation_id(prior.get("conversation_id"))
     effective_backend = backend
     initial_warning: str | None = None
     if prior:
@@ -381,11 +418,17 @@ def start_job(
         bname, bcfg = select_backend(cfg, requested=effective_backend, tier=tier, mode=mode)
     if route_warning:
         initial_warning = f"{initial_warning}；{route_warning}" if initial_warning else route_warning
+    use_preamble = bool(limits.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE))
+    effective_prompt = (
+        f"{HEADLESS_WORKER_PREAMBLE}\n\n{prompt}"
+        if (use_preamble and not session_id and not prompt.lstrip().startswith("[Turnout Headless Worker]"))
+        else prompt
+    )
     if resolved_model:
         plan = build_command(
             bname,
             bcfg,
-            prompt=prompt,
+            prompt=effective_prompt,
             tier=tier,
             mode=mode,
             session_id=session_id,
@@ -397,7 +440,7 @@ def start_job(
         plan = build_command(
             bname,
             bcfg,
-            prompt=prompt,
+            prompt=effective_prompt,
             tier=tier,
             mode=mode,
             session_id=session_id,
@@ -441,6 +484,7 @@ def start_job(
         "base_commit": base_commit,
         "worktree_path": str(wt_path) if wt_path else None,
         "session_id": session_id,
+        "conversation_id": conv_id,
         "timeout_sec": timeout_sec,
         "idle_timeout_sec": idle_timeout_sec,
         "steps_count": 0,

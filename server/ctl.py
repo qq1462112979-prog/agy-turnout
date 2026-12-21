@@ -51,7 +51,7 @@ def _print_json(data: Any) -> None:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    jobs = list_jobs(limit=args.limit)
+    jobs = list_jobs(limit=args.limit, conversation_id=getattr(args, "conversation", None))
     if args.json:
         _print_json({"jobs": jobs})
         return 0
@@ -67,7 +67,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
         if j.get("worktree_path") and j.get("status") != "running":
             flags.append("discard")
         hint = f" [{','.join(flags)}]" if flags else ""
-        print(f"{j['job_id']}  {j['status']:<10}  {j.get('backend', '-'):<8}  {j.get('mode', '-')}{hint}")
+        conv = f"  conv=#{str(j['conversation_id'])[:8]}" if j.get("conversation_id") else ""
+        print(f"{j['job_id']}  {j['status']:<10}  {j.get('backend', '-'):<8}  {j.get('mode', '-')}{hint}{conv}")
     return 0
 
 
@@ -142,6 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list", help="列出最近任务与状态")
     p_list.add_argument("--limit", type=int, default=30)
     p_list.add_argument("--json", action="store_true")
+    p_list.add_argument("--conversation", "-c", default=None, help="按 conversation_id 过滤")
 
     p_watch = sub.add_parser("watch", help="实时跟踪任务日志")
     p_watch.add_argument("job_id")
@@ -205,6 +207,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_c_to.add_argument("--idle", type=int, default=None, help="静音无输出超时秒数（0 或 15-600）")
     p_c_to.add_argument("--hard", type=int, default=None, help="单任务总时长上限秒数（30-1800）")
     p_c_to.add_argument("--max-steps", type=int, default=None, help="单任务最大步数上限（0 表示不限，0-500）")
+    p_c_to.add_argument("--preamble", choices=("on", "off"), default=None, help="开启或关闭无头工人前置声明")
 
     sub.add_parser("cleanup", help="清理过期日志与快照（保护活跃 Worktree）")
     sub.add_parser("doctor", help="环境与配置自检")
@@ -300,8 +303,12 @@ def main(argv: list[str] | None = None) -> int:
                     lim["default_timeout_sec"] = args.hard
                 if args.max_steps is not None:
                     lim["max_steps"] = args.max_steps
+                if args.preamble is not None:
+                    lim["headless_preamble"] = (args.preamble == "on")
                 if not lim:
-                    raise TurnoutError("INVALID_ARGUMENT", "请至少指定 --idle、--hard 或 --max-steps 中的一项。")
+                    raise TurnoutError(
+                        "INVALID_ARGUMENT", "请至少指定 --idle、--hard、--max-steps 或 --preamble 中的一项。"
+                    )
                 _print_json(save_backend_settings(limits=lim))
                 return 0
         if cmd == "cleanup":

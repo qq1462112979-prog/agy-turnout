@@ -1277,6 +1277,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 <span className="text-[10px] font-mono text-ink-subtle">s</span>
               </div>
             </div>
+            <SwitchRow
+              label="无头工人前置声明"
+              hint="新会话自动注入极简边界指令，防仓库 AGENTS.md 误导子代理读文档"
+              checked={limits?.headless_preamble ?? true}
+              onChange={(next) => void onSaveSettings({ limits: { headless_preamble: next } })}
+            />
           </SectionBlock>
 
           {/* 03 // 4D Optical Appearance */}
