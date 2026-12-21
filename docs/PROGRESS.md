@@ -4,9 +4,9 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.2 全仓审查 4 波次（Wave A `6157e9f` / Wave B `1f49969` / Wave C `f4a2933` / 超时策略 `bf0ff41` / Wave D P2 清零与 `await --active`）已全部收口通过（**216/216 单测 + `ui/panel.html` 953.3 KB 构建全过**）：审查报告全部 P0/P1/P2 清零，完成 `worktree` 大文件跳过告警与 `base_commit` 基准 diff、适配器 JSON `RecursionError`/`_is_ready`/`dsh` 探活防护、`hook_runner` 失败时间窗/任意轮 `/compact`/第三方 MCP 工具隔离、`turnout_mcp` `save_settings` 密钥回滚与路径脱敏、`config.py` 移除 `priority` 后端硬编码、用户独占超时策略（`default_timeout_sec=0` 不限总时长）以及 `turnoutctl await --active --brief` 降本闭环。
+- **当前阶段**：v1.4.2 全部代码审查与 UI/宿主入口细节优化已收口通过（**217/217 单测 + `ui/panel.html` 955.5 KB 构建全过**）：完成无框等边三棱镜切分 Logo（`assets/logo.svg` + `TurnoutLogo.tsx` 状态微标）、`plugin.json` 头像、`turnout_status` 左侧常驻导航栏 `global` 入口与「总时长上限」精简选项（`不限/300s/1800s`），并同步部署至本机插件目录。
 - **下一步动作**：
-  1. 重启 Antigravity 生效最新运行态插件（含 `await --active --brief` 与全部 P2 加固），即可投入日常重度使用或按需筹备 v1.4.3 / v1.5.0 发版。
+  1. 刷新或重启 Antigravity 使最新插件清单（专属 `logo`）与左侧导航栏 `global` 入口生效。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
 - **待用户决策**：无（已同步部署并推送 `origin/main`）。
 

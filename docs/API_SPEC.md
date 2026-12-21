@@ -28,7 +28,8 @@
   "name": "agy-turnout",
   "displayName": "agy-turnout",
   "version": "1.4.2",
-  "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback."
+  "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback.",
+  "logo": "assets/logo.svg"
 }
 ```
 > 已移除规范外的 `$schema` 顶层字段（对齐内置 `plugin` 规范）。若后续安装 `agy` CLI，可用 `agy plugin validate --strict` 复核。
@@ -114,7 +115,7 @@
   - 传入 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
   - 子进程环境自动注入递增的 `AGY_TURNOUT_DEPTH`；当当前深度达到 `limits.max_recursion_depth`（默认 `1`）时，拒绝执行并返回 `RECURSION_LIMIT`。
 - **UI 挂载规则（已验证，ADR-10）**：
-  - `ui.resourceUri`（`ui://agy-turnout/panel.html`）声明在工具定义级（`tools/list` metadata），并启用 `com.google.antigravity/ui.entrypoints`（`aux_pane` + `hideFloatingComposer: true`）。
+  - `ui.resourceUri`（`ui://agy-turnout/panel.html`）声明在工具定义级（`tools/list` metadata），`turnout_status` 启用 `com.google.antigravity/ui.entrypoints`（右侧栏 `aux_pane` + `hideFloatingComposer: true`，以及左侧常驻导航栏 `global` 入口）。
   - 对话流中触发工具卡片时，前端依据 `ontoolresult` / `ontoolinput` 携带的 `job_id` 自动收敛为单任务内嵌卡；侧栏独立打开时呈现完整精简/监控面板。
 - **Token 预算实测**：3 个 LLM 工具序列化 Schema + 静态规则（~101 tokens）+ Skill frontmatter（~35 tokens）已通过 `tests/test_token_budget.py` 自动化门禁（总计 `< 600 tokens`）。
 

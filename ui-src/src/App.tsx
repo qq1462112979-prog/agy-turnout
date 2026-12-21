@@ -5,6 +5,7 @@ import { InlineJobCard } from './components/InlineJobCard';
 import { JobListPanel } from './components/JobListPanel';
 import { LogDiffViewer, type ViewerTab } from './components/LogDiffViewer';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import { TurnoutLogo } from './components/TurnoutLogo';
 import {
   createToastStackController,
   type OpticalToastController,
@@ -1048,14 +1049,16 @@ export function App() {
         {/* Compact Sticky Optical Flat Nav (44px): Brand + View Switcher + Refresh + Settings */}
         <header className="optical-flat-nav sticky top-0 z-50 px-3 sm:px-5 h-11 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
+            <TurnoutLogo
+              size={20}
+              status={hasRunningJobs ? 'running' : readyBackends.length > 0 ? 'ready' : 'warning'}
+              statusLabel={
                 hasRunningJobs
-                  ? 'bg-status-info animate-pulse'
+                  ? '有后台任务运行中'
                   : readyBackends.length > 0
-                    ? 'bg-status-success'
-                    : 'bg-status-warning'
-              }`}
+                    ? `已就绪 ${readyBackends.length} 个后端`
+                    : '未检测到可用后端'
+              }
             />
             <span className="text-xs font-semibold tracking-tight text-ink-primary whitespace-nowrap">
               Turnout

@@ -373,8 +373,30 @@ class TestMcpProtocol(unittest.TestCase):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         allowed = {"name", "description", "logo", "suggestedPrompts", "displayName", "version", "author", "homepage", "repository", "disabled"}
         self.assertTrue(set(manifest.keys()).issubset(allowed))
+        self.assertEqual(manifest.get("logo"), "assets/logo.svg")
+        logo_path = ROOT / "assets" / "logo.svg"
+        self.assertTrue(logo_path.is_file())
+        self.assertIn("<svg", logo_path.read_text(encoding="utf-8"))
         mcp_cfg = json.loads((ROOT / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertIn("turnout", mcp_cfg["mcpServers"])
+
+    def test_monitor_tool_entrypoints(self) -> None:
+        tools = turnout_mcp.handle_request({"jsonrpc": "2.0", "id": 15, "method": "tools/list"})[
+            "result"
+        ]["tools"]
+        entrypoint_tools = [
+            t["name"]
+            for t in tools
+            if t.get("_meta", {}).get("com.google.antigravity/ui", {}).get("entrypoints")
+        ]
+        self.assertEqual(entrypoint_tools, ["turnout_status"])
+        status_tool = next(t for t in tools if t["name"] == "turnout_status")
+        entrypoints = status_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+        aux = next(e for e in entrypoints if e["type"] == "aux_pane")
+        self.assertEqual(aux["title"], "Turnout")
+        self.assertIs(aux["hideFloatingComposer"], True)
+        glob = next(e for e in entrypoints if e["type"] == "global")
+        self.assertEqual(glob["title"], "Turnout")
 
 
 if __name__ == "__main__":

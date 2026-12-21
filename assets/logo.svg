@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="Turnout logo">
+  <style>
+    .mark { fill: #090B10; }
+    @media (prefers-color-scheme: dark) {
+      .mark { fill: #FFFFFF; }
+    }
+  </style>
+  <path class="mark" d="M64 18L14 108H54L84 54Z"/>
+  <path class="mark" d="M92 68.4L70 108H114Z"/>
+</svg>

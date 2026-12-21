@@ -80,7 +80,10 @@ APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 MONITOR_TOOL_META = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
-        "entrypoints": [{"type": "aux_pane", "title": "Turnout", "hideFloatingComposer": True}]
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Turnout", "hideFloatingComposer": True},
+            {"type": "global", "title": "Turnout"},
+        ]
     },
 }
 
