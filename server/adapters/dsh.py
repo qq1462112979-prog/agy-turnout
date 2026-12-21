@@ -189,9 +189,9 @@ class DshAdapter(BackendAdapter):
             choices=(
                 OptionChoice("read-only", "只读"),
                 OptionChoice("workspace-write", "工作区可写"),
-                OptionChoice("danger-full-access", "完全访问（推荐 Windows Worktree）"),
+                OptionChoice("danger-full-access", "完全访问"),
             ),
-            hint="仅对 rw 任务生效；ro 始终强制只读。Windows 下若工作区可写触发 Win32 Error 5 沙箱报错，切至「完全访问」即可在隔离 Worktree 内正常执行命令",
+            hint="仅对 rw 生效；Windows 沙箱报错可切完全访问",
         ),
         OptionSpec(
             key="approval_policy",

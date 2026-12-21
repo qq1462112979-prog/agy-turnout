@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { turnoutApi, TurnoutApiError } from './api';
+import { turnoutApi, TurnoutApiError, type HostSurface } from './api';
 import { ConflictDialog, type ConflictDialogState } from './components/ConflictDialog';
 import { InlineJobCard } from './components/InlineJobCard';
 import { JobListPanel } from './components/JobListPanel';
@@ -180,6 +180,8 @@ export function App() {
   const toastCtrlRef = useRef<OpticalToastController | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const inlineJobIdRef = useRef<string | null>(null);
+  const surfaceModeRef = useRef<HostSurface>('unknown');
+  const userForcedFullPanelRef = useRef(false);
   const userTouchedThemeRef = useRef(false);
   const userTouchedScopeRef = useRef(false);
   const knownJobIdsRef = useRef<Set<string>>(new Set());
@@ -230,7 +232,10 @@ export function App() {
             : undefined;
         knownJobIdsRef.current = new Set(next.jobs.map((j) => j.job_id));
 
-        const lockedInlineId = inlineJobIdRef.current;
+        const lockedInlineId = userForcedFullPanelRef.current ? null : inlineJobIdRef.current;
+        if (!lockedInlineId && surfaceModeRef.current === 'unknown') {
+          surfaceModeRef.current = 'panel';
+        }
         setState(next);
         const activeCidRaw = next.active_conversation_id;
         if (activeCidRaw && activeCidRaw.trim() && !boundConvIdRef.current) {
@@ -263,9 +268,34 @@ export function App() {
     [pushToast],
   );
 
+  const enterFullPanel = useCallback((focusJobId?: string | null) => {
+    userForcedFullPanelRef.current = true;
+    surfaceModeRef.current = 'panel';
+    inlineJobIdRef.current = null;
+    setInlineJobId(null);
+    setInlineExpandedToFull(true);
+    if (focusJobId) {
+      setSelectedJobId(focusJobId);
+      setExpandedJobId(focusJobId);
+    }
+  }, []);
+
   // Connect MCP Apps bridge & sync host theme
   useEffect(() => {
     let active = true;
+    const applySurface = (surface: HostSurface) => {
+      if (surface === 'panel') {
+        surfaceModeRef.current = 'panel';
+        inlineJobIdRef.current = null;
+        setInlineJobId(null);
+      } else if (
+        surface === 'inline' &&
+        !userForcedFullPanelRef.current &&
+        surfaceModeRef.current === 'unknown'
+      ) {
+        surfaceModeRef.current = 'inline';
+      }
+    };
     void (async () => {
       const info = await turnoutApi.connect({
         onHostTheme: (theme) => {
@@ -273,7 +303,10 @@ export function App() {
             updateConfig({ theme: theme === 'light' ? 'white' : 'oled' });
           }
         },
-        onToolInput: (args) => {
+        onHostSurface: (surface) => {
+          applySurface(surface);
+        },
+        onToolInput: (args, surface) => {
           if (typeof args.conversation_id === 'string' && args.conversation_id.trim()) {
             const cid = args.conversation_id.trim();
             boundConvIdRef.current = cid;
@@ -284,14 +317,26 @@ export function App() {
             const cwd = args.cwd.trim();
             setBoundRepoRoot((prev) => prev ?? cwd);
           }
-          if (typeof args.job_id === 'string' && args.job_id.trim()) {
-            const jid = args.job_id.trim();
-            setInlineJobId(jid);
+          applySurface(surface);
+          const hasJobId = typeof args.job_id === 'string' && Boolean(args.job_id.trim());
+          const hasPrompt = typeof args.prompt === 'string' && Boolean(args.prompt.trim());
+          if (!hasJobId && !hasPrompt) {
+            surfaceModeRef.current = 'panel';
+            inlineJobIdRef.current = null;
+            setInlineJobId(null);
+          }
+          if (hasJobId) {
+            const jid = (args.job_id as string).trim();
+            if (!userForcedFullPanelRef.current && surfaceModeRef.current === 'inline') {
+              setInlineJobId(jid);
+            } else {
+              setExpandedJobId(jid);
+            }
             setSelectedJobId(jid);
             void refreshState(jid, true);
           }
         },
-        onToolResult: (structured) => {
+        onToolResult: (structured, surface) => {
           const cid =
             (typeof structured.conversation_id === 'string' && structured.conversation_id.trim()) ||
             (typeof structured.active_conversation_id === 'string' &&
@@ -310,9 +355,21 @@ export function App() {
           if (rr) {
             setBoundRepoRoot(rr);
           }
+          applySurface(surface);
+          if (Array.isArray(structured.jobs)) {
+            surfaceModeRef.current = 'panel';
+            inlineJobIdRef.current = null;
+            setInlineJobId(null);
+            void refreshState(undefined, true);
+            return;
+          }
           if (typeof structured.job_id === 'string' && structured.job_id.trim()) {
             const jid = structured.job_id.trim();
-            setInlineJobId(jid);
+            if (!userForcedFullPanelRef.current && surfaceModeRef.current === 'inline') {
+              setInlineJobId(jid);
+            } else {
+              setExpandedJobId(jid);
+            }
             setSelectedJobId(jid);
             void refreshState(jid, true);
             return;
@@ -321,6 +378,17 @@ export function App() {
         },
       });
       if (!active) return;
+      if (info.standalone || info.surface === 'panel') {
+        surfaceModeRef.current = 'panel';
+        inlineJobIdRef.current = null;
+        setInlineJobId(null);
+      } else if (
+        info.surface === 'inline' &&
+        !userForcedFullPanelRef.current &&
+        surfaceModeRef.current === 'unknown'
+      ) {
+        surfaceModeRef.current = 'inline';
+      }
       setStandalonePreview(info.standalone);
       await refreshState(undefined, false);
     })();
@@ -827,7 +895,7 @@ export function App() {
             onApply={(id) => void handleApplyJob(id, false)}
             onUndo={(id) => void handleUndoJob(id, false)}
             onDiscard={(id) => void handleDiscardJob(id)}
-            onOpenFullPanel={() => setInlineExpandedToFull(true)}
+            onOpenFullPanel={() => enterFullPanel(inlineJobId)}
           />
         </div>
 

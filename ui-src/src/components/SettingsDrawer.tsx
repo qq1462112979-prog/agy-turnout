@@ -106,8 +106,9 @@ const FALLBACK_SCHEMAS: Record<string, AdapterUiSchema> = {
         choices: [
           { value: 'read-only', label: '只读' },
           { value: 'workspace-write', label: '可写' },
+          { value: 'danger-full-access', label: '完全访问' },
         ],
-        hint: '仅对 rw 生效',
+        hint: '仅对 rw 生效；Windows 沙箱报错可切完全访问',
       },
       {
         key: 'approval_policy',
@@ -187,10 +188,16 @@ function InlineSegmentedRow<T extends string>(props: {
 }) {
   const { label, hint, options, value, onChange } = props;
   return (
-    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
       <div className="min-w-0">
-        <div className="text-xs font-medium text-ink-primary truncate">{label}</div>
-        {hint ? <div className="text-[11px] text-ink-muted truncate mt-0.5">{hint}</div> : null}
+        <div className="text-xs font-medium text-ink-primary truncate" title={label}>
+          {label}
+        </div>
+        {hint ? (
+          <div className="text-[11px] text-ink-muted truncate mt-0.5" title={hint}>
+            {hint}
+          </div>
+        ) : null}
       </div>
       <div className="shrink-0">
         <OpticalSegmentedControl
@@ -1277,12 +1284,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 <span className="text-[10px] font-mono text-ink-subtle">s</span>
               </div>
             </div>
-            <SwitchRow
-              label="无头工人前置声明"
-              hint="新会话自动注入极简边界指令，防仓库 AGENTS.md 误导子代理读文档"
-              checked={limits?.headless_preamble ?? true}
-              onChange={(next) => void onSaveSettings({ limits: { headless_preamble: next } })}
-            />
           </SectionBlock>
 
           {/* 03 // 4D Optical Appearance */}

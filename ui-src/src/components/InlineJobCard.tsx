@@ -81,6 +81,18 @@ export function InlineJobCard({
           aria-busy="true"
           aria-label="正在加载委派任务详情"
         >
+          <div className="flex items-center justify-between gap-2">
+            <span className="min-w-0 truncate text-xs text-ink-muted">正在加载委派任务…</span>
+            {onOpenFullPanel ? (
+              <button
+                type="button"
+                onClick={onOpenFullPanel}
+                className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+              >
+                总控面板
+              </button>
+            ) : null}
+          </div>
           <div className="optical-shimmer h-3.5 w-1/2 rounded-opt-sm" />
           <div className="optical-shimmer h-3 w-3/4 rounded-opt-sm" />
         </div>
@@ -95,7 +107,7 @@ export function InlineJobCard({
             onClick={onOpenFullPanel}
             className="optical-btn-tonal rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
           >
-            打开总览
+            总控面板
           </button>
         ) : null}
       </div>
@@ -159,9 +171,9 @@ export function InlineJobCard({
               <button
                 type="button"
                 onClick={onOpenFullPanel}
-                className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] text-ink-muted whitespace-nowrap cursor-pointer"
+                className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
               >
-                全部任务
+                总控面板
               </button>
             ) : null}
           </div>

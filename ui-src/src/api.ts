@@ -49,10 +49,25 @@ export function normalizeRouting(raw: unknown): RoutingConfig {
   };
 }
 
+export type HostSurface = 'panel' | 'inline' | 'unknown';
+
 export interface HostBridgeEvents {
   onHostTheme?: (theme: 'light' | 'dark') => void;
-  onToolInput?: (args: Record<string, unknown>) => void;
-  onToolResult?: (structured: Record<string, unknown>) => void;
+  onHostSurface?: (surface: HostSurface) => void;
+  onToolInput?: (args: Record<string, unknown>, surface: HostSurface) => void;
+  onToolResult?: (structured: Record<string, unknown>, surface: HostSurface) => void;
+}
+
+function detectHostSurface(ctx: unknown): HostSurface {
+  if (!ctx || typeof ctx !== 'object') {
+    return 'unknown';
+  }
+  const maxHeight = (ctx as { containerDimensions?: { maxHeight?: unknown } }).containerDimensions
+    ?.maxHeight;
+  if (typeof maxHeight === 'number' && maxHeight > 0) {
+    return 'inline';
+  }
+  return 'panel';
 }
 
 export class TurnoutApiError extends Error {
@@ -196,8 +211,9 @@ const MOCK_STATE: UiStateResponse = {
           choices: [
             { value: 'read-only', label: '只读' },
             { value: 'workspace-write', label: '工作区可写' },
+            { value: 'danger-full-access', label: '完全访问' },
           ],
-          hint: '仅对 rw 任务生效；ro 任务始终强制只读',
+          hint: '仅对 rw 生效；Windows 沙箱报错可切完全访问',
         },
         {
           key: 'approval_policy',
@@ -269,40 +285,59 @@ class TurnoutBridge {
   private connected = false;
   private connectPromise: Promise<void> | null = null;
   private isStandalonePreview = false;
+  private hostSurface: HostSurface = 'unknown';
 
-  async connect(events: HostBridgeEvents = {}): Promise<{ standalone: boolean }> {
+  async connect(
+    events: HostBridgeEvents = {},
+  ): Promise<{ standalone: boolean; surface: HostSurface }> {
     if (this.connected) {
-      return { standalone: this.isStandalonePreview };
+      return { standalone: this.isStandalonePreview, surface: this.hostSurface };
     }
     if (this.connectPromise) {
       await this.connectPromise;
-      return { standalone: this.isStandalonePreview };
+      return { standalone: this.isStandalonePreview, surface: this.hostSurface };
     }
 
     this.connectPromise = (async () => {
       const inFrame = typeof window !== 'undefined' && window.parent !== window;
       if (!inFrame) {
         this.isStandalonePreview = true;
+        this.hostSurface = 'panel';
         this.connected = true;
         return;
       }
 
       const app = new App({ name: 'agy-turnout', version: '1.0.0' }, {});
+      const resolveSurface = (): HostSurface => {
+        if (this.hostSurface !== 'unknown') {
+          return this.hostSurface;
+        }
+        const detected = detectHostSurface(app.getHostContext());
+        if (detected !== 'unknown') {
+          this.hostSurface = detected;
+        }
+        return detected;
+      };
       app.ontoolinput = (input) => {
         const args = (input as { arguments?: Record<string, unknown> } | undefined)?.arguments;
         if (args && typeof args === 'object') {
-          events.onToolInput?.(args);
+          events.onToolInput?.(args, resolveSurface());
         }
       };
       app.ontoolresult = (result) => {
         const sc = (result as unknown as RawToolResult)?.structuredContent;
         if (sc && typeof sc === 'object') {
-          events.onToolResult?.(sc);
+          events.onToolResult?.(sc, resolveSurface());
         }
       };
       app.onhostcontextchanged = (ctx) => {
         if (ctx.theme === 'light' || ctx.theme === 'dark') {
           events.onHostTheme?.(ctx.theme);
+        }
+        const detected = detectHostSurface(ctx);
+        if (detected !== 'unknown') {
+          this.hostSurface = detected;
+          events.onHostSurface?.(detected);
         }
       };
 
@@ -313,14 +348,20 @@ class TurnoutBridge {
         if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
           events.onHostTheme?.(ctx.theme);
         }
+        const detected = detectHostSurface(ctx);
+        if (detected !== 'unknown') {
+          this.hostSurface = detected;
+          events.onHostSurface?.(detected);
+        }
       } catch {
         this.isStandalonePreview = true;
+        this.hostSurface = 'panel';
       }
       this.connected = true;
     })();
 
     await this.connectPromise;
-    return { standalone: this.isStandalonePreview };
+    return { standalone: this.isStandalonePreview, surface: this.hostSurface };
   }
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {

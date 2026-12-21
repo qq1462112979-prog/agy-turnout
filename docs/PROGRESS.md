@@ -4,9 +4,9 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.3.0 核心升级全量落地（对话/项目作用域隔离 + 80-token 无头前置声明 + DSH `danger-full-access` Windows Worktree 适配 + MCP 并发非阻塞派发）：任务落盘 `conversation_id`/`repo_root` 且面板支持「当前对话 / 当前项目 / 全部」切换与联动统计；新会话自动注入无头前置声明防仓库 `AGENTS.md` 误伤（可配置开关）；`turnout_mcp.py` 改为线程池并发派发 `turnout_run`/`turnout_ui_models` 彻底消除多任务 `wait_sec` 互相阻塞；56/56 单测全过，`ui/panel.html` 编译为 919.9 KB 并已同步本机插件目录。
+- **当前阶段**：v1.3.0 核心升级与实测热修落地：对话/项目作用域隔离、80-token 默认无头前置声明（移出冗余 UI 开关，保留底层 `config.json`/CLI 覆盖）、DSH `danger-full-access` 简洁标签、MCP 并发非阻塞派发，以及 `aux_pane` 侧栏防单任务内嵌卡劫持锁；56/56 单测全过，`ui/panel.html` 编译为 921.7 KB 并已同步本机插件目录。
 - **下一步动作**：
-  1. 重启/刷新 Antigravity 加载本机已同步的 v1.3.0 服务端与面板，实测侧栏「当前对话 / 当前项目 / 全部」筛选、设置页「无头工人前置声明」开关与 DSH `danger-full-access`。
+  1. 重启/刷新 Antigravity 加载最新 `ui/panel.html` 与 `dsh.py`，实测侧栏执行中不再被 `turnout_status(job_id)` 劫持成单卡，以及 DSH `写入权限` 三档正常无挤压。
   2. 后续按需推进扩展后端适配器（Codex / Claude Code）或打标签发布 GitHub `v1.3.0` Release。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
 - **待用户决策**：是否打标签发布 GitHub `v1.3.0` Release。
@@ -58,7 +58,8 @@
 | 卡片操作按钮层级与空间连续性 | 展开后把操作按钮塞入内嵌 `bg-surface-2` 灰框且无动画瞬移位置，破坏层级与视觉连续性 | 内嵌详情灰框仅放内容；底部操作栏回归外层 `bg-surface-1` 原生底色，持久按钮由单一 DOM 节点经 `.optical-spatial-dock` 与 `OpticalCollapse` 同步 `0.34s var(--opt-ease)` 连续位移（已回写模板规范） |
 | `_monitor()` 与 `wait_sec` 竞态 | `_monitor()` 在 `auto_apply` 执行前先落盘 `status="completed"`，导致 `start_job` 50ms 轮询提前返回旧状态 | 移除 `auto_apply` 前的提前落盘（改在 `try/finally` 收口单次原子写入），并将 `wait_sec` 等待改为 `monitor_thread.join(timeout=wait_sec)` 彻底消除竞态与磁盘轮询 |
 | MCP 并发与 DSH Windows ACL | 旧版 `turnout_mcp.py` 单线程循环在并发 `wait_sec>0` 时串行阻塞，但若把所有工具无差别扔进线程池会导致 `set_modes`→`list` 乱序竞态；DSH `workspace-write` 在非提权 Windows Worktree 跑 `pwsh` 触发 `SetNamedSecurityInfoW` Win32 Error 5 | 仅对长耗时阻塞工具（`turnout_run` / `turnout_ui_models`）走线程池并发、本地状态读写在主读取线程线性执行并用 `_STDOUT_LOCK` 保护输出；DSH 开放 `danger-full-access` 预设供隔离 Worktree 选用，且 `ro` 模式始终强制 `read-only` |
-| 仓库 `AGENTS.md` 误伤子代理 | `dsh`/`opencode` 自动加载根目录 `AGENTS.md` 中的主控规则，导致子代理多跑 3–5 步通读 `PROGRESS.md`/`API_SPEC.md` 浪费 1.5w–3w Token | Turnout 执行层对新会话默认注入 ~80-token `HEADLESS_WORKER_PREAMBLE`（`limits.headless_preamble` 可关闭，不影响 `prompt_preview`），同时在 `AGENTS.md` 声明子代理豁免 |
+| 仓库 `AGENTS.md` 误伤子代理 | `dsh`/`opencode` 自动加载根目录 `AGENTS.md` 中的主控规则，导致子代理多跑 3–5 步通读 `PROGRESS.md`/`API_SPEC.md` 浪费 1.5w–3w Token | Turnout 执行层对新会话默认注入 ~80-token `HEADLESS_WORKER_PREAMBLE`（默认常开，不在 UI 暴露冗余开关，仅留 `config.json`/CLI 隐藏覆写），同时在 `AGENTS.md` 声明子代理豁免 |
+| 侧栏 `aux_pane` 被单任务卡劫持 | `turnout_status` 声明为 `aux_pane` 入口后，主控调 `turnout_status(job_id)` 会把 `job_id` 推入已打开的侧栏 iframe，旧前端无条件 `setInlineJobId(jid)` 致侧栏塌缩为单卡且 `lockedInlineId` 切不回 | 依据 MCP Apps `hostContext.containerDimensions.maxHeight`（仅内嵌对话卡有该字段）+ 面板态锁定区分 `panel`/`inline`，`panel` 收到 `job_id` 仅在总控面板内聚焦高亮而不切 `InlineJobCard`，且「总控面板」按钮彻底清空 `inlineJobId` |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
 - `2026-12-21`：完成 v1.3.0 升级（全程经 Turnout 两波共 7 个并发子任务 18s–107s 一次自举过关，56/56 单测 + `tsc` 0 错 + 919.9 KB 面板构建全通过并同步本机部署）：落地 `conversation_id`/`repo_root` 作用域隔离与面板「当前对话 / 当前项目 / 全部」联动筛选、可开关 80-token 无头工人前置声明、DSH `danger-full-access` 预设（解 Windows Worktree ACL 5）、MCP 线程池并发派发（`turnout_run`/`turnout_ui_models` 非阻塞 + 状态写入有序）与 Surgical Brief 技能升级。
