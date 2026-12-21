@@ -25,4 +25,5 @@ description: Delegate heavy coding or review tasks to local external CLIs with z
    - Fresh sessions by default; reuse `session_id` only on the same backend and never while a prior `rw` worktree is unapplied.
    - With `apply=auto_apply`, completed `rw` tasks snapshot and apply automatically (`auto_applied=true`), falling back to `completed` + `warning` on conflict.
    - On `SUBAGENT_LIMIT_REACHED` or repeated timeouts, stop retrying that backend and fall back to the main session.
+   - **Mandatory Anomaly Reporting**: Whenever any delegated job finishes with `failed`, `timed_out`, `stopped`, `ORPHANED_JOB`, or an apply-conflict `warning`, always include a brief status block in your final reply to the user stating: `job_id`, root cause/error code, and your concrete remediation/fallback action (retried / salvaged worktree / took over in main session / verified already applied).
    - Windows DSH tip: if `workspace-write` hits `Win32 Error 5 (SetNamedSecurityInfoW)` running `pwsh`, switch DSH `permission_mode` to `danger-full-access` in Settings (safe inside isolated Worktree) or verify in main session.

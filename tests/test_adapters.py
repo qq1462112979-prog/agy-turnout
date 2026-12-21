@@ -202,6 +202,128 @@ class TestAdapters(unittest.TestCase):
         finally:
             adapters.unregister_adapter("dummy_codex")
 
+    def test_dsh_inspect_stream_line(self) -> None:
+        from server.adapters.dsh import DshAdapter
+
+        adapter = DshAdapter()
+        neutral = adapters.StreamSignal(is_step_end=False, in_llm_step=None)
+
+        self.assertEqual(
+            adapter.inspect_stream_line('{"type": "status", "phase": "step_start"}'),
+            adapters.StreamSignal(is_step_end=False, in_llm_step=True),
+        )
+        for phase in ("step_end", "turn_end"):
+            with self.subTest(phase=phase):
+                self.assertEqual(
+                    adapter.inspect_stream_line(f'{{"type": "status", "phase": "{phase}"}}'),
+                    adapters.StreamSignal(is_step_end=True, in_llm_step=False),
+                )
+        for event_type in ("tool_call", "text", "final"):
+            with self.subTest(event_type=event_type):
+                self.assertEqual(
+                    adapter.inspect_stream_line(f'{{"type": "{event_type}"}}'),
+                    adapters.StreamSignal(is_step_end=False, in_llm_step=False),
+                )
+        for line in (
+            "warning: something",
+            '{"type": "session", "sessionId": "s1"}',
+            '{"type": "status", "phase": "init"}',
+            '{"type": "step_finish"}',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(adapter.inspect_stream_line(line), neutral)
+
+    def test_opencode_inspect_stream_line(self) -> None:
+        from server.adapters.opencode import OpenCodeAdapter
+
+        adapter = OpenCodeAdapter()
+        neutral = adapters.StreamSignal(is_step_end=False, in_llm_step=None)
+
+        self.assertEqual(
+            adapter.inspect_stream_line('{"type": "step_start"}'),
+            adapters.StreamSignal(is_step_end=False, in_llm_step=True),
+        )
+        self.assertEqual(
+            adapter.inspect_stream_line('{"type": "step_finish"}'),
+            adapters.StreamSignal(is_step_end=True, in_llm_step=False),
+        )
+        for event_type in ("tool_use", "text"):
+            with self.subTest(event_type=event_type):
+                self.assertEqual(
+                    adapter.inspect_stream_line(f'{{"type": "{event_type}"}}'),
+                    adapters.StreamSignal(is_step_end=False, in_llm_step=False),
+                )
+        for line in (
+            "warning: something",
+            '{"type": "mystery_event"}',
+            '{"type": "status", "phase": "step_end"}',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(adapter.inspect_stream_line(line), neutral)
+
+    def test_inspect_backend_stream_line_dispatch_and_unknown(self) -> None:
+        neutral = adapters.StreamSignal(is_step_end=False, in_llm_step=None)
+        self.assertEqual(
+            adapters.inspect_backend_stream_line("dsh", '{"type": "status", "phase": "step_start"}'),
+            adapters.StreamSignal(is_step_end=False, in_llm_step=True),
+        )
+        self.assertEqual(
+            adapters.inspect_backend_stream_line("dsh", '{"type": "step_finish"}'),
+            neutral,
+        )
+        self.assertEqual(
+            adapters.inspect_backend_stream_line("opencode", '{"type": "step_start"}'),
+            adapters.StreamSignal(is_step_end=False, in_llm_step=True),
+        )
+        self.assertEqual(
+            adapters.inspect_backend_stream_line("opencode", '{"type": "step_finish"}'),
+            adapters.StreamSignal(is_step_end=True, in_llm_step=False),
+        )
+        self.assertEqual(
+            adapters.inspect_backend_stream_line("opencode", '{"type": "status", "phase": "step_end"}'),
+            neutral,
+        )
+        for unknown in ("not_registered", ""):
+            with self.subTest(unknown=unknown):
+                self.assertEqual(
+                    adapters.inspect_backend_stream_line(unknown, '{"type": "step_start"}'),
+                    neutral,
+                )
+
+    def test_default_adapter_inspect_stream_line_is_neutral(self) -> None:
+        class DummyCodexAdapter(adapters.BackendAdapter):
+            adapter_type = "dummy_codex_stream"
+            display_name = "Dummy Codex Stream"
+            default_command = "codex"
+
+            def build_command(self, name, bcfg, exe, prompt, model, mode, extra_args, session_id=None, data_dir=None, job_id=None):
+                return adapters.CommandPlan(
+                    backend=name,
+                    backend_type=self.adapter_type,
+                    model=model,
+                    argv=[exe, "exec", prompt],
+                    resolved_command=exe,
+                )
+
+        adapter = DummyCodexAdapter()
+        neutral = adapters.StreamSignal(is_step_end=False, in_llm_step=None)
+        for line in (
+            '{"type": "status", "phase": "step_start"}',
+            '{"type": "step_start"}',
+            "plain noise",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(adapter.inspect_stream_line(line), neutral)
+
+        adapters.register_adapter(adapter)
+        try:
+            self.assertEqual(
+                adapters.inspect_backend_stream_line("dummy_codex_stream", '{"type": "step_start"}'),
+                neutral,
+            )
+        finally:
+            adapters.unregister_adapter("dummy_codex_stream")
+
     def test_unsupported_adapter_rejected(self) -> None:
         bcfg = {"enabled": True, "type": "codex", "command": "codex"}
         with mock.patch("server.adapters.resolve_executable", return_value=("codex", None)):
@@ -531,6 +653,349 @@ class TestAdapters(unittest.TestCase):
 
         self.assertEqual(adapters.get_allowed_mode_options("unknown_adapter_type"), set())
         self.assertIn("profile", adapters.get_allowed_mode_options("dsh"))
+
+    def test_stream_signal_display_metadata_opencode(self) -> None:
+        from server.adapters.opencode import OpenCodeAdapter
+
+        adapter = OpenCodeAdapter()
+
+        sig = adapter.inspect_stream_line('{"type": "step_start"}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, True))
+        self.assertEqual(sig, adapters.StreamSignal(is_step_end=False, in_llm_step=True))
+        self.assertEqual(sig.activity, "正在推理思考…")
+        self.assertEqual(sig.event_kind, "step")
+        self.assertIsNone(sig.event_detail)
+
+        sig = adapter.inspect_stream_line(
+            '{"type": "tool_use", "part": {"tool": "read", "state": {"input": {"filePath": "server/jobs.py"}}}}'
+        )
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "调用工具：read")
+        self.assertEqual(sig.event_kind, "tool")
+        self.assertEqual(sig.event_detail, "server/jobs.py")
+
+        sig = adapter.inspect_stream_line(
+            '{"type": "tool_call", "name": "bash", "input": {"command": "python -m unittest"}}'
+        )
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "调用工具：bash")
+        self.assertEqual(sig.event_kind, "tool")
+        self.assertEqual(sig.event_detail, "python -m unittest")
+
+        sig = adapter.inspect_stream_line('{"type": "thinking", "part": {"text": "checking layout"}}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "正在深度思考…")
+        self.assertEqual(sig.event_kind, "thinking")
+        self.assertEqual(sig.event_detail, "checking layout")
+
+        sig = adapter.inspect_stream_line('{"type": "text", "part": {"text": "hello world"}}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "输出阶段回复")
+        self.assertEqual(sig.event_kind, "text")
+        self.assertEqual(sig.event_detail, "hello world")
+
+        sig = adapter.inspect_stream_line('{"type": "final", "text": "done"}')
+        self.assertEqual(sig.event_kind, "text")
+        self.assertEqual(sig.event_detail, "done")
+
+        for ev_type in ("step_finish", "step_end", "turn_end"):
+            with self.subTest(ev_type=ev_type):
+                sig = adapter.inspect_stream_line(f'{{"type": "{ev_type}"}}')
+                self.assertEqual((sig.is_step_end, sig.in_llm_step), (True, False))
+                self.assertEqual(sig, adapters.StreamSignal(is_step_end=True, in_llm_step=False))
+                self.assertEqual(sig.activity, "步骤完成")
+                self.assertEqual(sig.event_kind, "step")
+                self.assertIsNone(sig.event_detail)
+
+    def test_stream_signal_display_metadata_dsh(self) -> None:
+        from server.adapters.dsh import DshAdapter
+
+        adapter = DshAdapter()
+
+        sig = adapter.inspect_stream_line('{"type": "status", "phase": "step_start"}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, True))
+        self.assertEqual(sig, adapters.StreamSignal(is_step_end=False, in_llm_step=True))
+        self.assertEqual(sig.activity, "正在推理思考…")
+        self.assertEqual(sig.event_kind, "step")
+        self.assertIsNone(sig.event_detail)
+
+        for phase in ("step_end", "turn_end"):
+            with self.subTest(phase=phase):
+                sig = adapter.inspect_stream_line(f'{{"type": "status", "phase": "{phase}"}}')
+                self.assertEqual((sig.is_step_end, sig.in_llm_step), (True, False))
+                self.assertEqual(sig, adapters.StreamSignal(is_step_end=True, in_llm_step=False))
+                self.assertEqual(sig.activity, "步骤完成")
+                self.assertEqual(sig.event_kind, "step")
+                self.assertIsNone(sig.event_detail)
+
+        sig = adapter.inspect_stream_line('{"type": "thinking", "text": "plan steps"}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "正在深度思考…")
+        self.assertEqual(sig.event_kind, "thinking")
+        self.assertEqual(sig.event_detail, "plan steps")
+
+        sig = adapter.inspect_stream_line('{"type": "tool_call", "name": "grep", "arguments": {"pattern": "TODO"}}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "调用工具：grep")
+        self.assertEqual(sig.event_kind, "tool")
+        self.assertEqual(sig.event_detail, "TODO")
+
+        sig = adapter.inspect_stream_line('{"type": "tool_use", "tool": "read", "input": {"file_path": "a.py"}}')
+        self.assertEqual(sig.activity, "调用工具：read")
+        self.assertEqual(sig.event_kind, "tool")
+        self.assertEqual(sig.event_detail, "a.py")
+
+        sig = adapter.inspect_stream_line('{"type": "text", "text": "draft reply"}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "输出阶段回复")
+        self.assertEqual(sig.event_kind, "text")
+        self.assertEqual(sig.event_detail, "draft reply")
+
+        sig = adapter.inspect_stream_line('{"type": "final", "text": "final answer"}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig.activity, "生成最终回复")
+        self.assertEqual(sig.event_kind, "text")
+        self.assertEqual(sig.event_detail, "final answer")
+
+    def test_parse_log_events_opencode_structured_and_dispatch(self) -> None:
+        import json
+
+        from server.adapters.opencode import OpenCodeAdapter
+
+        raw = "\n".join(
+            [
+                json.dumps({"type": "step_start", "timestamp_ms": 1700000000000}),
+                json.dumps({"type": "thinking", "part": {"text": "weigh options"}}),
+                json.dumps(
+                    {
+                        "type": "tool_use",
+                        "part": {
+                            "tool": "read",
+                            "state": {
+                                "input": {"filePath": "server/jobs.py"},
+                                "status": "completed",
+                                "output": "file body",
+                            },
+                        },
+                    }
+                ),
+                "warning: stderr noise",
+                "Error: stderr failure",
+                json.dumps({"type": "text", "part": {"text": "assistant says hi"}}),
+                json.dumps(
+                    {
+                        "type": "step_finish",
+                        "part": {"reason": "stop", "tokens": {"input": 120, "output": 30, "reasoning": 7}},
+                    }
+                ),
+            ]
+        )
+
+        adapter = OpenCodeAdapter()
+        events = adapter.parse_log_events(raw, limit=200)
+        self.assertEqual(len(events), 7)
+        self.assertEqual([e["index"] for e in events], list(range(1, 8)))
+
+        self.assertEqual(
+            (events[0]["kind"], events[0]["title"], events[0]["detail"], events[0]["step"]),
+            ("step", "步骤 1 · 开始推理", "", 1),
+        )
+        self.assertEqual(events[0]["timestamp_ms"], 1700000000000)
+        self.assertIsNone(events[0]["tokens"])
+
+        self.assertEqual(
+            (events[1]["kind"], events[1]["title"], events[1]["detail"], events[1]["step"]),
+            ("thinking", "推理思考", "weigh options", 1),
+        )
+
+        self.assertEqual(events[2]["kind"], "tool")
+        self.assertEqual(events[2]["title"], "调用工具 · read")
+        self.assertIn("server/jobs.py", events[2]["detail"])
+        self.assertIn("状态：completed", events[2]["detail"])
+        self.assertIn("结果：file body", events[2]["detail"])
+
+        self.assertEqual(
+            (events[3]["kind"], events[3]["title"], events[3]["detail"]),
+            ("status", "终端输出", "warning: stderr noise"),
+        )
+        self.assertEqual(
+            (events[4]["kind"], events[4]["title"], events[4]["detail"]),
+            ("error", "终端输出", "Error: stderr failure"),
+        )
+        self.assertEqual(
+            (events[5]["kind"], events[5]["title"], events[5]["detail"]),
+            ("text", "助手输出", "assistant says hi"),
+        )
+        self.assertEqual(events[6]["kind"], "step")
+        self.assertEqual(events[6]["title"], "步骤 1 完成")
+        self.assertEqual(events[6]["detail"], "stop")
+        self.assertEqual(events[6]["tokens"], {"input": 120, "output": 30, "reasoning": 7})
+
+        self.assertEqual(adapters.parse_backend_log_events("opencode", raw, limit=200), events)
+
+        sliced = adapters.parse_backend_log_events("opencode", raw, limit=2)
+        self.assertEqual([e["index"] for e in sliced], [1, 2])
+        self.assertEqual([e["title"] for e in sliced], ["助手输出", "步骤 1 完成"])
+        self.assertEqual(sliced[1]["tokens"], {"input": 120, "output": 30, "reasoning": 7})
+        self.assertEqual(adapter.parse_log_events(raw, limit=0), [])
+
+    def test_parse_log_events_dsh_structured_and_dispatch(self) -> None:
+        import json
+
+        from server.adapters.dsh import DshAdapter
+
+        raw = "\n".join(
+            [
+                json.dumps({"type": "status", "phase": "step_start", "ts": 1700000000}),
+                json.dumps({"type": "thinking", "text": "think deeply"}),
+                json.dumps(
+                    {
+                        "type": "tool_call",
+                        "name": "read",
+                        "arguments": {"file_path": "server/jobs.py"},
+                        "status": "ok",
+                    }
+                ),
+                json.dumps({"type": "tool_result", "name": "read", "output": "content here"}),
+                "plain stderr line",
+                "fatal: stderr failure",
+                json.dumps({"type": "text", "text": "draft answer"}),
+                json.dumps(
+                    {
+                        "type": "status",
+                        "phase": "step_end",
+                        "reason": "stop",
+                        "usage": {"inputTokens": 50, "outputTokens": 12, "reasoningTokens": 3},
+                    }
+                ),
+                json.dumps({"type": "final", "text": "final answer"}),
+            ]
+        )
+
+        adapter = DshAdapter()
+        events = adapter.parse_log_events(raw, limit=200)
+        self.assertEqual(len(events), 9)
+        self.assertEqual([e["index"] for e in events], list(range(1, 10)))
+
+        self.assertEqual(
+            (events[0]["kind"], events[0]["title"], events[0]["detail"], events[0]["step"]),
+            ("step", "步骤 1 · 开始推理", "", 1),
+        )
+        self.assertEqual(events[0]["timestamp_ms"], 1700000000000)
+        self.assertIsNone(events[0]["tokens"])
+
+        self.assertEqual(
+            (events[1]["kind"], events[1]["title"], events[1]["detail"]),
+            ("thinking", "推理思考", "think deeply"),
+        )
+        self.assertEqual(events[2]["kind"], "tool")
+        self.assertEqual(events[2]["title"], "调用工具 · read")
+        self.assertIn("server/jobs.py", events[2]["detail"])
+        self.assertIn("状态：ok", events[2]["detail"])
+        self.assertEqual(
+            (events[3]["kind"], events[3]["title"], events[3]["detail"]),
+            ("tool", "工具结果 · read", "content here"),
+        )
+        self.assertEqual(
+            (events[4]["kind"], events[4]["title"], events[4]["detail"]),
+            ("status", "终端输出", "plain stderr line"),
+        )
+        self.assertEqual(
+            (events[5]["kind"], events[5]["title"], events[5]["detail"]),
+            ("error", "终端输出", "fatal: stderr failure"),
+        )
+        self.assertEqual(
+            (events[6]["kind"], events[6]["title"], events[6]["detail"]),
+            ("text", "助手输出", "draft answer"),
+        )
+        self.assertEqual(events[7]["kind"], "step")
+        self.assertEqual(events[7]["title"], "步骤 1 完成")
+        self.assertEqual(events[7]["detail"], "stop")
+        self.assertEqual(events[7]["tokens"], {"input": 50, "output": 12, "reasoning": 3})
+        self.assertEqual(
+            (events[8]["kind"], events[8]["title"], events[8]["detail"]),
+            ("text", "最终回复", "final answer"),
+        )
+
+        self.assertEqual(adapters.parse_backend_log_events("dsh", raw, limit=200), events)
+
+        sliced = adapters.parse_backend_log_events("dsh", raw, limit=3)
+        self.assertEqual([e["index"] for e in sliced], [1, 2, 3])
+        self.assertEqual([e["title"] for e in sliced], ["助手输出", "步骤 1 完成", "最终回复"])
+        self.assertEqual(sliced[1]["tokens"], {"input": 50, "output": 12, "reasoning": 3})
+        self.assertEqual(adapter.parse_log_events(raw, limit=0), [])
+
+    def test_parse_log_events_unknown_backend_plain_fallback(self) -> None:
+        raw = "first plain line\n\nsecond plain line\nthird plain line\n"
+        events = adapters.parse_backend_log_events("mystery_backend", raw, limit=200)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(
+            events[0],
+            {
+                "index": 1,
+                "kind": "status",
+                "title": "输出",
+                "detail": "first plain line",
+                "step": None,
+                "timestamp_ms": None,
+                "tokens": None,
+            },
+        )
+        self.assertEqual(
+            [e["detail"] for e in events],
+            ["first plain line", "second plain line", "third plain line"],
+        )
+        self.assertEqual([e["index"] for e in events], [1, 2, 3])
+        self.assertTrue(all(e["kind"] == "status" and e["title"] == "输出" for e in events))
+
+        sliced = adapters.parse_backend_log_events("", raw, limit=2)
+        self.assertEqual([e["index"] for e in sliced], [1, 2])
+        self.assertEqual([e["detail"] for e in sliced], ["second plain line", "third plain line"])
+        self.assertEqual(adapters.parse_backend_log_events("mystery_backend", raw, limit=0), [])
+
+    def test_truncate_summary_strict_bound_and_clean_start(self) -> None:
+        import re
+
+        from server.adapters.base import _truncate_summary, _truncate_tail
+
+        text = "\n".join(f"line {i:03d}: alpha beta gamma delta epsilon" for i in range(200))
+
+        out = _truncate_summary(text, 200)
+        self.assertLessEqual(len(out), 200)
+        marker = re.search(r"\n\.\.\. \[truncated \d+ chars\] \.\.\.\n", out)
+        self.assertIsNotNone(marker)
+        assert marker is not None
+        head = out[: marker.start()]
+        tail = out[marker.end() :]
+        self.assertTrue(head)
+        self.assertTrue(tail)
+        self.assertTrue(text.startswith(head))
+        self.assertIn(text[len(head)], (" ", "\n"))
+        self.assertIn(head.split()[-1], {"line", "000:", "alpha", "beta", "gamma", "delta", "epsilon"})
+        self.assertTrue(text.endswith(tail))
+        self.assertIn(text[len(text) - len(tail) - 1], (" ", "\n"))
+
+        for limit in (1, 2, 5, 21, 22, 23, 40, 80, 119, 120, 200, 500, 1500):
+            with self.subTest(limit=limit):
+                result = _truncate_summary(text, limit)
+                self.assertLessEqual(len(result), limit)
+                if limit >= 120:
+                    self.assertTrue(result.startswith("line 000:"))
+
+        solid = "A" * 5000
+        for limit in (1, 10, 119, 120, 500, 1500):
+            with self.subTest(solid_limit=limit):
+                self.assertLessEqual(len(_truncate_summary(solid, limit)), limit)
+
+        self.assertEqual(_truncate_summary(text, None), text)
+        self.assertEqual(_truncate_summary(text, 0), text)
+        self.assertEqual(_truncate_summary("short text", 200), "short text")
+
+        for limit in (1, 2, 5, 21, 22, 23, 80, 119, 120, 200, 1500):
+            with self.subTest(tail_limit=limit):
+                self.assertLessEqual(len(_truncate_tail(text, limit)), limit)
+        self.assertEqual(_truncate_tail(text, 0), "")
+        self.assertLessEqual(len(_truncate_tail(text, None)), 1500)
 
 
 if __name__ == "__main__":

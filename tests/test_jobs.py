@@ -159,6 +159,338 @@ class TestJobs(unittest.TestCase):
             self.assertFalse(old_snap.exists())
             self.assertTrue(active_log.exists())
 
+    def test_full_prompt_persistence_list_and_ui_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            self._write_cfg(data)
+
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", "print('prompt persisted')"],
+                resolved_command=sys.executable,
+            )
+            captured: dict = {}
+
+            def _fake_build(name, bcfg, **kwargs):
+                captured.update(kwargs)
+                return fake_plan
+
+            with mock.patch("server.jobs.build_command", side_effect=_fake_build):
+                with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                    res = jobs.start_job(
+                        str(work),
+                        "inspect prompt persistence",
+                        mode="ro",
+                        wait_sec=10,
+                        data_dir=data,
+                        task_type="explore",
+                        files=["server/jobs.py", "tests/test_jobs.py"],
+                        context="context payload",
+                        verify="python -m unittest",
+                    )
+            self.assertEqual(res["status"], "completed")
+            assembled = captured.get("prompt") or ""
+            self.assertIn("inspect prompt persistence", assembled)
+            self.assertIn("server/jobs.py", assembled)
+
+            detailed = jobs.get_job_status(res["job_id"], include_details=True, data_dir=data)
+            self.assertEqual(detailed["prompt"], "inspect prompt persistence")
+            self.assertEqual(detailed["assembled_prompt"], assembled)
+            self.assertEqual(detailed["prompt_files"], ["server/jobs.py", "tests/test_jobs.py"])
+            self.assertEqual(detailed["prompt_context"], "context payload")
+            self.assertEqual(detailed["prompt_verify"], "python -m unittest")
+            self.assertTrue(detailed["has_full_prompt"])
+            self.assertTrue(detailed["prompt_preview"].startswith("inspect prompt persistence"))
+
+            light = jobs.get_job_status(res["job_id"], data_dir=data)
+            for key in ("prompt", "assembled_prompt", "prompt_files", "prompt_context", "prompt_verify"):
+                self.assertNotIn(key, light)
+            self.assertTrue(light["has_full_prompt"])
+            self.assertEqual(light["prompt_preview"], detailed["prompt_preview"])
+
+            listed = jobs.list_jobs(data_dir=data)
+            self.assertEqual(len(listed), 1)
+            item = listed[0]
+            for key in ("prompt", "assembled_prompt", "prompt_files", "prompt_context", "prompt_verify"):
+                self.assertNotIn(key, item)
+            self.assertTrue(item.get("has_full_prompt"))
+            self.assertEqual(item.get("prompt_preview"), detailed["prompt_preview"])
+
+            from server import turnout_mcp
+
+            with mock.patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                state = turnout_mcp._ui_state(job_id=res["job_id"])
+            selected = state["selected"]
+            self.assertIsNotNone(selected)
+            assert selected is not None
+            self.assertEqual(selected["prompt"], "inspect prompt persistence")
+            self.assertEqual(selected["assembled_prompt"], assembled)
+            self.assertEqual(selected["prompt_files"], ["server/jobs.py", "tests/test_jobs.py"])
+            self.assertEqual(selected["prompt_context"], "context payload")
+            self.assertEqual(selected["prompt_verify"], "python -m unittest")
+            ui_item = next(j for j in state["jobs"] if j["job_id"] == res["job_id"])
+            for key in ("prompt", "assembled_prompt", "prompt_files", "prompt_context", "prompt_verify"):
+                self.assertNotIn(key, ui_item)
+            self.assertTrue(ui_item.get("has_full_prompt"))
+            self.assertTrue(ui_item.get("prompt_preview"))
+
+    def test_running_job_summary_empty_and_activity_populated(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            self._write_cfg(data)
+
+            script = (
+                "import json, time\n"
+                "def emit(e):\n"
+                "    print(json.dumps(e), flush=True)\n"
+                "emit({'type': 'status', 'phase': 'step_start'})\n"
+                "time.sleep(0.3)\n"
+                "emit({'type': 'thinking', 'text': 'analyzing files'})\n"
+                "time.sleep(1.8)\n"
+                "emit({'type': 'tool_call', 'name': 'read', 'arguments': {'file_path': 'server/jobs.py'}})\n"
+                "time.sleep(30)\n"
+            )
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            job_id = None
+            try:
+                with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                    with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res = jobs.start_job(str(work), "long running task", mode="ro", wait_sec=0, data_dir=data)
+                job_id = res["job_id"]
+                self.assertEqual(res["status"], "running")
+                self.assertEqual(res["summary"], "")
+
+                status = jobs.get_job_status(job_id, data_dir=data)
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    status = jobs.get_job_status(job_id, data_dir=data)
+                    if (
+                        status["current_activity"] == "调用工具：read"
+                        and len(status["recent_activities"]) >= 3
+                    ):
+                        break
+                    time.sleep(0.1)
+
+                self.assertEqual(status["status"], "running")
+                self.assertEqual(status["summary"], "")
+                self.assertEqual(status["current_activity"], "调用工具：read")
+                kinds = [entry.get("kind") for entry in status["recent_activities"]]
+                self.assertEqual(kinds[:3], ["step", "thinking", "tool"])
+                tool_entry = status["recent_activities"][2]
+                self.assertEqual(tool_entry.get("title"), "调用工具：read")
+                self.assertEqual(tool_entry.get("detail"), "server/jobs.py")
+                log_text = Path(status["log_path"]).read_text(encoding="utf-8")
+                self.assertIn("step_start", log_text)
+                self.assertNotIn("step_start", status["summary"])
+            finally:
+                if job_id:
+                    current = jobs.load_job(job_id, data_dir=data)
+                    if current.get("status") == "running":
+                        jobs.stop_job(job_id, data_dir=data)
+
+    def test_completed_job_tps_and_ui_vs_llm_summary_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            self._write_cfg(data)
+
+            script = (
+                "import json\n"
+                "print(json.dumps({'type': 'status', 'phase': 'step_end', 'usage': "
+                "{'inputTokens': 100, 'outputTokens': 200, 'reasoningTokens': 100}}), flush=True)\n"
+                "print(json.dumps({'type': 'final', 'sessionId': 'ses_tps', 'text': 'X' * 15000}), flush=True)\n"
+            )
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                    res = jobs.start_job(str(work), "tps and summary bounds", mode="ro", wait_sec=10, data_dir=data)
+
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["session_id"], "ses_tps")
+            duration_ms = res["duration_ms"]
+            self.assertIsInstance(duration_ms, int)
+            assert duration_ms is not None
+            self.assertGreater(duration_ms, 0)
+            expected_tps = round((200 + 100) / (duration_ms / 1000.0), 1)
+            self.assertEqual(res["usage"]["output_tps"], expected_tps)
+
+            stored = jobs.load_job(res["job_id"], data_dir=data)
+            stored_summary = stored["summary"]
+            self.assertGreater(len(stored_summary), 1500)
+            self.assertLessEqual(len(stored_summary), 12000)
+
+            llm_status = jobs.get_job_status(res["job_id"], tail_chars=1500, data_dir=data)
+            self.assertLessEqual(len(llm_status["summary"]), 1500)
+            self.assertGreater(len(llm_status["summary"]), 1000)
+            self.assertEqual(llm_status["usage"]["output_tps"], expected_tps)
+
+            from server import turnout_mcp
+
+            with mock.patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                state = turnout_mcp._ui_state(job_id=res["job_id"])
+            selected = state["selected"]
+            self.assertIsNotNone(selected)
+            assert selected is not None
+            self.assertEqual(selected["summary"], stored_summary)
+            self.assertGreater(len(selected["summary"]), 1500)
+            self.assertLessEqual(len(selected["summary"]), 12000)
+            self.assertEqual(selected["usage"]["output_tps"], expected_tps)
+
+    def test_tail_log_chunk_includes_structured_events(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir(parents=True)
+            logs = config.logs_dir(data)
+            logs.mkdir(parents=True, exist_ok=True)
+            log = logs / "job_tail_events.log"
+            raw = (
+                "\n".join(
+                    [
+                        json.dumps({"type": "status", "phase": "step_start"}),
+                        json.dumps({"type": "tool_call", "name": "read", "arguments": {"file_path": "a.py"}}),
+                        json.dumps(
+                            {
+                                "type": "status",
+                                "phase": "step_end",
+                                "reason": "stop",
+                                "usage": {"inputTokens": 10, "outputTokens": 5, "reasoningTokens": 2},
+                            }
+                        ),
+                        json.dumps({"type": "final", "text": "FINAL"}),
+                    ]
+                )
+                + "\n"
+            )
+            log.write_bytes(raw.encode("utf-8"))
+            jobs.save_job(
+                {
+                    "job_id": "job_tail_events",
+                    "status": "completed",
+                    "backend": "dsh",
+                    "backend_type": "dsh",
+                    "log_path": str(log),
+                },
+                data_dir=data,
+            )
+
+            res = jobs.tail_log_chunk("job_tail_events", offset=0, data_dir=data)
+            self.assertEqual(res["chunk"], raw)
+            self.assertEqual(res["next_offset"], len(raw.encode("utf-8")))
+            self.assertEqual(res["size"], len(raw.encode("utf-8")))
+            self.assertTrue(res["eof"])
+            events = res["events"]
+            self.assertEqual(len(events), 4)
+            expected_keys = {"index", "kind", "title", "detail", "step", "timestamp_ms", "tokens"}
+            for event in events:
+                self.assertEqual(set(event.keys()), expected_keys)
+            self.assertEqual([e["index"] for e in events], [1, 2, 3, 4])
+            self.assertEqual(
+                (events[0]["kind"], events[0]["title"], events[0]["step"]),
+                ("step", "步骤 1 · 开始推理", 1),
+            )
+            self.assertEqual(events[1]["kind"], "tool")
+            self.assertEqual(events[1]["title"], "调用工具 · read")
+            self.assertIn("a.py", events[1]["detail"])
+            self.assertEqual(events[2]["title"], "步骤 1 完成")
+            self.assertEqual(events[2]["tokens"], {"input": 10, "output": 5, "reasoning": 2})
+            self.assertEqual(
+                (events[3]["kind"], events[3]["title"], events[3]["detail"]),
+                ("text", "最终回复", "FINAL"),
+            )
+
+            jobs.save_job(
+                {
+                    "job_id": "job_tail_missing",
+                    "status": "running",
+                    "backend": "dsh",
+                    "log_path": str(logs / "missing.log"),
+                },
+                data_dir=data,
+            )
+            missing = jobs.tail_log_chunk("job_tail_missing", data_dir=data)
+            self.assertEqual(missing["chunk"], "")
+            self.assertEqual(missing["events"], [])
+
+    def test_compact_job_text_emits_tps_and_report_required(self) -> None:
+        from server import turnout_mcp
+
+        base = {
+            "job_id": "job_compact_1",
+            "status": "completed",
+            "backend": "dsh",
+            "mode": "ro",
+            "changed_files": [],
+            "exit_code": 0,
+            "duration_ms": 4000,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 70,
+                "reasoning_tokens": 30,
+                "cost": 0.002,
+                "output_tps": 25.0,
+            },
+            "summary": "all good",
+        }
+        ok_text = turnout_mcp._compact_job_text(base)
+        self.assertIn("tps=25.0", ok_text)
+        self.assertNotIn("report_required:", ok_text)
+
+        failed = {
+            **base,
+            "status": "failed",
+            "exit_code": 1,
+            "error": {"code": "ADAPTER_ERROR", "message": "cli exited 1"},
+            "summary": "",
+        }
+        failed_text = turnout_mcp._compact_job_text(failed)
+        self.assertIn("tps=25.0", failed_text)
+        self.assertIn("report_required: Explain this failed (ADAPTER_ERROR)", failed_text)
+
+        timed_out = {
+            **base,
+            "status": "timed_out",
+            "exit_code": None,
+            "error": {"code": "TIMEOUT", "message": "hard timeout"},
+            "summary": "",
+        }
+        timed_out_text = turnout_mcp._compact_job_text(timed_out)
+        self.assertIn("tps=25.0", timed_out_text)
+        self.assertIn("report_required: Explain this timed_out (TIMEOUT)", timed_out_text)
+
+        warning = {
+            **base,
+            "status": "completed",
+            "warning": "自动合入已跳过（CONFLICT），请手动应用。",
+        }
+        warning_text = turnout_mcp._compact_job_text(warning)
+        self.assertIn("tps=25.0", warning_text)
+        self.assertIn("warning: ", warning_text)
+        self.assertIn("report_required: Explain this completed", warning_text)
+        self.assertIn("CONFLICT", warning_text)
+
 
 if __name__ == "__main__":
     unittest.main()

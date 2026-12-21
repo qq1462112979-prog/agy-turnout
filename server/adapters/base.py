@@ -10,6 +10,7 @@ completely decoupled from any specific agent CLI.
 
 from __future__ import annotations
 
+import json
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -42,14 +43,132 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     return result
 
 
+def _snap_head_boundary(head: str) -> str:
+    """Trim a head slice back to the last newline/word boundary when reasonable."""
+    cut = max(head.rfind("\n"), head.rfind(" "))
+    if cut > 0 and cut >= len(head) // 2:
+        return head[:cut]
+    return head
+
+
+def _snap_tail_boundary(tail: str) -> str:
+    """Trim a tail slice forward past a partial leading word/line when reasonable."""
+    candidates = [idx for idx in (tail.find("\n"), tail.find(" ")) if idx != -1]
+    if candidates:
+        idx = min(candidates)
+        if 0 <= idx <= len(tail) // 2:
+            return tail[idx + 1 :]
+    return tail
+
+
 def _truncate_tail(text: str, tail_chars: Any, default: int = 1500) -> str:
-    """Return the trailing ``tail_chars`` characters with a truncation marker."""
+    """Return a boundary-aware summary strictly within ``tail_chars`` with a truncation marker."""
     limit = _safe_int(tail_chars, default=default)
     if limit <= 0:
         return ""
     if len(text) <= limit:
         return text
-    return "... [truncated]\n" + text[-limit:]
+    if limit < 120:
+        marker = "\n... [truncated] ...\n"
+        if limit <= len(marker):
+            if limit == 1:
+                return "…"
+            return "…" + text[-(limit - 1) :]
+        available = limit - len(marker)
+        tail = _snap_tail_boundary(text[-available:])
+        return f"{marker}{tail}"
+    # Reserve room for the longest possible marker so head + marker + tail <= limit.
+    reserve = len(f"\n... [truncated {len(text)} chars] ...\n")
+    available = limit - reserve
+    if available < 2:
+        return text[-limit:]
+    head_budget = max(1, int(available * 0.65))
+    tail_budget = max(1, available - head_budget)
+    head = _snap_head_boundary(text[:head_budget])
+    tail = _snap_tail_boundary(text[-tail_budget:])
+    removed = len(text) - len(head) - len(tail)
+    if removed <= 0:
+        return text[-limit:]
+    return f"{head}\n... [truncated {removed} chars] ...\n{tail}"
+
+
+def _truncate_summary(text: str, max_chars: Any, default: int = 1500) -> str:
+    """Boundary-aware head+tail summary strictly within ``max_chars``; non-positive limits keep text intact."""
+    if max_chars is None:
+        return text
+    limit = _safe_int(max_chars, default=default)
+    if limit <= 0 or len(text) <= limit:
+        return text
+    if limit < 120:
+        marker = "\n... [truncated] ...\n"
+        available = limit - len(marker)
+        if available < 2:
+            if limit == 1:
+                return "…"
+            return text[: limit - 1] + "…"
+        head_budget = max(1, available // 2)
+        tail_budget = max(1, available - head_budget)
+        head = _snap_head_boundary(text[:head_budget])
+        tail = _snap_tail_boundary(text[-tail_budget:])
+        return f"{head}{marker}{tail}"
+    # Reserve room for the longest possible marker so head + marker + tail <= limit.
+    reserve = len(f"\n... [truncated {len(text)} chars] ...\n")
+    available = limit - reserve
+    if available < 2:
+        return text[:limit]
+    head_budget = max(1, int(available * 0.65))
+    tail_budget = max(1, available - head_budget)
+    head = _snap_head_boundary(text[:head_budget])
+    tail = _snap_tail_boundary(text[-tail_budget:])
+    removed = len(text) - len(head) - len(tail)
+    if removed <= 0:
+        return text[:limit]
+    return f"{head}\n... [truncated {removed} chars] ...\n{tail}"
+
+
+def _parse_plain_log_events(raw_text: str, limit: int = 200) -> list[dict[str, Any]]:
+    """Fallback log timeline: non-empty plain lines normalized as status events."""
+    max_events = _safe_int(limit, default=200)
+    if max_events <= 0:
+        return []
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if len(lines) > max_events:
+        lines = lines[-max_events:]
+    return [
+        {
+            "index": idx,
+            "kind": "status",
+            "title": "输出",
+            "detail": line[:800],
+            "step": None,
+            "timestamp_ms": None,
+            "tokens": None,
+        }
+        for idx, line in enumerate(lines, start=1)
+    ]
+
+
+def _parse_json_object_line(line: str) -> dict[str, Any] | None:
+    """Parse one NDJSON object line, returning None for non-object/invalid lines."""
+    stripped = line.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+@dataclass(frozen=True)
+class StreamSignal:
+    """Normalized real-time stream signal for watchdog step & phase tracking."""
+
+    is_step_end: bool = False
+    in_llm_step: bool | None = None
+    activity: str | None = field(default=None, compare=False)
+    event_kind: str | None = field(default=None, compare=False)
+    event_detail: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -192,6 +311,14 @@ class BackendAdapter(ABC):
     ) -> dict[str, Any]:
         """Return available models for UI dropdowns and CLI queries."""
         return {"backend": name, "models": [], "source": "none"}
+
+    def inspect_stream_line(self, line: str) -> StreamSignal:
+        """Inspect one live stdout/stderr line for watchdog step & phase signals."""
+        return StreamSignal()
+
+    def parse_log_events(self, raw_text: str, limit: int = 200) -> list[dict[str, Any]]:
+        """Parse raw stdout/stderr log into normalized human-readable timeline events."""
+        return _parse_plain_log_events(raw_text, limit=limit)
 
     def parse_output(
         self,

@@ -28,6 +28,8 @@ from server.adapters.base import (
     OptionSpec,
     ParsedOutput,
     SecretSpec,
+    StreamSignal,
+    _parse_json_object_line,
     _safe_float,
     _safe_int,
     _truncate_tail,
@@ -43,6 +45,131 @@ _BUNDLE_MODEL_ID_RE = re.compile(r'\bid:\s*"([a-zA-Z0-9_.:/\-]+)"')
 _DSH_BLOCKED_EXTRA_FLAGS = frozenset(
     ("--permission-mode", "--approval-policy", "--patch", "--add-dir")
 )
+_TOOL_INPUT_KEYS = (
+    "file_path",
+    "filePath",
+    "path",
+    "pattern",
+    "command",
+    "description",
+    "query",
+    "url",
+)
+
+
+def _compact_text(value: Any, limit: int = 200) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def _detail_text(value: Any, limit: int = 800) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value[:limit]
+    try:
+        return json.dumps(value, ensure_ascii=False)[:limit]
+    except (TypeError, ValueError):
+        return str(value)[:limit]
+
+
+def _extract_text(obj: dict[str, Any]) -> str:
+    for key in ("text", "content", "delta", "reasoning"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    message = obj.get("message")
+    if isinstance(message, dict) and isinstance(message.get("content"), str) and message["content"].strip():
+        return message["content"]
+    return ""
+
+
+def _extract_tool_name(obj: dict[str, Any]) -> str:
+    for key in ("name", "tool", "toolName"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_tool_input(obj: dict[str, Any]) -> Any:
+    for key in ("arguments", "args", "input", "parameters"):
+        if obj.get(key) is not None:
+            return obj.get(key)
+    return None
+
+
+def _summarize_tool_input(raw_input: Any, limit: int = 120) -> str:
+    if isinstance(raw_input, dict):
+        for key in _TOOL_INPUT_KEYS:
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                return _compact_text(val, limit)
+        parts = [
+            f"{k}={_compact_text(str(v), 60)}"
+            for k, v in list(raw_input.items())[:4]
+            if v not in (None, "")
+        ]
+        return _compact_text(", ".join(parts), limit)
+    if isinstance(raw_input, str):
+        return _compact_text(raw_input, limit)
+    return ""
+
+
+def _extract_error_message(obj: dict[str, Any]) -> str:
+    for key in ("error", "message", "detail"):
+        val = obj.get(key)
+        if isinstance(val, dict):
+            for nested_key in ("message", "data", "name"):
+                nested = val.get(nested_key)
+                if isinstance(nested, dict):
+                    nested = nested.get("message")
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()
+        elif isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_timestamp_ms(obj: dict[str, Any]) -> int | None:
+    for key in ("timestamp_ms", "timestamp", "time", "ts"):
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            ts = int(val)
+            if 0 < ts < 10**11:
+                ts *= 1000
+            return ts
+    return None
+
+
+def _extract_usage_tokens(usage: Any) -> dict[str, int] | None:
+    if not isinstance(usage, dict):
+        return None
+    raw_in = usage.get("inputTokens")
+    if raw_in is None:
+        raw_in = usage.get("input")
+    raw_out = usage.get("outputTokens")
+    if raw_out is None:
+        raw_out = usage.get("output")
+    raw_reason = usage.get("reasoningTokens")
+    if raw_reason is None:
+        raw_reason = usage.get("reasoning")
+    return {
+        "input": _safe_int(raw_in),
+        "output": _safe_int(raw_out),
+        "reasoning": _safe_int(raw_reason),
+    }
+
+
+def _looks_like_error(line: str) -> bool:
+    low = line.lower()
+    return (
+        "traceback (most recent call last)" in low
+        or low.startswith(("error", "fatal", "exception", "panic"))
+        or "error:" in low
+        or "exception:" in low
+    )
 
 
 def _validated_deepseek_base_url(raw: str | None) -> str | None:
@@ -374,6 +501,209 @@ class DshAdapter(BackendAdapter):
             "models": merged,
             "source": "+".join(sources) if sources else "none",
         }
+
+    def inspect_stream_line(self, line: str) -> StreamSignal:
+        obj = _parse_json_object_line(line)
+        if obj is None:
+            return StreamSignal()
+        ev_type = str(obj.get("type") or "")
+        if ev_type == "status":
+            phase = str(obj.get("phase") or "")
+            if phase == "step_start":
+                return StreamSignal(
+                    is_step_end=False,
+                    in_llm_step=True,
+                    activity="正在推理思考…",
+                    event_kind="step",
+                )
+            if phase in ("step_end", "turn_end"):
+                return StreamSignal(
+                    is_step_end=True,
+                    in_llm_step=False,
+                    activity="步骤完成",
+                    event_kind="step",
+                )
+            return StreamSignal()
+        if ev_type == "thinking":
+            text = _compact_text(_extract_text(obj), 200)
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity="正在深度思考…",
+                event_kind="thinking",
+                event_detail=text or None,
+            )
+        if ev_type in ("tool_call", "tool_use"):
+            tool_name = _extract_tool_name(obj)
+            target = _summarize_tool_input(_extract_tool_input(obj), 120)
+            activity = f"调用工具：{tool_name}" if tool_name else "调用工具"
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity=activity,
+                event_kind="tool",
+                event_detail=target or None,
+            )
+        if ev_type == "text":
+            text = _compact_text(_extract_text(obj), 200)
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity="输出阶段回复",
+                event_kind="text",
+                event_detail=text or None,
+            )
+        if ev_type == "final":
+            text = _compact_text(_extract_text(obj), 200)
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity="生成最终回复",
+                event_kind="text",
+                event_detail=text or None,
+            )
+        if ev_type == "error":
+            err_msg = _compact_text(_extract_error_message(obj), 200)
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity="执行出错",
+                event_kind="error",
+                event_detail=err_msg or None,
+            )
+        return StreamSignal()
+
+    def parse_log_events(self, raw_text: str, limit: int = 200) -> list[dict[str, Any]]:
+        max_events = _safe_int(limit, default=200)
+        if max_events <= 0:
+            return []
+        events: list[dict[str, Any]] = []
+        step_num = 0
+
+        def _add(
+            kind: str,
+            title: str,
+            detail: str = "",
+            *,
+            step: int | None = None,
+            timestamp_ms: int | None = None,
+            tokens: dict[str, int] | None = None,
+        ) -> None:
+            events.append(
+                {
+                    "index": 0,
+                    "kind": kind,
+                    "title": title,
+                    "detail": detail,
+                    "step": step,
+                    "timestamp_ms": timestamp_ms,
+                    "tokens": tokens,
+                }
+            )
+
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            obj = _parse_json_object_line(raw_line)
+            if obj is None:
+                kind = "error" if _looks_like_error(stripped) else "status"
+                _add(kind, "终端输出", stripped[:800])
+                continue
+
+            ev_type = str(obj.get("type") or "")
+            ts = _extract_timestamp_ms(obj)
+
+            if ev_type == "status":
+                phase = str(obj.get("phase") or "")
+                if phase == "step_start":
+                    step_num += 1
+                    _add("step", f"步骤 {step_num} · 开始推理", "", step=step_num, timestamp_ms=ts)
+                elif phase in ("step_end", "turn_end"):
+                    if step_num == 0:
+                        step_num = 1
+                    reason_val = obj.get("reason")
+                    if reason_val is None:
+                        reason_val = obj.get("detail")
+                    reason = _detail_text(reason_val, 800).strip()
+                    tokens = _extract_usage_tokens(obj.get("usage"))
+                    _add(
+                        "step",
+                        f"步骤 {step_num} 完成",
+                        reason,
+                        step=step_num,
+                        timestamp_ms=ts,
+                        tokens=tokens,
+                    )
+            elif ev_type == "thinking":
+                if step_num == 0:
+                    step_num = 1
+                _add("thinking", "推理思考", _extract_text(obj)[:800], step=step_num, timestamp_ms=ts)
+            elif ev_type in ("tool_call", "tool_use"):
+                if step_num == 0:
+                    step_num = 1
+                tool = _extract_tool_name(obj) or "工具"
+                target = _summarize_tool_input(_extract_tool_input(obj), 300)
+                status = str(obj.get("status") or "").strip()
+                pieces: list[str] = []
+                if target:
+                    pieces.append(target)
+                if status:
+                    pieces.append(f"状态：{status}")
+                _add(
+                    "tool",
+                    f"调用工具 · {tool}",
+                    " | ".join(pieces)[:800],
+                    step=step_num,
+                    timestamp_ms=ts,
+                )
+            elif ev_type == "tool_result":
+                if step_num == 0:
+                    step_num = 1
+                tool = _extract_tool_name(obj)
+                title = f"工具结果 · {tool}" if tool else "工具结果"
+                result_val = obj.get("result")
+                if result_val is None:
+                    result_val = obj.get("output")
+                if result_val is None:
+                    result_val = obj.get("content")
+                if result_val is None:
+                    result_val = obj.get("text")
+                result_text = _detail_text(result_val, 800).strip()
+                err_text = _extract_error_message(obj)
+                pieces = []
+                if result_text:
+                    pieces.append(result_text)
+                if err_text:
+                    pieces.append(f"错误：{err_text}")
+                _add(
+                    "tool",
+                    title,
+                    " | ".join(pieces)[:800],
+                    step=step_num,
+                    timestamp_ms=ts,
+                )
+            elif ev_type == "text":
+                if step_num == 0:
+                    step_num = 1
+                _add("text", "助手输出", _extract_text(obj)[:800], step=step_num, timestamp_ms=ts)
+            elif ev_type == "final":
+                if step_num == 0:
+                    step_num = 1
+                _add("text", "最终回复", _extract_text(obj)[:800], step=step_num, timestamp_ms=ts)
+            elif ev_type == "error":
+                _add(
+                    "error",
+                    "执行错误",
+                    _extract_error_message(obj)[:800],
+                    step=step_num or None,
+                    timestamp_ms=ts,
+                )
+
+        trimmed = events[-max_events:]
+        for idx, event in enumerate(trimmed, start=1):
+            event["index"] = idx
+        return trimmed
 
     def parse_output(
         self,

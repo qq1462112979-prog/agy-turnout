@@ -148,6 +148,20 @@ def _cmd_await(args: argparse.Namespace) -> int:
                 print(f"error: {err}")
         if j.get("summary"):
             print(str(j["summary"]))
+        status = j.get("status")
+        warning = j.get("warning")
+        if status in ("failed", "timed_out", "stopped") or warning:
+            err = j.get("error")
+            if isinstance(err, dict):
+                err_code = str(err.get("code") or "")
+            elif err:
+                err_code = str(err)
+            else:
+                err_code = ""
+            detail = err_code or str(warning or "")[:120]
+            print(
+                f"report_required: Explain this {status} ({detail}) and your fallback/remediation action to the user."
+            )
     if timed_out:
         print("[AWAIT TIMEOUT] 部分任务仍在运行中。")
     return 124 if timed_out else 0

@@ -367,6 +367,150 @@ class TestV12RoutingAndWatchdog(unittest.TestCase):
             self.assertIsNone(res["timeout_reason"])
             self.assertEqual(res["steps_count"], 1)
 
+    def test_neutral_noise_after_step_start_does_not_reset_llm_step(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            work = Path(tmp) / "work"
+            work.mkdir()
+
+            script = (
+                "import time\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_start\"}', flush=True)\n"
+                "time.sleep(0.3)\n"
+                "print('warning: transient stderr noise', flush=True)\n"
+                "print('{\"type\":\"session\",\"sessionId\":\"s-noise\"}', flush=True)\n"
+                "time.sleep(2.2)\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_end\"}', flush=True)\n"
+            )
+            plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            with _recursion_depth_unset():
+                with mock.patch("server.jobs.build_command", return_value=plan):
+                    with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res = jobs.start_job(
+                            str(work),
+                            "noise must not reset relaxed idle during llm step",
+                            mode="ro",
+                            timeout_sec=10,
+                            idle_timeout_sec=1,
+                            wait_sec=8,
+                            data_dir=data,
+                        )
+            self.assertEqual(res["status"], "completed")
+            self.assertIsNone(res["timeout_reason"])
+            self.assertEqual(res["steps_count"], 1)
+
+    def test_custom_adapter_stream_decoupling_end_to_end(self) -> None:
+        class CustomStreamAdapter(adapters.BackendAdapter):
+            adapter_type = "custom_stream_test"
+            display_name = "Custom Stream Test"
+            default_command = "custom-stream"
+
+            def build_command(self, name, bcfg, exe, prompt, model, mode, extra_args, session_id=None, data_dir=None, job_id=None):
+                return adapters.CommandPlan(
+                    backend=name,
+                    backend_type=self.adapter_type,
+                    model=model,
+                    argv=[exe],
+                    resolved_command=exe,
+                )
+
+            def inspect_stream_line(self, line: str) -> adapters.StreamSignal:
+                try:
+                    obj = json.loads(line.strip())
+                except (json.JSONDecodeError, ValueError):
+                    return adapters.StreamSignal()
+                if not isinstance(obj, dict):
+                    return adapters.StreamSignal()
+                ev = obj.get("ev")
+                if ev == "my_think_begin":
+                    return adapters.StreamSignal(is_step_end=False, in_llm_step=True)
+                if ev == "my_step_done":
+                    return adapters.StreamSignal(is_step_end=True, in_llm_step=False)
+                return adapters.StreamSignal()
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            work = Path(tmp) / "work"
+            work.mkdir()
+
+            script = (
+                "print('{\"ev\":\"my_think_begin\"}', flush=True)\n"
+                "print('{\"ev\":\"my_step_done\"}', flush=True)\n"
+                "print('{\"ev\":\"my_think_begin\"}', flush=True)\n"
+                "print('{\"ev\":\"my_step_done\"}', flush=True)\n"
+            )
+            plan = adapters.CommandPlan(
+                backend="custom_stream_test",
+                backend_type="custom_stream_test",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            adapters.register_adapter(CustomStreamAdapter())
+            try:
+                with _recursion_depth_unset():
+                    with mock.patch("server.jobs.build_command", return_value=plan):
+                        with mock.patch(
+                            "server.jobs.select_backend",
+                            return_value=("custom_stream_test", {"env_passthrough": []}),
+                        ):
+                            res = jobs.start_job(
+                                str(work),
+                                "custom private stream events",
+                                mode="ro",
+                                timeout_sec=10,
+                                wait_sec=8,
+                                data_dir=data,
+                            )
+            finally:
+                adapters.unregister_adapter("custom_stream_test")
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["steps_count"], 2)
+
+    def test_opencode_stream_steps_count_via_start_job(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            work = Path(tmp) / "work"
+            work.mkdir()
+
+            script = (
+                "print('{\"type\":\"step_start\"}', flush=True)\n"
+                "print('{\"type\":\"tool_use\"}', flush=True)\n"
+                "print('{\"type\":\"step_finish\"}', flush=True)\n"
+                "print('{\"type\":\"step_start\"}', flush=True)\n"
+                "print('{\"type\":\"text\"}', flush=True)\n"
+                "print('{\"type\":\"step_finish\"}', flush=True)\n"
+            )
+            plan = adapters.CommandPlan(
+                backend="opencode",
+                backend_type="opencode",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            with _recursion_depth_unset():
+                with mock.patch("server.jobs.build_command", return_value=plan):
+                    with mock.patch("server.jobs.select_backend", return_value=("opencode", {"env_passthrough": []})):
+                        res = jobs.start_job(
+                            str(work),
+                            "emit opencode step events",
+                            mode="ro",
+                            timeout_sec=10,
+                            wait_sec=8,
+                            data_dir=data,
+                        )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["steps_count"], 2)
+
     def test_discard_rejects_applied_job(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             data = Path(tmp) / "data"

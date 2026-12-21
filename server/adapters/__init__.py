@@ -19,6 +19,8 @@ from server.adapters.base import (
     OptionSpec,
     ParsedOutput,
     SecretSpec,
+    StreamSignal,
+    _parse_plain_log_events,
 )
 from server.config import TurnoutError, resolve_executable
 
@@ -355,6 +357,13 @@ def list_models_for_backend(
     return adapter.list_models(name=name, bcfg=bcfg, exe=exe, env=env)
 
 
+def inspect_backend_stream_line(backend_type: str, line: str) -> StreamSignal:
+    adapter = get_adapter(backend_type)
+    if adapter is not None:
+        return adapter.inspect_stream_line(line)
+    return StreamSignal()
+
+
 def parse_backend_output(
     backend_type: str,
     raw_text: str,
@@ -365,6 +374,13 @@ def parse_backend_output(
     if adapter is not None:
         return adapter.parse_output(raw_text, raw_tail, tail_chars=tail_chars)
     return ParsedOutput(summary=raw_tail, session_id=None, usage=None)
+
+
+def parse_backend_log_events(backend_type: str, raw_text: str, limit: int = 200) -> list[dict[str, Any]]:
+    adapter = get_adapter(backend_type)
+    if adapter is not None:
+        return adapter.parse_log_events(raw_text, limit=limit)
+    return _parse_plain_log_events(raw_text, limit=limit)
 
 
 # Auto-register built-in adapters
@@ -383,6 +399,7 @@ __all__ = [
     "OptionSpec",
     "ParsedOutput",
     "SecretSpec",
+    "StreamSignal",
     "build_command",
     "get_adapter",
     "get_adapter_ui_schemas",
@@ -390,8 +407,10 @@ __all__ = [
     "get_allowed_secret_keys",
     "get_default_backends_config",
     "get_secret_specs",
+    "inspect_backend_stream_line",
     "list_adapters",
     "list_models_for_backend",
+    "parse_backend_log_events",
     "parse_backend_output",
     "register_adapter",
     "registered_adapter_types",

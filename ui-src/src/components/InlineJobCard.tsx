@@ -1,14 +1,17 @@
 import { LogDiffViewer, type ViewerTab } from './LogDiffViewer';
-import type { DiffResponse, JobRecord } from '../types';
+import type { DiffResponse, JobRecord, LogEvent } from '../types';
 import {
   canApplyJob,
   canDiscardJob,
   canUndoJob,
   formatDuration,
+  formatElapsed,
+  formatErrorBadge,
   formatFullTimestamp,
   formatShortId,
   formatTimestamp,
   formatTokens,
+  formatTps,
   getStatusMeta,
   isReapplyJob,
 } from '../utils/format';
@@ -31,6 +34,8 @@ export interface InlineJobCardProps {
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
   onOpenFullPanel?: () => void;
+  nowMs?: number;
+  logEvents?: LogEvent[];
 }
 
 function getTotalTokens(job: JobRecord): number | null {
@@ -72,6 +77,8 @@ export function InlineJobCard({
   onUndo,
   onDiscard,
   onOpenFullPanel,
+  nowMs,
+  logEvents,
 }: InlineJobCardProps) {
   if (!job) {
     if (loading) {
@@ -127,6 +134,13 @@ export function InlineJobCard({
   const tsShort = formatTimestamp(ts);
   const tsFull = formatFullTimestamp(ts);
   const headline = (job.prompt_preview || job.prompt || '').replace(/\s+/g, ' ').trim();
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const errorBadgeClass =
+    job.status === 'timed_out' || job.timeout_reason
+      ? 'bg-status-warning/10 text-status-warning'
+      : 'bg-status-danger/10 text-status-danger';
+  const outputTps = job.usage?.output_tps;
+  const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
 
   return (
     <section
@@ -146,6 +160,13 @@ export function InlineJobCard({
             <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
               {meta.label}
             </span>
+            {errorBadge ? (
+              <span
+                className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
+              >
+                {errorBadge}
+              </span>
+            ) : null}
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>
@@ -164,7 +185,10 @@ export function InlineJobCard({
 
           <div className="flex items-center gap-2 shrink-0">
             <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
-              {formatJobDuration(job)} · {formatJobTokens(job)}
+              {isActiveRun ? formatElapsed(job.created_at, nowMs) : formatJobDuration(job)}
+              {!isActiveRun && hasOutputTps ? ` · ${formatTps(outputTps)}` : ''}
+              {' · '}
+              {formatJobTokens(job)}
               {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
             </span>
             {onOpenFullPanel ? (
@@ -204,6 +228,8 @@ export function InlineJobCard({
           onApply={onApply}
           onUndo={onUndo}
           onDiscard={onDiscard}
+          nowMs={nowMs}
+          logEvents={logEvents}
         />
       </div>
 

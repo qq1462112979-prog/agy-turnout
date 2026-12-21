@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { OpticalCollapse, OpticalScrollArea } from '../optical/react/index';
-import type { DiffResponse, JobRecord } from '../types';
+import type { DiffResponse, JobRecord, LogEvent } from '../types';
 import { parseUnifiedDiff, type FileChangeKind, type ParsedFileDiff } from '../utils/diff';
 import {
   canApplyJob,
   canDiscardJob,
   canUndoJob,
   copyTextSafe,
+  formatDuration,
+  formatElapsed,
+  formatErrorBadge,
   formatFullTimestamp,
   formatShortId,
   formatTimestamp,
   formatTokens,
+  formatTps,
   getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
@@ -35,6 +39,101 @@ export interface LogDiffViewerProps {
   onApply?: (jobId: string) => void;
   onUndo?: (jobId: string) => void;
   onDiscard?: (jobId: string) => void;
+  nowMs?: number;
+  logEvents?: LogEvent[];
+}
+
+const EVENT_KIND_META: Record<string, { label: string; textCls: string }> = {
+  step: { label: '步骤', textCls: 'text-status-info' },
+  tool: { label: '工具', textCls: 'text-accent-fg' },
+  thinking: { label: '思考', textCls: 'text-ink-muted' },
+  text: { label: '输出', textCls: 'text-ink-primary' },
+  error: { label: '错误', textCls: 'text-status-danger' },
+  status: { label: '状态', textCls: 'text-ink-muted' },
+};
+
+function summarizeEventTokens(
+  tokens: { input?: number; output?: number; reasoning?: number } | null | undefined,
+): string {
+  if (!tokens) return '';
+  const parts: string[] = [];
+  if (tokens.input !== undefined && tokens.input !== null) parts.push(`↑${formatTokens(tokens.input)}`);
+  if (tokens.output !== undefined && tokens.output !== null) parts.push(`↓${formatTokens(tokens.output)}`);
+  if (tokens.reasoning !== undefined && tokens.reasoning !== null) {
+    parts.push(`思考 ${formatTokens(tokens.reasoning)}`);
+  }
+  return parts.join(' · ');
+}
+
+function ActivityEventRow({ event, embedded }: { event: LogEvent; embedded: boolean }) {
+  const [thinkingExpanded, setThinkingExpanded] = useState(false);
+  const meta = EVENT_KIND_META[event.kind] ?? { label: event.kind || '状态', textCls: 'text-ink-muted' };
+  const surface = embedded ? 'bg-surface-1' : 'bg-surface-2';
+  const isError = event.kind === 'error';
+  const isThinking = event.kind === 'thinking';
+  const isTool = event.kind === 'tool';
+  const hasStep = event.step !== null && event.step !== undefined;
+  const pillLabel = event.kind === 'step' && hasStep ? `第 ${event.step} 步` : meta.label;
+  const pillCls = `shrink-0 rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap optical-tabular ${meta.textCls}`;
+  const tokensSummary = summarizeEventTokens(event.tokens);
+
+  if (isThinking) {
+    const content = event.detail || event.title;
+    const isLong = content.length > 160;
+    const shown = isLong && !thinkingExpanded ? `${content.slice(0, 160)}…` : content;
+    return (
+      <div className={`flex items-start gap-2 rounded-opt-sm px-2.5 py-1.5 ${surface}`}>
+        <span className={pillCls}>{pillLabel}</span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] text-ink-secondary leading-relaxed whitespace-pre-wrap break-words">
+            {shown}
+            {isLong ? (
+              <button
+                type="button"
+                onClick={() => setThinkingExpanded((prev) => !prev)}
+                className="ml-1 text-[10px] font-medium text-status-info hover:underline cursor-pointer"
+              >
+                {thinkingExpanded ? '收起' : '展开'}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`flex items-start gap-2 rounded-opt-sm px-2.5 py-1.5 ${
+        isError ? 'bg-status-danger/10' : surface
+      }`}
+    >
+      <span className={pillCls}>{pillLabel}</span>
+      <div className="min-w-0 flex-1">
+        {event.title ? (
+          <div
+            className={`text-[11px] font-medium leading-snug whitespace-pre-wrap break-words ${
+              isError ? 'text-status-danger' : 'text-ink-primary'
+            }`}
+          >
+            {event.title}
+          </div>
+        ) : null}
+        {event.detail ? (
+          <div
+            className={`pt-0.5 text-[11px] leading-relaxed whitespace-pre-wrap break-words ${
+              isTool ? 'font-mono text-ink-secondary' : isError ? 'text-status-danger' : 'text-ink-secondary'
+            }`}
+          >
+            {event.detail}
+          </div>
+        ) : null}
+        {tokensSummary ? (
+          <div className="pt-0.5 font-mono text-[10px] text-ink-muted optical-tabular">{tokensSummary}</div>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 function renderDiffLine(line: string, idx: number) {
@@ -104,14 +203,22 @@ export function LogDiffViewer({
   onApply,
   onUndo,
   onDiscard,
+  nowMs,
+  logEvents,
 }: LogDiffViewerProps) {
   const [copied, setCopied] = useState(false);
   const [expandedCode, setExpandedCode] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string>('__all__');
+  const [showRawLogs, setShowRawLogs] = useState(false);
+  const [promptExpanded, setPromptExpanded] = useState(false);
+  const [promptMode, setPromptMode] = useState<'business' | 'assembled'>('business');
   const fileRailRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSelectedFile('__all__');
+    setShowRawLogs(false);
+    setPromptExpanded(false);
+    setPromptMode('business');
   }, [job?.job_id]);
 
   const parsedDiff = useMemo(
@@ -178,6 +285,41 @@ export function LogDiffViewer({
   const showUndo = canUndoJob(job) && Boolean(onUndo);
   const showDiscard = canDiscardJob(job) && Boolean(onDiscard);
   const hasFooterActions = showStop || showApply || showUndo || showDiscard;
+  const isActiveJob = job.status === 'running' || job.status === 'queued';
+  const hasPromptBlock = Boolean(job.prompt || job.assembled_prompt || job.prompt_preview);
+  const hasAssembledPrompt = Boolean(job.prompt && job.assembled_prompt);
+  const previewPrompt = job.prompt || job.prompt_preview || job.assembled_prompt || '';
+  const activePromptText =
+    promptMode === 'assembled' && job.assembled_prompt
+      ? job.assembled_prompt
+      : job.prompt || job.assembled_prompt || job.prompt_preview || '';
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const showUsageGrid = Boolean(usage) || (job.duration_ms !== null && job.duration_ms !== undefined);
+  const recentActivities = (job.recent_activities ?? []).slice(-8).reverse();
+  const timelineEvents: LogEvent[] =
+    logEvents && logEvents.length > 0
+      ? logEvents
+      : isActiveJob && job.recent_activities && job.recent_activities.length > 0
+        ? job.recent_activities.map((act, idx) => ({
+            index: idx,
+            kind: act.kind || 'status',
+            title: act.title,
+            detail: act.detail,
+            step: act.step ?? null,
+            timestamp_ms: act.ts ?? null,
+            tokens: null,
+          }))
+        : [];
+
+  const handleCopyPrompt = async () => {
+    if (!activePromptText) return;
+    const ok = await copyTextSafe(activePromptText);
+    if (ok) {
+      onToast('success', '已复制委派提示词');
+    } else {
+      onToast('warning', '当前沙盒限制剪贴板写入', '请手动选中文本复制');
+    }
+  };
 
   const ts = job.finished_at ?? job.created_at;
   const tsShort = formatTimestamp(ts);
@@ -318,7 +460,7 @@ export function LogDiffViewer({
             onClick={() => onTabChange('logs')}
             className="optical-file-tab px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer"
           >
-            日志流
+            执行过程
           </button>
         </div>
 
@@ -333,14 +475,27 @@ export function LogDiffViewer({
             </button>
           ) : null}
           {activeTab === 'logs' ? (
-            <button
-              type="button"
-              onClick={onRefreshLogs}
-              disabled={logLoading}
-              className="optical-btn-ghost rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer"
-            >
-              {logLoading ? '拉取中' : '刷新'}
-            </button>
+            <>
+              <button
+                type="button"
+                aria-pressed={showRawLogs}
+                title="显示或隐藏原始 NDJSON 日志"
+                onClick={() => setShowRawLogs((prev) => !prev)}
+                className={`rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer ${
+                  showRawLogs ? 'optical-btn-tonal font-medium' : 'optical-btn-ghost'
+                }`}
+              >
+                原始日志
+              </button>
+              <button
+                type="button"
+                onClick={onRefreshLogs}
+                disabled={logLoading}
+                className="optical-btn-ghost rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer"
+              >
+                {logLoading ? '拉取中' : '刷新'}
+              </button>
+            </>
           ) : null}
           {activeTab === 'diff' ? (
             <button
@@ -365,72 +520,263 @@ export function LogDiffViewer({
       {/* Smooth Measured-Height Morph across Summary / Diff / Logs tabs (Zero-CLS) */}
       <OpticalCollapse open contentKey={`${job.job_id}:${activeTab}`}>
         {activeTab === 'summary' ? (
-          <div className="px-3.5 pt-1.5 pb-3.5 space-y-3">
-            {/* Only render prompt/timestamp header in standalone monitor mode; embedded card header already shows them */}
-            {!embedded && (job.prompt_preview || job.model) ? (
-              <div className={`rounded-opt-md ${chipSurface} px-3 py-2 space-y-1`}>
-                {job.prompt_preview ? (
-                  <div className="text-xs text-ink-primary leading-snug">{job.prompt_preview}</div>
+          <div className="px-3.5 pt-1.5 pb-3.5">
+            {/* Collapsible delegated prompt block (rendered in both Monitor and Embedded/Minimal modes) */}
+            {hasPromptBlock ? (
+              <div className={`rounded-opt-md ${chipSurface} px-3 py-2`}>
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[11px] font-medium text-ink-muted">委派提示词</span>
+                    {job.task_type ? (
+                      <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
+                        {job.task_type}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {promptExpanded && hasAssembledPrompt ? (
+                      <div className="inline-flex items-center rounded-full bg-surface-3 p-0.5">
+                        <button
+                          type="button"
+                          aria-pressed={promptMode === 'business'}
+                          onClick={() => setPromptMode('business')}
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] whitespace-nowrap cursor-pointer transition-colors ${
+                            promptMode === 'business'
+                              ? 'bg-surface-1 text-ink-primary font-medium'
+                              : 'text-ink-muted hover:text-ink-primary'
+                          }`}
+                        >
+                          业务目标
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={promptMode === 'assembled'}
+                          onClick={() => setPromptMode('assembled')}
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] whitespace-nowrap cursor-pointer transition-colors ${
+                            promptMode === 'assembled'
+                              ? 'bg-surface-1 text-ink-primary font-medium'
+                              : 'text-ink-muted hover:text-ink-primary'
+                          }`}
+                        >
+                          完整注入
+                        </button>
+                      </div>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyPrompt()}
+                      className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] whitespace-nowrap cursor-pointer"
+                    >
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      aria-expanded={promptExpanded}
+                      onClick={() => setPromptExpanded((prev) => !prev)}
+                      className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] whitespace-nowrap cursor-pointer"
+                    >
+                      {promptExpanded ? '收起' : '展开全文'}
+                    </button>
+                  </div>
+                </div>
+
+                {!promptExpanded ? (
+                  <div className="pt-1 text-xs text-ink-primary leading-snug line-clamp-2 break-words">
+                    {previewPrompt}
+                  </div>
                 ) : null}
-                {job.model ? (
-                  <div className="text-[10px] font-mono text-ink-subtle truncate">{job.model}</div>
-                ) : null}
+
+                <OpticalCollapse open={promptExpanded}>
+                  <div className="pt-2">
+                    {job.prompt_files && job.prompt_files.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] text-ink-muted">提示词文件</span>
+                        {job.prompt_files.map((filePath) => (
+                          <span
+                            key={filePath}
+                            className="max-w-full truncate rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary"
+                            title={filePath}
+                          >
+                            {filePath}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    {promptMode === 'business' && (job.prompt_context || job.prompt_verify) ? (
+                      <div className="flex flex-wrap items-center gap-1 pt-1">
+                        {job.prompt_context ? (
+                          <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary">
+                            上下文注入
+                          </span>
+                        ) : null}
+                        {job.prompt_verify ? (
+                          <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary">
+                            验证指令
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    <div
+                      className={
+                        (job.prompt_files && job.prompt_files.length > 0) ||
+                        (promptMode === 'business' && (job.prompt_context || job.prompt_verify))
+                          ? 'pt-1.5'
+                          : ''
+                      }
+                    >
+                      <OpticalScrollArea
+                        meltSurface={embedded ? 'surface-1' : 'surface-2'}
+                        className="max-h-56 rounded-opt-sm bg-surface-3/40"
+                        viewportClassName="max-h-56 px-2.5 py-2 text-[11px] text-ink-primary leading-relaxed"
+                      >
+                        <div className="whitespace-pre-wrap break-words">{activePromptText}</div>
+                      </OpticalScrollArea>
+                    </div>
+                  </div>
+                </OpticalCollapse>
               </div>
-            ) : embedded && job.model ? (
-              <div className="text-[10px] font-mono text-ink-subtle truncate">{job.model}</div>
             ) : null}
 
-            {job.error ? (
-              <div className={`rounded-opt-md ${chipSurface} p-3 space-y-1`}>
-                <div className="text-[11px] font-mono text-status-danger">{job.error.code}</div>
-                <p className="text-xs text-ink-primary leading-relaxed">{job.error.message}</p>
-              </div>
+            {job.model ? (
+              <div className="pt-2 text-[10px] font-mono text-ink-subtle truncate">{job.model}</div>
             ) : null}
 
-            {job.warning ? (
-              <div className={`rounded-opt-md ${chipSurface} p-2.5 text-xs text-status-warning leading-relaxed`}>
-                {job.warning}
-              </div>
-            ) : null}
+            {/* Execution summary area: live status while active, error banner + summary when settled */}
+            <div className="pt-3">
+              {isActiveJob ? (
+                <div className={`rounded-opt-md ${chipSurface} px-3 py-2.5`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} animate-pulse`}
+                        aria-hidden="true"
+                      />
+                      <span
+                        className="text-xs font-medium text-ink-primary truncate"
+                        title={job.current_activity || undefined}
+                      >
+                        {job.current_activity || '正在初始化外部子代理…'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 text-[11px] text-ink-muted optical-tabular">
+                      <span className="font-mono">{formatElapsed(job.created_at, nowMs)}</span>
+                      {typeof job.steps_count === 'number' && job.steps_count > 0 ? (
+                        <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary">
+                          第 {job.steps_count} 步
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  {recentActivities.length > 0 ? (
+                    <div className="pt-2 space-y-1">
+                      {recentActivities.map((act, idx) => (
+                        <div
+                          key={`${act.step ?? 'x'}-${idx}`}
+                          className="flex items-start gap-2 text-[11px] leading-snug"
+                        >
+                          <span className="shrink-0 rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-mono text-ink-muted optical-tabular">
+                            {act.step !== null && act.step !== undefined ? `#${act.step}` : '活动'}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-ink-secondary truncate" title={act.title}>
+                              {act.title}
+                            </div>
+                            {act.detail ? (
+                              <div className="text-[10px] font-mono text-ink-subtle truncate" title={act.detail}>
+                                {act.detail}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {errorBadge || job.error || job.warning ? (
+                    <div className={`rounded-opt-md ${chipSurface} p-3 space-y-1`}>
+                      {errorBadge || job.error ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {errorBadge ? (
+                            <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-status-danger">
+                              {errorBadge}
+                            </span>
+                          ) : null}
+                          {job.error?.code ? (
+                            <span className="text-[11px] font-mono text-status-danger">{job.error.code}</span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {job.error?.message ? (
+                        <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
+                          {job.error.message}
+                        </p>
+                      ) : null}
+                      {job.warning ? (
+                        <p className="text-xs text-status-warning leading-relaxed whitespace-pre-wrap break-words">
+                          {job.warning}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
 
-            <div className="space-y-1">
-              <div className="text-[11px] font-medium text-ink-muted">执行摘要</div>
-              <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap">
-                {job.summary || '暂无摘要输出，可切至「日志流」查看过程。'}
-              </p>
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-ink-muted">执行摘要</div>
+                    <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
+                      {job.summary || '暂无摘要输出，可切至「执行过程」查看过程。'}
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
-            {usage ? (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-0.5">
+            {showUsageGrid ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-3">
                 <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
                   <div className="text-[10px] text-ink-muted">输入</div>
                   <div className="text-xs font-medium text-ink-primary optical-tabular">
-                    {formatTokens(usage.input_tokens)}
+                    {formatTokens(usage?.input_tokens)}
                   </div>
                 </div>
                 <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
                   <div className="text-[10px] text-ink-muted">输出</div>
                   <div className="text-xs font-medium text-ink-primary optical-tabular">
-                    {formatTokens(usage.output_tokens)}
+                    {formatTokens(usage?.output_tokens)}
                   </div>
                 </div>
                 <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
                   <div className="text-[10px] text-ink-muted">思考</div>
                   <div className="text-xs font-medium text-ink-primary optical-tabular">
-                    {formatTokens(usage.reasoning_tokens)}
+                    {formatTokens(usage?.reasoning_tokens)}
                   </div>
                 </div>
                 <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
                   <div className="text-[10px] text-ink-muted">缓存命中</div>
                   <div className="text-xs font-medium text-accent-fg optical-tabular">
-                    {formatTokens(usage.cache_read_tokens)}
+                    {formatTokens(usage?.cache_read_tokens)}
+                  </div>
+                </div>
+                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
+                  <div className="text-[10px] text-ink-muted">总耗时</div>
+                  <div className="text-xs font-medium text-ink-primary optical-tabular">
+                    {formatDuration(job.duration_ms)}
+                  </div>
+                </div>
+                <div
+                  className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}
+                  title="结算均速 = (输出 + 思考) / 总耗时"
+                >
+                  <div className="text-[10px] text-ink-muted">均速</div>
+                  <div className="text-xs font-medium text-ink-primary optical-tabular">
+                    {formatTps(usage?.output_tps)}
                   </div>
                 </div>
               </div>
             ) : null}
 
             {fileList.length > 0 ? (
-              <div className="space-y-1.5 pt-0.5">
+              <div className="space-y-1.5 pt-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-ink-muted">变更文件</span>
                   {parsedDiff.totalAdded > 0 || parsedDiff.totalDeleted > 0 ? (
@@ -489,19 +835,39 @@ export function LogDiffViewer({
         ) : null}
 
         {activeTab === 'logs' ? (
-          <OpticalScrollArea
-            meltSurface={meltSurface}
-            className={`${codeHeight} transition-[height] duration-300`}
-            viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 font-mono text-[11px] text-ink-secondary leading-relaxed`}
-          >
-            {logText ? (
-              <pre className="whitespace-pre-wrap break-all m-0">{logText}</pre>
-            ) : (
-              <div className="text-ink-muted py-6 text-center">
-                {logLoading ? '正在加载日志流…' : '暂无日志输出'}
-              </div>
-            )}
-          </OpticalScrollArea>
+          showRawLogs ? (
+            <OpticalScrollArea
+              meltSurface={meltSurface}
+              className={`${codeHeight} transition-[height] duration-300`}
+              viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 font-mono text-[11px] text-ink-secondary leading-relaxed`}
+            >
+              {logText ? (
+                <pre className="whitespace-pre-wrap break-all m-0">{logText}</pre>
+              ) : (
+                <div className="text-ink-muted py-6 text-center">
+                  {logLoading ? '正在加载日志流…' : '暂无日志输出'}
+                </div>
+              )}
+            </OpticalScrollArea>
+          ) : (
+            <OpticalScrollArea
+              meltSurface={meltSurface}
+              className={`${codeHeight} transition-[height] duration-300`}
+              viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 text-[11px]`}
+            >
+              {timelineEvents.length > 0 ? (
+                <div className="space-y-1.5 pb-1">
+                  {timelineEvents.map((ev, idx) => (
+                    <ActivityEventRow key={`${ev.index}-${idx}`} event={ev} embedded={embedded} />
+                  ))}
+                </div>
+              ) : (
+                <div className="text-ink-muted py-6 text-center font-sans text-xs">
+                  {logLoading ? '正在加载执行过程…' : '暂无执行过程事件'}
+                </div>
+              )}
+            </OpticalScrollArea>
+          )
         ) : null}
 
         {activeTab === 'diff' ? (

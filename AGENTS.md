@@ -23,7 +23,8 @@ agy-turnout/
 ├── ui/                             # 编译产出的单文件离线面板 panel.html（运行时零依赖）
 ├── ui-src/                         # 开发期 React + Optical Lens SSOT 源码（node_modules 忽略）
 ├── bin/                            # turnoutctl 命令行包装入口（后续创建）
-├── server/                         # MCP 服务、CLI 共享核心、配置、适配器、任务与快照
+├── server/                         # MCP 服务、CLI 共享核心、配置、任务与快照（严禁硬编码后端私有协议）
+│   └── adapters/                   # 外部 Subagent 适配层（命令/流事件/输出/模型/选项唯一收口）
 ├── tests/                          # 协议、预算、适配器、任务与快照自动化测试
 └── docs/                           # 仅存放白名单内的生效文档，历史原件归档至 docs/archive/
 ```
@@ -33,6 +34,7 @@ agy-turnout/
 - **先 PoC 后定契约**：`docs/API_SPEC.md` 中标记为 `待 PoC 验证` 的平台假设（如动态规则热生效、`resourceUri` 声明位置、`$schema` 校验、适配器真实 CLI 参数）必须先经实测确认后再固化实现，严禁凭猜测编造参数。
 - **安全红线**：所有子进程严禁使用 `shell=True`；严禁硬编码 API Key、Token、密码或本机绝对路径；日志落盘与接口返回必须脱敏。
 - **编码与跨平台**：所有文件读写显式指定 `encoding="utf-8"`；文件级快照哈希严格基于工作区原始字节计算，兼顾 Windows 行尾与路径安全。
+- **适配层与核心层强解耦（强制红线）**：所有外部 Subagent CLI 的私有协议细节（命令行参数构造、`ro` 只读防写、实时流事件/步数/推理相位识别、输出与用量解析、模型探测、凭据与选项声明）必须**100% 收敛在 `server/adapters/` 内**，经由 `BackendAdapter` 基类契约（含 `inspect_stream_line() -> StreamSignal`）输出统一抽象信号。严禁在核心层与前端层（`server/jobs.py`、`server/config.py`、`server/turnout_mcp.py`、`server/ctl.py`、`server/hook_runner.py`、`ui-src/`）硬编码具体后端名、私有 CLI 标志或私有 NDJSON 事件字段。
 - **禁止顺手重构**：只改与当前任务直接相关的代码，严禁顺带格式化、重命名或重构无关文件。
 - **禁止吞错造假**：严禁用空 `try/except` 吞掉异常，严禁在报错时写死 Mock 数据冒充通过。
 - **禁止回退铁律**：严禁擅自推翻 `docs/PROGRESS.md` 中记录的已确认避坑方案。

@@ -14,6 +14,8 @@ from server.adapters.base import (
     OptionSpec,
     ParsedOutput,
     SecretSpec,
+    StreamSignal,
+    _parse_json_object_line,
     _safe_float,
     _safe_int,
     _truncate_tail,
@@ -21,6 +23,106 @@ from server.adapters.base import (
 from server.config import TurnoutError, redact_secrets
 
 _OPENCODE_BLOCKED_RO_FLAGS = frozenset(("--auto", "--agent"))
+_TOOL_INPUT_KEYS = ("filePath", "path", "pattern", "command", "description")
+
+
+def _compact_text(value: Any, limit: int = 200) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def _extract_text(obj: dict[str, Any], part: dict[str, Any]) -> str:
+    for src in (part, obj):
+        for key in ("text", "reasoning", "content", "delta"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""
+
+
+def _extract_tool_name(obj: dict[str, Any], part: dict[str, Any]) -> str:
+    for src in (part, obj):
+        for key in ("tool", "name", "toolName"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _extract_tool_input(obj: dict[str, Any], part: dict[str, Any]) -> Any:
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    if isinstance(state.get("input"), (dict, str)):
+        return state.get("input")
+    for key in ("input", "args", "arguments"):
+        if obj.get(key) is not None:
+            return obj.get(key)
+    return None
+
+
+def _summarize_tool_input(raw_input: Any, limit: int = 120) -> str:
+    if isinstance(raw_input, dict):
+        for key in _TOOL_INPUT_KEYS:
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                return _compact_text(val, limit)
+        parts = [
+            f"{k}={_compact_text(str(v), 60)}"
+            for k, v in list(raw_input.items())[:4]
+            if v not in (None, "")
+        ]
+        return _compact_text(", ".join(parts), limit)
+    if isinstance(raw_input, str):
+        return _compact_text(raw_input, limit)
+    return ""
+
+
+def _extract_error_message(obj: dict[str, Any], part: dict[str, Any]) -> str:
+    for src in (part, obj):
+        for key in ("error", "message", "detail"):
+            val = src.get(key)
+            if isinstance(val, dict):
+                for nested_key in ("message", "data", "name"):
+                    nested = val.get(nested_key)
+                    if isinstance(nested, dict):
+                        nested = nested.get("message")
+                    if isinstance(nested, str) and nested.strip():
+                        return nested.strip()
+            elif isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _extract_timestamp_ms(obj: dict[str, Any]) -> int | None:
+    for key in ("timestamp_ms", "timestamp", "time", "ts"):
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            ts = int(val)
+            if 0 < ts < 10**11:
+                ts *= 1000
+            return ts
+    return None
+
+
+def _extract_tokens(part: dict[str, Any], obj: dict[str, Any]) -> dict[str, int] | None:
+    tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else obj.get("tokens")
+    if not isinstance(tokens, dict):
+        return None
+    return {
+        "input": _safe_int(tokens.get("input")),
+        "output": _safe_int(tokens.get("output")),
+        "reasoning": _safe_int(tokens.get("reasoning")),
+    }
+
+
+def _looks_like_error(line: str) -> bool:
+    low = line.lower()
+    return (
+        "traceback (most recent call last)" in low
+        or low.startswith(("error", "fatal", "exception", "panic"))
+        or "error:" in low
+        or "exception:" in low
+    )
 
 
 class OpenCodeAdapter(BackendAdapter):
@@ -143,6 +245,167 @@ class OpenCodeAdapter(BackendAdapter):
             raise TurnoutError("ADAPTER_ERROR", f"opencode models 失败：{detail}")
         models = [line.strip() for line in proc.stdout.splitlines() if line.strip() and "/" in line]
         return {"backend": name, "models": models, "source": "cli"}
+
+    def inspect_stream_line(self, line: str) -> StreamSignal:
+        obj = _parse_json_object_line(line)
+        if obj is None:
+            return StreamSignal()
+        ev_type = str(obj.get("type") or "")
+        part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+        if ev_type == "step_start":
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=True,
+                activity="正在推理思考…",
+                event_kind="step",
+            )
+        if ev_type in ("step_finish", "step_end", "turn_end"):
+            return StreamSignal(
+                is_step_end=True,
+                in_llm_step=False,
+                activity="步骤完成",
+                event_kind="step",
+            )
+        if ev_type in ("tool_use", "tool_call"):
+            tool_name = _extract_tool_name(obj, part)
+            target = _summarize_tool_input(_extract_tool_input(obj, part), 120)
+            activity = f"调用工具：{tool_name}" if tool_name else "调用工具"
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity=activity,
+                event_kind="tool",
+                event_detail=target or None,
+            )
+        if ev_type in ("reasoning", "thinking"):
+            text = _compact_text(_extract_text(obj, part), 200)
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity="正在深度思考…",
+                event_kind="thinking",
+                event_detail=text or None,
+            )
+        if ev_type in ("text", "assistant", "message", "final"):
+            text = _compact_text(_extract_text(obj, part), 200)
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity="输出阶段回复",
+                event_kind="text",
+                event_detail=text or None,
+            )
+        if ev_type == "error":
+            err_msg = _compact_text(_extract_error_message(obj, part), 200)
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                activity="执行出错",
+                event_kind="error",
+                event_detail=err_msg or None,
+            )
+        return StreamSignal()
+
+    def parse_log_events(self, raw_text: str, limit: int = 200) -> list[dict[str, Any]]:
+        max_events = _safe_int(limit, default=200)
+        if max_events <= 0:
+            return []
+        events: list[dict[str, Any]] = []
+        step_num = 0
+
+        def _add(
+            kind: str,
+            title: str,
+            detail: str = "",
+            *,
+            step: int | None = None,
+            timestamp_ms: int | None = None,
+            tokens: dict[str, int] | None = None,
+        ) -> None:
+            events.append(
+                {
+                    "index": 0,
+                    "kind": kind,
+                    "title": title,
+                    "detail": detail,
+                    "step": step,
+                    "timestamp_ms": timestamp_ms,
+                    "tokens": tokens,
+                }
+            )
+
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            obj = _parse_json_object_line(raw_line)
+            if obj is None:
+                kind = "error" if _looks_like_error(stripped) else "status"
+                _add(kind, "终端输出", stripped[:800])
+                continue
+
+            ev_type = str(obj.get("type") or "")
+            part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+            ts = _extract_timestamp_ms(obj)
+
+            if ev_type == "step_start":
+                step_num += 1
+                _add("step", f"步骤 {step_num} · 开始推理", "", step=step_num, timestamp_ms=ts)
+            elif ev_type in ("thinking", "reasoning"):
+                if step_num == 0:
+                    step_num = 1
+                _add("thinking", "推理思考", _extract_text(obj, part)[:800], step=step_num, timestamp_ms=ts)
+            elif ev_type in ("tool_use", "tool_call"):
+                if step_num == 0:
+                    step_num = 1
+                tool = _extract_tool_name(obj, part) or "工具"
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                target = _summarize_tool_input(_extract_tool_input(obj, part), 300)
+                status = str(state.get("status") or obj.get("status") or "").strip()
+                output = state.get("output") if isinstance(state.get("output"), str) else ""
+                err = state.get("error") if isinstance(state.get("error"), str) else ""
+                pieces: list[str] = []
+                if target:
+                    pieces.append(target)
+                if status:
+                    pieces.append(f"状态：{status}")
+                if output.strip():
+                    pieces.append(f"结果：{_compact_text(output, 300)}")
+                if err.strip():
+                    pieces.append(f"错误：{_compact_text(err, 300)}")
+                _add(
+                    "tool",
+                    f"调用工具 · {tool}",
+                    " | ".join(pieces)[:800],
+                    step=step_num,
+                    timestamp_ms=ts,
+                )
+            elif ev_type in ("text", "assistant", "message", "final"):
+                if step_num == 0:
+                    step_num = 1
+                _add("text", "助手输出", _extract_text(obj, part)[:800], step=step_num, timestamp_ms=ts)
+            elif ev_type in ("step_finish", "step_end", "turn_end"):
+                if step_num == 0:
+                    step_num = 1
+                reason_val = part.get("reason") if part.get("reason") is not None else obj.get("reason")
+                reason = str(reason_val).strip() if reason_val is not None else ""
+                tokens = _extract_tokens(part, obj)
+                _add(
+                    "step",
+                    f"步骤 {step_num} 完成",
+                    reason[:800],
+                    step=step_num,
+                    timestamp_ms=ts,
+                    tokens=tokens,
+                )
+            elif ev_type == "error":
+                err_msg = _extract_error_message(obj, part)
+                _add("error", "执行错误", err_msg[:800], step=step_num or None, timestamp_ms=ts)
+
+        trimmed = events[-max_events:]
+        for idx, event in enumerate(trimmed, start=1):
+            event["index"] = idx
+        return trimmed
 
     def parse_output(
         self,

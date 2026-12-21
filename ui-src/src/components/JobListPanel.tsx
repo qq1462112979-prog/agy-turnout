@@ -6,10 +6,13 @@ import {
   canDiscardJob,
   canUndoJob,
   formatDuration,
+  formatElapsed,
+  formatErrorBadge,
   formatFullTimestamp,
   formatShortId,
   formatTimestamp,
   formatTokens,
+  formatTps,
   getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
@@ -32,6 +35,7 @@ export interface JobListPanelProps {
   onLoadMore?: () => void;
   onResetLimit?: () => void;
   stepSize?: number;
+  nowMs?: number;
 }
 
 function getTotalTokens(job: JobRecord): number | null {
@@ -123,6 +127,7 @@ interface AccordionJobCardProps {
   onApply: (jobId: string) => void;
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
+  nowMs?: number;
 }
 
 function AccordionJobCard({
@@ -136,6 +141,7 @@ function AccordionJobCard({
   onApply,
   onUndo,
   onDiscard,
+  nowMs,
 }: AccordionJobCardProps) {
   const headerRef = useRef<HTMLDivElement>(null);
   const headerSlotRef = useRef<HTMLSpanElement>(null);
@@ -146,6 +152,13 @@ function AccordionJobCard({
   const isActiveRun = job.status === 'running' || job.status === 'queued';
   const changedCount = job.changed_files?.length ?? 0;
   const ts = jobTimestamp(job);
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const errorBadgeClass =
+    job.status === 'timed_out' || job.timeout_reason
+      ? 'bg-status-warning/10 text-status-warning'
+      : 'bg-status-danger/10 text-status-danger';
+  const outputTps = job.usage?.output_tps;
+  const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
 
   const primaryAction = resolvePrimaryAction(job, { onStop, onApply, onUndo });
   const showDiscard = canDiscardJob(job);
@@ -245,6 +258,13 @@ function AccordionJobCard({
             <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
               {meta.label}
             </span>
+            {errorBadge ? (
+              <span
+                className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
+              >
+                {errorBadge}
+              </span>
+            ) : null}
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>
@@ -256,14 +276,29 @@ function AccordionJobCard({
                 {ts.short}
               </span>
             ) : null}
-            <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
-              · {formatJobDuration(job)}
-            </span>
-            {job.status === 'running' && job.steps_count && job.steps_count > 0 ? (
-              <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
-                · 第 {job.steps_count} 步
-              </span>
-            ) : null}
+            {isActiveRun ? (
+              <>
+                <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
+                  · {formatElapsed(job.created_at, nowMs)}
+                </span>
+                {job.steps_count && job.steps_count > 0 ? (
+                  <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
+                    · 第 {job.steps_count} 步
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
+                  · {formatJobDuration(job)}
+                </span>
+                {hasOutputTps ? (
+                  <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
+                    · {formatTps(outputTps)}
+                  </span>
+                ) : null}
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -304,6 +339,14 @@ function AccordionJobCard({
             {jobHeadline(job)}
           </p>
           <div className="flex items-center gap-1.5 shrink-0">
+            {isActiveRun && job.current_activity ? (
+              <span
+                className="inline-block max-w-[180px] truncate rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-muted whitespace-nowrap"
+                title={job.current_activity}
+              >
+                {job.current_activity}
+              </span>
+            ) : null}
             {changedCount > 0 ? (
               <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
                 {changedCount} 文件
@@ -390,6 +433,7 @@ export function JobListPanel({
   onLoadMore,
   onResetLimit,
   stepSize = 10,
+  nowMs,
 }: JobListPanelProps) {
   if (jobs.length === 0) {
     return (
@@ -509,6 +553,7 @@ export function JobListPanel({
             onApply={onApply}
             onUndo={onUndo}
             onDiscard={onDiscard}
+            nowMs={nowMs}
           />
         ))}
 
@@ -527,6 +572,13 @@ export function JobListPanel({
           const isActiveRun = job.status === 'running' || job.status === 'queued';
           const changedCount = job.changed_files?.length ?? 0;
           const ts = jobTimestamp(job);
+          const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+          const errorBadgeClass =
+            job.status === 'timed_out' || job.timeout_reason
+              ? 'bg-status-warning/10 text-status-warning'
+              : 'bg-status-danger/10 text-status-danger';
+          const outputTps = job.usage?.output_tps;
+          const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
 
           return (
             <div
@@ -555,6 +607,13 @@ export function JobListPanel({
                   <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
                     {meta.label}
                   </span>
+                  {errorBadge ? (
+                    <span
+                      className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
+                    >
+                      {errorBadge}
+                    </span>
+                  ) : null}
                   <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
                     {job.backend}
                   </span>
@@ -585,10 +644,13 @@ export function JobListPanel({
                   {jobHeadline(job)}
                 </span>
                 <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
-                  {formatJobDuration(job)} · {formatJobTokens(job)}
+                  {isActiveRun ? formatElapsed(job.created_at, nowMs) : formatJobDuration(job)}
+                  {!isActiveRun && hasOutputTps ? ` · ${formatTps(outputTps)}` : ''}
+                  {' · '}
+                  {formatJobTokens(job)}
                   {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
                 </span>
-                {job.status === 'running' && job.steps_count && job.steps_count > 0 ? (
+                {isActiveRun && job.steps_count && job.steps_count > 0 ? (
                   <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
                     · 第 {job.steps_count} 步
                   </span>

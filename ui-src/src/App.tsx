@@ -22,6 +22,7 @@ import type {
   DelegationLevel,
   DiffResponse,
   DispatchMode,
+  LogEvent,
   SaveSettingsArgs,
   UiStateResponse,
   ViewMode,
@@ -162,8 +163,12 @@ export function App() {
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
   const [jobScope, setJobScope] = useState<JobScope>('all');
 
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
   // Per-job caches so collapsing accordion cards keep stable content mid-close (zero jump)
-  const [logsByJob, setLogsByJob] = useState<Record<string, { text: string; offset: number }>>({});
+  const [logsByJob, setLogsByJob] = useState<
+    Record<string, { text: string; offset: number; events?: LogEvent[] }>
+  >({});
   const [logLoadingId, setLogLoadingId] = useState<string | null>(null);
   const [diffsByJob, setDiffsByJob] = useState<Record<string, DiffResponse>>({});
   const [diffLoadingId, setDiffLoadingId] = useState<string | null>(null);
@@ -187,6 +192,7 @@ export function App() {
   const knownJobIdsRef = useRef<Set<string>>(new Set());
   const boundConvIdRef = useRef<string | null>(null);
   const logsByJobRef = useRef(logsByJob);
+  const serverOffsetMsRef = useRef(0);
 
   selectedIdRef.current = selectedJobId;
   inlineJobIdRef.current = inlineJobId;
@@ -235,6 +241,13 @@ export function App() {
         const lockedInlineId = userForcedFullPanelRef.current ? null : inlineJobIdRef.current;
         if (!lockedInlineId && surfaceModeRef.current === 'unknown') {
           surfaceModeRef.current = 'panel';
+        }
+        if (
+          typeof next.server_now === 'number' &&
+          Number.isFinite(next.server_now) &&
+          next.server_now > 0
+        ) {
+          serverOffsetMsRef.current = next.server_now * 1000 - Date.now();
         }
         setState(next);
         const activeCidRaw = next.active_conversation_id;
@@ -474,6 +487,46 @@ export function App() {
     [state],
   );
 
+  const hasLiveJobs = useMemo(() => {
+    if (!state) return false;
+    if (state.selected && (state.selected.status === 'running' || state.selected.status === 'queued')) {
+      return true;
+    }
+    return state.jobs.some((j) => j.status === 'running' || j.status === 'queued');
+  }, [state]);
+
+  // Shared 1s elapsed clock: only ticks while visible AND at least one job is running/queued.
+  useEffect(() => {
+    if (!hasLiveJobs) return;
+    let timer: number | null = null;
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const start = () => {
+      if (timer !== null) return;
+      setNowMs(Date.now() + serverOffsetMsRef.current);
+      timer = window.setInterval(() => {
+        setNowMs(Date.now() + serverOffsetMsRef.current);
+      }, 1000);
+    };
+    const sync = () => {
+      if (document.visibilityState === 'visible') {
+        start();
+      } else {
+        stop();
+      }
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [hasLiveJobs]);
+
   // Visibility-aware zero-token background polling:
   // - 1.8s while running/queued; 4.0s while visible & idle; paused when hidden
   useEffect(() => {
@@ -510,6 +563,7 @@ export function App() {
             [jobId]: {
               text: reset ? (res.chunk || '') : existing + (res.chunk || ''),
               offset: res.next_offset,
+              events: res.events ?? (reset ? undefined : prev[jobId]?.events),
             },
           };
         });
@@ -880,7 +934,9 @@ export function App() {
             activeTab={viewerTab}
             onTabChange={handleTabChange}
             logText={inlineJob ? (logsByJob[inlineJob.job_id]?.text ?? '') : ''}
+            logEvents={inlineJob ? logsByJob[inlineJob.job_id]?.events : undefined}
             logLoading={Boolean(inlineJob && logLoadingId === inlineJob.job_id)}
+            nowMs={nowMs}
             diffData={inlineJob ? (diffsByJob[inlineJob.job_id] ?? null) : null}
             diffLoading={Boolean(inlineJob && diffLoadingId === inlineJob.job_id)}
             onRefreshLogs={() => {
@@ -1163,6 +1219,7 @@ export function App() {
                       selectedJobId={selectedJob?.job_id ?? null}
                       expandedJobId={expandedJobId}
                       busyJobId={busyJobId}
+                      nowMs={nowMs}
                       onSelect={(id) => {
                         setSelectedJobId(id);
                         setExpandedJobId(id);
@@ -1174,29 +1231,39 @@ export function App() {
                         } else {
                           setSelectedJobId(id);
                           setExpandedJobId(id);
-                          void refreshState(id, true);
+                          if (state.selected?.job_id !== id) {
+                            void refreshState(id, true);
+                          }
                         }
                       }}
-                      renderExpandedBody={(job) => (
-                        <LogDiffViewer
-                          embedded
-                          job={selectedJob?.job_id === job.job_id ? selectedJob : job}
-                          activeTab={viewerTab}
-                          onTabChange={handleTabChange}
-                          logText={logsByJob[job.job_id]?.text ?? ''}
-                          logLoading={logLoadingId === job.job_id}
-                          diffData={diffsByJob[job.job_id] ?? null}
-                          diffLoading={diffLoadingId === job.job_id}
-                          onRefreshLogs={() => void loadLogs(job.job_id, false)}
-                          onRefreshDiff={() => void loadDiff(job.job_id)}
-                          onToast={pushToast}
-                          busy={busyJobId === job.job_id}
-                          onStop={(id) => void handleStopJob(id)}
-                          onApply={(id) => void handleApplyJob(id, false)}
-                          onUndo={(id) => void handleUndoJob(id, false)}
-                          onDiscard={(id) => void handleDiscardJob(id)}
-                        />
-                      )}
+                      renderExpandedBody={(job) => {
+                        const detailedJob =
+                          state.selected?.job_id === job.job_id
+                            ? { ...job, ...state.selected }
+                            : job;
+                        return (
+                          <LogDiffViewer
+                            embedded
+                            job={detailedJob}
+                            activeTab={viewerTab}
+                            onTabChange={handleTabChange}
+                            logText={logsByJob[job.job_id]?.text ?? ''}
+                            logEvents={logsByJob[job.job_id]?.events}
+                            logLoading={logLoadingId === job.job_id}
+                            diffData={diffsByJob[job.job_id] ?? null}
+                            diffLoading={diffLoadingId === job.job_id}
+                            onRefreshLogs={() => void loadLogs(job.job_id, false)}
+                            onRefreshDiff={() => void loadDiff(job.job_id)}
+                            onToast={pushToast}
+                            busy={busyJobId === job.job_id}
+                            nowMs={nowMs}
+                            onStop={(id) => void handleStopJob(id)}
+                            onApply={(id) => void handleApplyJob(id, false)}
+                            onUndo={(id) => void handleUndoJob(id, false)}
+                            onDiscard={(id) => void handleDiscardJob(id)}
+                          />
+                        );
+                      }}
                       onStop={(id) => void handleStopJob(id)}
                       onApply={(id) => void handleApplyJob(id, false)}
                       onUndo={(id) => void handleUndoJob(id, false)}
@@ -1225,7 +1292,11 @@ export function App() {
                         activeTab={viewerTab}
                         onTabChange={handleTabChange}
                         logText={selectedJob ? (logsByJob[selectedJob.job_id]?.text ?? '') : ''}
+                        logEvents={
+                          selectedJob ? logsByJob[selectedJob.job_id]?.events : undefined
+                        }
                         logLoading={Boolean(selectedJob && logLoadingId === selectedJob.job_id)}
+                        nowMs={nowMs}
                         diffData={selectedJob ? (diffsByJob[selectedJob.job_id] ?? null) : null}
                         diffLoading={Boolean(selectedJob && diffLoadingId === selectedJob.job_id)}
                         onRefreshLogs={() => {
@@ -1253,6 +1324,7 @@ export function App() {
                         stepSize={PAGE_STEP}
                         selectedJobId={selectedJob?.job_id ?? null}
                         busyJobId={busyJobId}
+                        nowMs={nowMs}
                         onSelect={(id) => {
                           setSelectedJobId(id);
                           void refreshState(id, true);

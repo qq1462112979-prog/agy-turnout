@@ -89,6 +89,25 @@ export interface JobUsage {
   cache_write_tokens?: number;
   total_tokens?: number;
   cost?: number;
+  output_tps?: number | null;
+}
+
+export interface JobActivity {
+  step?: number | null;
+  kind: string;
+  title: string;
+  detail?: string;
+  ts?: number | null;
+}
+
+export interface LogEvent {
+  index: number;
+  kind: 'step' | 'thinking' | 'tool' | 'text' | 'error' | 'status' | string;
+  title: string;
+  detail?: string;
+  step?: number | null;
+  timestamp_ms?: number | null;
+  tokens?: { input?: number; output?: number; reasoning?: number } | null;
 }
 
 export interface TurnoutErrorPayload {
@@ -108,6 +127,13 @@ export interface JobRecord {
   cwd?: string;
   prompt?: string;
   prompt_preview?: string;
+  assembled_prompt?: string;
+  prompt_files?: string[];
+  prompt_context?: string;
+  prompt_verify?: string;
+  has_full_prompt?: boolean;
+  current_activity?: string;
+  recent_activities?: JobActivity[];
   session_id?: string | null;
   conversation_id?: string | null;
   repo_root?: string | null;
@@ -167,6 +193,7 @@ export interface UiStateResponse {
   secret_specs?: SecretSpec[];
   jobs: JobRecord[];
   selected: JobRecord | null;
+  server_now?: number;
 }
 
 export interface ConversationSummary {
@@ -184,6 +211,7 @@ export interface TailChunkResponse {
   eof?: boolean;
   chunk: string;
   status: JobStatus;
+  events?: LogEvent[];
 }
 
 export interface DiffResponse {

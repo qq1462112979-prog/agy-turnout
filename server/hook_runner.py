@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -37,17 +41,50 @@ NEGATION_KEYWORDS = (
     "without turnout",
     "never use",
 )
+NATIVE_BYPASS_KEYWORDS = (
+    "自己看",
+    "自己读",
+    "自己改",
+    "直接改",
+    "手动改",
+    "直接读",
+    "native only",
+    "skip turnout",
+)
+NATIVE_GATE_LIMITS: dict[str, dict[str, Any]] = {
+    "conservative": {
+        "max_read_files": None,
+        "block_research": False,
+        "max_edit_lines": 120,
+        "max_single_read_lines": None,
+    },
+    "balanced": {
+        "max_read_files": 3,
+        "block_research": True,
+        "max_edit_lines": 40,
+        "max_single_read_lines": None,
+    },
+    "aggressive": {
+        "max_read_files": 2,
+        "block_research": True,
+        "max_edit_lines": 30,
+        "max_single_read_lines": 200,
+    },
+    "max": {
+        "max_read_files": 1,
+        "block_research": True,
+        "max_edit_lines": 20,
+        "max_single_read_lines": 150,
+    },
+}
+_EXEMPT_BASENAMES = {"agents.md", "gemini.md", "claude.md", "readme.md", "skill.md"}
+_EXEMPT_PATH_PREFIXES = ("docs/", ".agents/", ".gemini/")
+_FINISHED_JOB_STATUSES = ("completed", "failed", "timed_out", "stopped", "applied", "reverted")
 _STATE_FILENAME = ".turnout_hook_state.json"
 _MAX_STATE_ENTRIES = 200
 
 
-def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
-    dispatch_mode = str(cfg.get("dispatch_mode") or "auto")
-    delegation_level = str(cfg.get("delegation_level") or "balanced")
-    apply_policy = str(cfg.get("apply_policy") or "review")
-    default_backend = str(cfg.get("default_backend") or "auto")
-    routing = normalize_routing(cfg.get("routing"))
-
+def _ready_backends(cfg: dict[str, Any]) -> list[str]:
     ready_backends: list[str] = []
     backends = cfg.get("backends")
     if isinstance(backends, dict):
@@ -58,8 +95,16 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
             resolved, err = resolve_executable(str(bcfg.get("command", "")))
             if resolved and not err:
                 ready_backends.append(str(name))
+    return ready_backends
 
-    fp = json.dumps(
+
+def _compute_state_fp(cfg: dict[str, Any], ready_backends: list[str]) -> str:
+    dispatch_mode = str(cfg.get("dispatch_mode") or "auto")
+    delegation_level = str(cfg.get("delegation_level") or "balanced")
+    apply_policy = str(cfg.get("apply_policy") or "review")
+    default_backend = str(cfg.get("default_backend") or "auto")
+    routing = normalize_routing(cfg.get("routing"))
+    return json.dumps(
         {
             "dispatch_mode": dispatch_mode,
             "delegation_level": delegation_level,
@@ -72,6 +117,15 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
         sort_keys=True,
         separators=(",", ":"),
     )
+
+
+def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
+    dispatch_mode = str(cfg.get("dispatch_mode") or "auto")
+    delegation_level = str(cfg.get("delegation_level") or "balanced")
+    apply_policy = str(cfg.get("apply_policy") or "review")
+    routing = normalize_routing(cfg.get("routing"))
+    ready_backends = _ready_backends(cfg)
+    fp = _compute_state_fp(cfg, ready_backends)
 
     if dispatch_mode == "manual":
         system_msg = (
@@ -138,6 +192,109 @@ def _persist_state(state_path: Path, state: dict[str, Any]) -> None:
         pass
 
 
+@contextmanager
+def _state_file_lock(state_path: Path):
+    """Serialize state read-modify-write via a sidecar .lock file (best effort)."""
+    lock_path = state_path.with_name(state_path.name + ".lock")
+    handle = None
+    acquired = False
+    try:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(lock_path, "a+b")
+        except OSError:
+            handle = None
+        if handle is None:
+            yield
+            return
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+        except OSError:
+            pass
+        deadline = time.monotonic() + 1.5
+        while True:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except (OSError, IOError):
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+        yield
+    finally:
+        if handle is not None:
+            if acquired:
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+def _hash_user_input(raw: Any) -> str:
+    text = str(raw or "").strip()
+    normalized = " ".join(text.split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _trim_state(state: dict[str, Any]) -> None:
+    while len(state) > _MAX_STATE_ENTRIES:
+        del state[next(iter(state))]
+
+
+def _ensure_state_entry(state: dict[str, Any], conv_id: str, fp: str) -> dict[str, Any]:
+    entry = state.get(conv_id)
+    if isinstance(entry, str):
+        entry = {"fp": entry, "step": None}
+    elif isinstance(entry, dict):
+        entry = dict(entry)
+    else:
+        entry = {"fp": fp, "step": None}
+    if not isinstance(entry.get("fp"), str):
+        entry["fp"] = fp
+    reads = entry.get("turn_read_files")
+    entry["turn_read_files"] = [str(item) for item in reads if isinstance(item, str)] if isinstance(reads, list) else []
+    edits = _as_int(entry.get("turn_edit_lines"))
+    entry["turn_edit_lines"] = edits if edits is not None and edits >= 0 else 0
+    state[conv_id] = entry
+    return entry
+
+
+def _sync_turn_entry(entry: dict[str, Any], last_input: str) -> bool:
+    if not last_input:
+        return False
+    current_hash = _hash_user_input(last_input)
+    if entry.get("turn_input_hash") == current_hash:
+        return False
+    entry["turn_input_hash"] = current_hash
+    entry["turn_read_files"] = []
+    entry["turn_edit_lines"] = 0
+    return True
+
+
 def handle_pre_invocation(
     payload: dict[str, Any],
     data_dir: Path | None = None,
@@ -156,47 +313,77 @@ def handle_pre_invocation(
     invocation_num = _as_int(payload.get("invocationNum"))
     initial_steps = _as_int(payload.get("initialNumSteps"))
     last_input = str(payload.get("lastUserInput") or "")
+    current_hash = _hash_user_input(last_input)
 
-    state = _load_state(state_path)
-    entry = state.get(conv_id)
-    prev_fp: str | None = None
-    prev_step: int | None = None
-    if isinstance(entry, str):
-        prev_fp = entry
-    elif isinstance(entry, dict):
-        entry_fp = entry.get("fp")
-        prev_fp = entry_fp if isinstance(entry_fp, str) else None
-        prev_step = _as_int(entry.get("step"))
+    with _state_file_lock(state_path):
+        state = _load_state(state_path)
+        entry = state.get(conv_id)
+        prev_fp: str | None = None
+        prev_step: int | None = None
+        prev_entry: dict[str, Any] = {}
+        if isinstance(entry, str):
+            prev_fp = entry
+        elif isinstance(entry, dict):
+            prev_entry = entry
+            entry_fp = entry.get("fp")
+            prev_fp = entry_fp if isinstance(entry_fp, str) else None
+            prev_step = _as_int(entry.get("step"))
 
-    should_inject = False
-    if entry is None or prev_fp != fp:
-        should_inject = True
-    elif prev_step is not None and initial_steps is not None and initial_steps < prev_step:
-        should_inject = True
-    elif invocation_num == 0 and "/compact" in last_input.lower():
-        should_inject = True
-    elif (
-        invocation_num == 0
-        and prev_step is not None
-        and initial_steps is not None
-        and initial_steps - prev_step >= 40
-    ):
-        should_inject = True
+        prev_hash = prev_entry.get("turn_input_hash")
+        is_new_turn = invocation_num == 0 or current_hash != prev_hash
 
-    if not should_inject:
-        return {}
+        should_inject = False
+        if entry is None or prev_fp != fp:
+            should_inject = True
+        elif prev_step is not None and initial_steps is not None and initial_steps < prev_step:
+            should_inject = True
+        elif invocation_num == 0 and "/compact" in last_input.lower():
+            should_inject = True
+        elif (
+            invocation_num == 0
+            and prev_step is not None
+            and initial_steps is not None
+            and initial_steps - prev_step >= 40
+        ):
+            should_inject = True
 
-    state.pop(conv_id, None)
-    state[conv_id] = {"fp": fp, "step": initial_steps}
-    while len(state) > _MAX_STATE_ENTRIES:
-        del state[next(iter(state))]
+        if not should_inject and not is_new_turn:
+            return {}
 
-    if deferred_writes is not None:
-        deferred_writes.append((state_path, state))
-    else:
-        _persist_state(state_path, state)
+        if should_inject:
+            prev_reads = prev_entry.get("turn_read_files")
+            reads = [str(item) for item in prev_reads if isinstance(item, str)] if isinstance(prev_reads, list) else []
+            prev_edits = _as_int(prev_entry.get("turn_edit_lines"))
+            edits = prev_edits if prev_edits is not None and prev_edits >= 0 else 0
+            if is_new_turn:
+                reads = []
+                edits = 0
+            state.pop(conv_id, None)
+            state[conv_id] = {
+                "fp": fp,
+                "step": initial_steps,
+                "turn_input_hash": current_hash,
+                "turn_read_files": reads,
+                "turn_edit_lines": edits,
+            }
+            _trim_state(state)
+        else:
+            if isinstance(entry, dict):
+                new_entry = dict(entry)
+            else:
+                new_entry = {"fp": prev_fp if prev_fp is not None else fp, "step": prev_step}
+            if is_new_turn:
+                new_entry["turn_input_hash"] = current_hash
+                new_entry["turn_read_files"] = []
+                new_entry["turn_edit_lines"] = 0
+            state[conv_id] = new_entry
 
-    return injected
+        if deferred_writes is not None:
+            deferred_writes.append((state_path, state))
+        else:
+            _persist_state(state_path, state)
+
+    return injected if should_inject else {}
 
 
 def _extract_turnout_run_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any], bool]:
@@ -223,10 +410,428 @@ def _extract_turnout_run_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any
     return False, False, {}, False
 
 
+def _base_tool_name(raw_name: Any) -> str:
+    name = str(raw_name or "").strip().lower()
+    if ":" in name:
+        name = name.rsplit(":", 1)[-1]
+    while "__" in name:
+        name = name.rsplit("__", 1)[-1]
+    return name
+
+
+def _get_any(mapping: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def _first_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        if key in mapping:
+            parsed = _as_int(mapping.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _line_count(value: Any) -> int:
+    if value is None:
+        return 0
+    if not isinstance(value, str):
+        value = str(value)
+    if not value:
+        return 0
+    count = len(value.splitlines())
+    return count if count > 0 else 1
+
+
+def _estimate_edit_lines(args: dict[str, Any]) -> int:
+    edits = args.get("Edits")
+    if isinstance(edits, list) and edits:
+        total = 0
+        for item in edits:
+            if not isinstance(item, dict):
+                continue
+            target = _get_any(item, ("Target", "target", "TargetContent", "target_content"))
+            replacement = _get_any(item, ("Replacement", "replacement", "ReplacementContent", "replacement_content"))
+            total += max(_line_count(target), _line_count(replacement))
+        return total
+    chunks = args.get("ReplacementChunks")
+    if isinstance(chunks, list) and chunks:
+        total = 0
+        for item in chunks:
+            if not isinstance(item, dict):
+                continue
+            target = _get_any(item, ("TargetContent", "target_content", "Target", "target"))
+            replacement = _get_any(item, ("ReplacementContent", "replacement_content", "Replacement", "replacement"))
+            total += max(_line_count(target), _line_count(replacement))
+        return total
+    target = _get_any(
+        args,
+        ("Target", "TargetContent", "target", "target_content", "OldString", "old_string", "old_str"),
+    )
+    replacement = _get_any(
+        args,
+        ("Replacement", "ReplacementContent", "replacement", "replacement_content", "NewString", "new_string", "new_str"),
+    )
+    total = max(_line_count(target), _line_count(replacement))
+    if total == 0:
+        content = _get_any(args, ("Content", "content", "CodeContent", "code_content"))
+        total = _line_count(content)
+    return total
+
+
+def _estimate_write_lines(args: dict[str, Any]) -> int:
+    content = _get_any(args, ("Content", "content", "CodeContent", "code_content", "FileContent", "file_content"))
+    return _line_count(content)
+
+
+def _classify_native_tool(base_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    if base_name in ("read_file", "view_file"):
+        return {
+            "kind": "read",
+            "path": _first_str(args, ("Path", "AbsolutePath", "path", "file_path")),
+            "start": _first_int(args, ("StartLine", "start_line", "startLine")),
+            "end": _first_int(args, ("EndLine", "end_line", "endLine")),
+        }
+    if base_name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        return {
+            "kind": "edit",
+            "path": _first_str(args, ("Path", "TargetFile", "path", "file_path")),
+            "est_lines": _estimate_edit_lines(args),
+        }
+    if base_name in ("write_file", "write_to_file"):
+        return {
+            "kind": "write",
+            "path": _first_str(args, ("Path", "TargetFile", "path", "file_path")),
+            "est_lines": _estimate_write_lines(args),
+        }
+    if base_name == "invoke_subagent":
+        sub_type = _first_str(args, ("TypeName", "type_name", "subagent_type"))
+        if (sub_type or "").strip().lower() == "research":
+            return {"kind": "research", "path": None}
+        return None
+    return None
+
+
+def _workspace_roots(payload: dict[str, Any]) -> list[Path]:
+    raw_workspaces = payload.get("workspacePaths")
+    candidates: list[Any] = []
+    if isinstance(raw_workspaces, (list, tuple)):
+        candidates.extend(raw_workspaces)
+    elif isinstance(raw_workspaces, str) and raw_workspaces.strip():
+        candidates.append(raw_workspaces)
+    if not candidates:
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            candidates.append(cwd)
+    roots: list[Path] = []
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        try:
+            root = Path(candidate).expanduser()
+            if not root.is_absolute():
+                root = Path.cwd() / root
+            roots.append(root.resolve(strict=False))
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return roots
+
+
+def _resolve_tool_path(raw_path: Any, payload: dict[str, Any], roots: list[Path] | None = None) -> Path | None:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        path = Path(raw_path).expanduser()
+        if not path.is_absolute():
+            base: Path | None = None
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and cwd.strip():
+                cwd_path = Path(cwd).expanduser()
+                if not cwd_path.is_absolute():
+                    cwd_path = Path.cwd() / cwd_path
+                base = cwd_path
+            elif roots:
+                base = roots[0]
+            if base is None:
+                base = Path.cwd()
+            path = base / path
+        return path.resolve(strict=False)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _is_exempt_path(raw_path: Any, payload: dict[str, Any]) -> bool:
+    try:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return True
+        roots = _workspace_roots(payload)
+        if not roots:
+            return True
+        resolved = _resolve_tool_path(raw_path, payload, roots)
+        if resolved is None:
+            return True
+        matched_rel: Path | None = None
+        for root in roots:
+            try:
+                matched_rel = resolved.relative_to(root)
+                break
+            except ValueError:
+                continue
+        if matched_rel is None:
+            # Outside every workspace root: exempt (artifacts, transcripts, skills, plugin data).
+            return True
+        rel_posix = matched_rel.as_posix().lower()
+        if any(rel_posix.startswith(prefix) for prefix in _EXEMPT_PATH_PREFIXES):
+            return True
+        if matched_rel.name.lower() in _EXEMPT_BASENAMES:
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def _normalize_path_key(path_value: Any) -> str:
+    try:
+        path = Path(str(path_value)).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        resolved = path.resolve(strict=False)
+        return os.path.normcase(os.path.normpath(str(resolved)))
+    except (OSError, ValueError, RuntimeError):
+        return os.path.normcase(str(path_value))
+
+
+def _file_exceeds_lines(path: Path, cap: int) -> bool:
+    try:
+        count = 0
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for _ in handle:
+                count += 1
+                if count > cap:
+                    return True
+        return False
+    except OSError:
+        return False
+
+
+def _is_backend_ready_for_kind(cfg: dict[str, Any], ready_backends: list[str], kind: str) -> bool:
+    if kind in ("read", "research"):
+        routing = normalize_routing(cfg.get("routing"))
+        ro_backend = str((routing.get("ro") or {}).get("backend") or "").strip()
+        if ro_backend and ro_backend not in ("auto", "follow_cheap") and ro_backend in ready_backends:
+            return True
+        return bool(ready_backends)
+    return bool(ready_backends)
+
+
+def _recent_host_fallback(conv_id: str, data_dir: Path | None) -> bool:
+    if not conv_id:
+        return False
+    try:
+        base_dir = data_dir or get_data_dir()
+        jobs_path = base_dir / "jobs"
+        if not jobs_path.is_dir():
+            return False
+        now = time.time()
+        matches: list[tuple[float, dict[str, Any]]] = []
+        for job_file in jobs_path.glob("job_*.json"):
+            try:
+                raw = json.loads(job_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            if str(raw.get("conversation_id") or "") != conv_id:
+                continue
+            try:
+                created = float(raw.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if created <= 0:
+                continue
+            matches.append((created, raw))
+        if not matches:
+            return False
+        matches.sort(key=lambda item: item[0], reverse=True)
+        latest_created, latest = matches[0]
+        if now - latest_created > 900:
+            return False
+        err = latest.get("error")
+        if isinstance(err, dict) and err.get("fallback_to_host"):
+            return True
+        finished: list[dict[str, Any]] = []
+        for _, job in matches:
+            status = str(job.get("status") or "")
+            if status in _FINISHED_JOB_STATUSES:
+                finished.append(job)
+                if len(finished) >= 2:
+                    break
+        if len(finished) >= 2 and all(
+            str(job.get("status") or "") in ("failed", "timed_out") for job in finished[:2]
+        ):
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _instance_last_input_matches_override(last_input: str) -> bool:
+    lowered = last_input.lower()
+    if any(kw in lowered for kw in NEGATION_KEYWORDS):
+        return True
+    return any(kw in lowered for kw in NATIVE_BYPASS_KEYWORDS)
+
+
+def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
+    try:
+        tool_call = payload.get("toolCall")
+        if not isinstance(tool_call, dict):
+            return {"decision": "allow"}
+        base_name = _base_tool_name(tool_call.get("name"))
+        raw_args = tool_call.get("args")
+        args = raw_args if isinstance(raw_args, dict) else {}
+        info = _classify_native_tool(base_name, args)
+        if info is None:
+            return {"decision": "allow"}
+
+        cfg, _, _ = load_config(data_dir)
+        if str(cfg.get("dispatch_mode") or "auto") != "auto":
+            return {"decision": "allow"}
+
+        ready_backends = _ready_backends(cfg)
+        kind = str(info.get("kind") or "")
+        if not _is_backend_ready_for_kind(cfg, ready_backends, kind):
+            return {"decision": "allow"}
+
+        last_input = str(payload.get("lastUserInput") or "")
+        if _instance_last_input_matches_override(last_input):
+            return {"decision": "allow"}
+
+        conv_id = str(payload.get("conversationId") or "").strip()
+        if _recent_host_fallback(conv_id, data_dir):
+            return {"decision": "allow"}
+
+        level = str(cfg.get("delegation_level") or "balanced")
+        limits = NATIVE_GATE_LIMITS.get(level, NATIVE_GATE_LIMITS["balanced"])
+
+        if kind == "research":
+            if limits.get("block_research"):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"[Turnout Gate] dispatch=auto, delegation={level}: native research subagent is blocked "
+                        "while Turnout ro backend is ready. Delegate via "
+                        "turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...) instead."
+                    ),
+                }
+            return {"decision": "allow"}
+
+        raw_path = info.get("path")
+        if _is_exempt_path(raw_path, payload):
+            return {"decision": "allow"}
+        roots = _workspace_roots(payload)
+        resolved = _resolve_tool_path(raw_path, payload, roots)
+
+        if kind == "read":
+            cap = limits.get("max_single_read_lines")
+            if cap is not None:
+                start = info.get("start")
+                end = info.get("end")
+                too_long = False
+                if start is not None and end is not None:
+                    too_long = (end - start + 1) > int(cap)
+                elif start is None and end is None:
+                    if resolved is not None and resolved.is_file():
+                        too_long = _file_exceeds_lines(resolved, int(cap))
+                if too_long:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Turnout Gate] dispatch=auto, delegation={level}: single native read exceeds the "
+                            f"{cap}-line cap. Read a targeted slice (StartLine/EndLine <= {cap} lines) or delegate "
+                            "via turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...)."
+                        ),
+                    }
+            if conv_id:
+                path_key = _normalize_path_key(resolved if resolved is not None else raw_path)
+                state_path = _state_file_path(payload, data_dir)
+                fp = _compute_state_fp(cfg, ready_backends)
+                with _state_file_lock(state_path):
+                    state = _load_state(state_path)
+                    entry = _ensure_state_entry(state, conv_id, fp)
+                    dirty = _sync_turn_entry(entry, last_input)
+                    reads: list[str] = entry["turn_read_files"]
+                    if path_key in reads:
+                        if dirty:
+                            _persist_state(state_path, state)
+                        return {"decision": "allow"}
+                    max_read_files = limits.get("max_read_files")
+                    if max_read_files is not None and len(reads) >= int(max_read_files):
+                        if dirty:
+                            _persist_state(state_path, state)
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"[Turnout Gate] dispatch=auto, delegation={level}: native read budget reached "
+                                f"({len(reads)}/{max_read_files} files this turn). Offload remaining exploration via "
+                                "turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...) instead."
+                            ),
+                        }
+                    reads.append(path_key)
+                    _trim_state(state)
+                    _persist_state(state_path, state)
+            return {"decision": "allow"}
+
+        if kind in ("edit", "write"):
+            est_lines = int(info.get("est_lines") or 0)
+            if est_lines < 0:
+                est_lines = 0
+            if conv_id:
+                state_path = _state_file_path(payload, data_dir)
+                fp = _compute_state_fp(cfg, ready_backends)
+                with _state_file_lock(state_path):
+                    state = _load_state(state_path)
+                    entry = _ensure_state_entry(state, conv_id, fp)
+                    dirty = _sync_turn_entry(entry, last_input)
+                    edits = int(entry["turn_edit_lines"])
+                    max_edit_lines = limits.get("max_edit_lines")
+                    if max_edit_lines is not None and (edits + est_lines) > int(max_edit_lines):
+                        if dirty:
+                            _persist_state(state_path, state)
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"[Turnout Gate] dispatch=auto, delegation={level}: native edit/write of "
+                                f"{est_lines} line(s) exceeds per-turn budget "
+                                f"({edits + est_lines}/{max_edit_lines} lines). Delegate via "
+                                "turnout_run(mode='rw', task_type='edit', files=[...], prompt=...) instead."
+                            ),
+                        }
+                    entry["turn_edit_lines"] = edits + est_lines
+                    _trim_state(state)
+                    _persist_state(state_path, state)
+            return {"decision": "allow"}
+
+        return {"decision": "allow"}
+    except Exception:
+        return {"decision": "allow"}
+
+
 def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
     is_run, is_wrapped, run_args, can_overwrite = _extract_turnout_run_call(payload.get("toolCall"))
     if not is_run:
-        return {"decision": "allow"}
+        return _evaluate_native_gate(payload, data_dir)
 
     cfg, _, _ = load_config(data_dir)
 

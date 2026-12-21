@@ -38,6 +38,44 @@ export function formatDuration(ms?: number | null): string {
   return `${min}m ${rem}s`;
 }
 
+export function formatElapsed(createdAtSec?: number | null, nowMs?: number): string {
+  if (createdAtSec === null || createdAtSec === undefined || !Number.isFinite(createdAtSec) || createdAtSec <= 0) {
+    return '—';
+  }
+  const elapsedMs = Math.max(0, (nowMs ?? Date.now()) - createdAtSec * 1000);
+  const totalSec = Math.floor(elapsedMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours >= 1) {
+    return `${hours}:${pad2(minutes)}:${pad2(seconds)}`;
+  }
+  return `${pad2(minutes)}:${pad2(seconds)}`;
+}
+
+export function formatTps(tps?: number | null): string {
+  if (tps === null || tps === undefined || !Number.isFinite(tps) || tps <= 0) return '—';
+  return `${tps.toFixed(1)} tok/s`;
+}
+
+export function formatErrorBadge(
+  error?: { code?: string; message?: string } | null,
+  timeoutReason?: string | null,
+): string | null {
+  const code = error?.code;
+  if (code === 'ORPHANED_JOB') return '连接失联';
+  if (code === 'SUBAGENT_LIMIT_REACHED') return '额度受限';
+  if (code === 'APPLY_CONFLICT') return '合入冲突';
+  if (code === 'TIMEOUT' || timeoutReason === 'idle' || timeoutReason === 'max_steps') {
+    if (timeoutReason === 'idle') return '静默超时';
+    if (timeoutReason === 'max_steps') return '步数触顶';
+    if (code === 'TIMEOUT') return '执行超时';
+  }
+  if (code === 'RECURSION_LIMIT') return '递归拦截';
+  if (code === 'ADAPTER_ERROR') return '适配器异常';
+  return code || null;
+}
+
 export function formatTokens(n?: number | null): string {
   if (n === null || n === undefined || Number.isNaN(n)) return '0';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;

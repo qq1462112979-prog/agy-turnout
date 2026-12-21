@@ -14,7 +14,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-from server.adapters import build_command, parse_backend_output, resolve_route, select_backend
+from server.adapters import (
+    StreamSignal,
+    build_command,
+    get_adapter,
+    parse_backend_log_events,
+    parse_backend_output,
+    resolve_route,
+    select_backend,
+)
+from server.adapters.base import _truncate_summary
 from server.config import (
     DEFAULT_HEADLESS_PREAMBLE,
     DEFAULT_MAX_RECURSION_DEPTH,
@@ -155,6 +164,15 @@ def list_jobs(
             summary = job.get("summary")
             if isinstance(summary, str) and len(summary) > 1500:
                 job["summary"] = summary[-1500:]
+            if job.get("status") == "running":
+                job["summary"] = ""
+            has_full_prompt = bool(job.get("prompt") or job.get("assembled_prompt"))
+            job["has_full_prompt"] = has_full_prompt
+            for heavy_field in ("prompt", "assembled_prompt", "prompt_files", "prompt_context", "prompt_verify"):
+                job.pop(heavy_field, None)
+            job["current_activity"] = str(job.get("current_activity") or "")
+            job["recent_activities"] = list(job.get("recent_activities") or [])
+            job["usage"] = _attach_usage_tps(job.get("usage"), job.get("duration_ms"))
             wt_exists = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
             has_changes = bool(job.get("changed_files"))
             partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
@@ -219,13 +237,34 @@ def tail_log_chunk(job_id: str, offset: int = 0, limit_bytes: int = 65536, data_
     job = load_job(job_id, data_dir)
     lpath = Path(job["log_path"])
     if not lpath.exists():
-        return {"job_id": job_id, "offset": 0, "next_offset": 0, "size": 0, "chunk": "", "status": job["status"]}
+        return {
+            "job_id": job_id,
+            "offset": 0,
+            "next_offset": 0,
+            "size": 0,
+            "chunk": "",
+            "status": job["status"],
+            "events": [],
+        }
     size = lpath.stat().st_size
     safe_offset = max(0, min(int(offset), size))
     safe_limit = max(1024, min(int(limit_bytes), 262144))
     with lpath.open("rb") as fh:
         fh.seek(safe_offset)
         raw = fh.read(safe_limit)
+    events: list[dict[str, Any]] = []
+    try:
+        with lpath.open("rb") as efh:
+            if size > 524288:
+                efh.seek(size - 524288)
+            raw_for_events = efh.read().decode("utf-8", errors="replace")
+        events = parse_backend_log_events(
+            str(job.get("backend_type") or job.get("backend") or ""),
+            raw_for_events,
+            limit=200,
+        )
+    except OSError:
+        events = []
     return {
         "job_id": job_id,
         "offset": safe_offset,
@@ -234,6 +273,7 @@ def tail_log_chunk(job_id: str, offset: int = 0, limit_bytes: int = 65536, data_
         "eof": (safe_offset + len(raw)) >= size,
         "chunk": raw.decode("utf-8", errors="replace"),
         "status": job["status"],
+        "events": events,
     }
 
 
@@ -345,13 +385,36 @@ def assemble_worker_prompt(
     return "\n\n".join(s for s in sections if s)
 
 
-def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Path | None = None) -> dict[str, Any]:
+def _attach_usage_tps(usage: dict[str, Any] | None, duration_ms: int | None) -> dict[str, Any] | None:
+    """Return a copy of usage with settled output TPS (output + reasoning tokens / duration)."""
+    if not isinstance(usage, dict):
+        return None
+    out = dict(usage)
+    try:
+        gen_tokens = int(usage.get("output_tokens") or 0) + int(usage.get("reasoning_tokens") or 0)
+    except (TypeError, ValueError):
+        gen_tokens = 0
+    if duration_ms and duration_ms > 0 and gen_tokens > 0:
+        out["output_tps"] = round(gen_tokens / (duration_ms / 1000.0), 1)
+    else:
+        out["output_tps"] = None
+    return out
+
+
+def _format_job_result(
+    job: dict[str, Any],
+    tail_chars: int = 1500,
+    data_dir: Path | None = None,
+    include_details: bool = False,
+) -> dict[str, Any]:
     lpath = Path(job["log_path"])
     summary = job.get("summary") or ""
-    if job["status"] == "running" or not summary:
+    if job["status"] == "running":
+        summary = ""
+    elif not summary:
         summary = read_log_tail(lpath, tail_chars=tail_chars)
-    elif len(summary) > tail_chars:
-        summary = summary[-tail_chars:]
+    elif tail_chars > 0 and len(summary) > tail_chars:
+        summary = _truncate_summary(summary, tail_chars)
     wt_exists = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
     has_changes = bool(job.get("changed_files"))
     partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
@@ -363,6 +426,9 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         "model": job.get("model"),
         "mode": job.get("mode"),
         "prompt_preview": job.get("prompt_preview") or "",
+        "has_full_prompt": bool(job.get("prompt") or job.get("assembled_prompt")),
+        "current_activity": str(job.get("current_activity") or ""),
+        "recent_activities": list(job.get("recent_activities") or []),
         "worktree_path": job.get("worktree_path"),
         "session_id": job.get("session_id"),
         "conversation_id": job.get("conversation_id"),
@@ -371,7 +437,7 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
         "finished_at": job.get("finished_at"),
         "exit_code": job.get("exit_code"),
         "duration_ms": job.get("duration_ms"),
-        "usage": job.get("usage"),
+        "usage": _attach_usage_tps(job.get("usage"), job.get("duration_ms")),
         "changed_files": job.get("changed_files") or [],
         "summary": summary,
         "log_path": job.get("log_path"),
@@ -392,6 +458,12 @@ def _format_job_result(job: dict[str, Any], tail_chars: int = 1500, data_dir: Pa
     }
     if job.get("task_type"):
         result["task_type"] = job.get("task_type")
+    if include_details:
+        result["prompt"] = str(job.get("prompt") or "")
+        result["assembled_prompt"] = str(job.get("assembled_prompt") or "")
+        result["prompt_files"] = list(job.get("prompt_files") or [])
+        result["prompt_context"] = str(job.get("prompt_context") or "")
+        result["prompt_verify"] = str(job.get("prompt_verify") or "")
     return result
 
 
@@ -486,6 +558,10 @@ def start_job(
     if route_warning:
         initial_warning = f"{initial_warning}；{route_warning}" if initial_warning else route_warning
     use_preamble = bool(limits.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE))
+    raw_prompt = prompt if isinstance(prompt, str) else ""
+    norm_files = [str(f).strip() for f in (files or []) if isinstance(f, str) and str(f).strip()]
+    norm_context = context.strip() if isinstance(context, str) else ""
+    norm_verify = verify.strip() if isinstance(verify, str) else ""
     effective_prompt = assemble_worker_prompt(
         prompt,
         task_type=task_type,
@@ -567,6 +643,13 @@ def start_job(
         "task_type": task_type,
         "worktree_base": worktree_base,
         "prompt_preview": _make_prompt_preview(prompt),
+        "prompt": raw_prompt[:65536],
+        "assembled_prompt": effective_prompt[:65536],
+        "prompt_files": list(norm_files),
+        "prompt_context": norm_context[:16384],
+        "prompt_verify": norm_verify[:4096],
+        "current_activity": "",
+        "recent_activities": [],
         "cwd": str(target_cwd),
         "run_cwd": str(run_cwd),
         "repo_root": str(repo_root) if repo_root else None,
@@ -627,34 +710,9 @@ def start_job(
     steps_count = [0]
     last_flush_mono = [time.monotonic()]
     in_llm_step = [False]
-
-    def _inspect_stream_line(text: str) -> tuple[bool, bool]:
-        line = text.strip()
-        if not line.startswith("{"):
-            return False, False
-        try:
-            obj = json.loads(line)
-        except (json.JSONDecodeError, ValueError):
-            return False, False
-        if not isinstance(obj, dict):
-            return False, False
-        ev_type = str(obj.get("type") or "")
-        if ev_type == "status":
-            phase = str(obj.get("phase") or "")
-            if phase == "step_start":
-                return False, True
-            if phase in ("step_end", "turn_end"):
-                return True, False
-            return False, False
-        if ev_type == "step_start":
-            return False, True
-        if ev_type == "step_finish":
-            return True, False
-        if ev_type in ("step_end", "turn_end"):
-            return True, False
-        if ev_type in ("tool_use", "tool_call", "thinking", "text", "final"):
-            return False, False
-        return False, False
+    current_activity = [""]
+    recent_activities: list[dict[str, Any]] = []
+    stream_adapter = get_adapter(plan.backend_type)
 
     def _pump_stdout() -> None:
         assert proc.stdout is not None
@@ -667,10 +725,38 @@ def start_job(
                     now_mono = time.monotonic()
                     last_activity_mono[0] = now_mono
                     last_activity_wall[0] = time.time()
-                    is_step_end, in_step = _inspect_stream_line(text)
-                    in_llm_step[0] = in_step
-                    if is_step_end:
+                    signal = (
+                        stream_adapter.inspect_stream_line(text)
+                        if stream_adapter is not None
+                        else StreamSignal()
+                    )
+                    if signal.in_llm_step is not None:
+                        in_llm_step[0] = signal.in_llm_step
+                    if signal.is_step_end:
                         steps_count[0] += 1
+                    if signal.activity:
+                        current_activity[0] = signal.activity
+                        entry = {
+                            "step": steps_count[0] + (0 if signal.is_step_end else 1),
+                            "kind": signal.event_kind or "status",
+                            "title": signal.activity,
+                            "detail": (signal.event_detail or "")[:240],
+                            "ts": last_activity_wall[0],
+                        }
+                        dedup_key = (entry["kind"], entry["title"], entry["detail"])
+                        prev_key = (
+                            (
+                                recent_activities[-1].get("kind"),
+                                recent_activities[-1].get("title"),
+                                recent_activities[-1].get("detail"),
+                            )
+                            if recent_activities
+                            else None
+                        )
+                        if prev_key != dedup_key:
+                            recent_activities.append(entry)
+                            if len(recent_activities) > 10:
+                                del recent_activities[:-10]
                     if now_mono - last_flush_mono[0] >= 1.5:
                         last_flush_mono[0] = now_mono
                         try:
@@ -680,6 +766,8 @@ def start_job(
                         if cur is not None and cur.get("status") == "running":
                             cur["steps_count"] = steps_count[0]
                             cur["last_activity_at"] = last_activity_wall[0]
+                            cur["current_activity"] = current_activity[0]
+                            cur["recent_activities"] = list(recent_activities)
                             save_job(cur, ddir)
         finally:
             try:
@@ -740,9 +828,11 @@ def start_job(
             current["duration_ms"] = int((finished - started) * 1000)
             current["steps_count"] = steps_count[0]
             current["last_activity_at"] = last_activity_wall[0]
+            current["current_activity"] = current_activity[0]
+            current["recent_activities"] = list(recent_activities)
             current["timeout_reason"] = timeout_reason
 
-            parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=max_summary)
+            parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=12000)
 
             if stopped:
                 current["status"] = "stopped"
@@ -788,7 +878,7 @@ def start_job(
             if parsed.get("session_id"):
                 current["session_id"] = parsed["session_id"]
             if parsed.get("usage") is not None:
-                current["usage"] = parsed["usage"]
+                current["usage"] = _attach_usage_tps(parsed["usage"], current.get("duration_ms"))
             if current.get("status") == "completed":
                 latest_cfg, _, _ = load_config(ddir)
                 if (
@@ -834,6 +924,8 @@ def start_job(
                 current["duration_ms"] = int((time.time() - started) * 1000)
             current["steps_count"] = steps_count[0]
             current["last_activity_at"] = last_activity_wall[0]
+            current["current_activity"] = current_activity[0]
+            current["recent_activities"] = list(recent_activities)
             if exit_code is not None and current.get("exit_code") is None:
                 current["exit_code"] = exit_code
             current["error"] = {
@@ -1113,10 +1205,15 @@ def await_jobs(
     }
 
 
-def get_job_status(job_id: str, tail_chars: int = 1500, data_dir: Path | None = None) -> dict[str, Any]:
-    safe_tail = max(100, min(int(tail_chars), 4000))
+def get_job_status(
+    job_id: str,
+    tail_chars: int = 1500,
+    data_dir: Path | None = None,
+    include_details: bool = False,
+) -> dict[str, Any]:
+    safe_tail = max(100, min(int(tail_chars), 12000 if include_details else 4000))
     job = load_job(job_id, data_dir)
-    return _format_job_result(job, tail_chars=safe_tail, data_dir=data_dir)
+    return _format_job_result(job, tail_chars=safe_tail, data_dir=data_dir, include_details=include_details)
 
 
 def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:

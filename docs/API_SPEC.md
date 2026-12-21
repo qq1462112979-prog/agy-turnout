@@ -108,8 +108,8 @@
 | `timeout_sec` | integer | 否 | `300` | 超时秒数（`10..1800`）。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..300`；并行批量派发建议 `0` 并配合 `turnoutctl await` 后台自动唤醒）。 |
 
-- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`。
-- **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
+- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`has_full_prompt`、`current_activity`、`recent_activities`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`（结算时附 `output_tps = (output_tokens + reasoning_tokens) / (duration_ms / 1000)`）、`changed_files`、`summary`（运行中为空、完成后按边界保留头尾截断）、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`；选中任务详情（`include_details=True`）额外返回 `prompt`、`assembled_prompt`、`prompt_files`、`prompt_context`、`prompt_verify`。
+- **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`usage`（含 `tps`）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`；出现 `failed`/`timed_out`/`stopped`/`warning` 时附 `report_required:` 提示强制要求向用户说明成因与处置）。
 - **会话续接与嵌套防护（v1.1）**：
   - 传入 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
   - 子进程环境自动注入递增的 `AGY_TURNOUT_DEPTH`；当当前深度达到 `limits.max_recursion_depth`（默认 `1`）时，拒绝执行并返回 `RECURSION_LIMIT`。
@@ -132,8 +132,8 @@
 
 | 工具名 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `turnout_ui_state` | `job_id?`, `conversation_id?`, `repo_root?` | 返回当前模式开关（含 `apply_policy`、`routing` 与 `limits`）、后端状态（含 `default_model`）、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、最近 150 条任务列表（含 `conversation_id` / `repo_root` / `partial_changes` / `steps_count` / `last_activity_at` / `timeout_reason`）、`active_conversation_id`、`conversations` 聚合摘要及选中任务元数据（未指定 `job_id` 时优先选中当前对话最新任务）；对话流中由 `ontoolresult`/`ontoolinput` 携带 `job_id` 时，面板自动收敛为单任务内嵌卡片，侧栏支持「当前对话 / 当前项目 / 全部」切换。 |
-| `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段，供面板滚动刷新（注意并发上限 24，勿堆积请求）。 |
+| `turnout_ui_state` | `job_id?`, `conversation_id?`, `repo_root?` | 返回当前模式开关（含 `apply_policy`、`routing` 与 `limits`）、`server_now`、后端状态（含 `default_model`）、声明式 `adapter_schemas` / `secret_specs` / `secret_slots` / `supports_secret_slots`（零回显多槽位元数据）、最近 150 条轻量任务列表（含 `has_full_prompt` / `current_activity` / `recent_activities` / `usage.output_tps` 等，剥离长提示词防轮询膨胀）、`active_conversation_id`、`conversations` 聚合摘要及选中任务详情（附 `prompt`/`assembled_prompt` 与最长 12000 字完整 `summary`）；对话流内嵌卡与侧栏共用零 Token 面板。 |
+| `turnout_ui_tail` | `job_id`, `offset`, `limit_bytes` | 增量读取磁盘日志文件片段（`chunk`），同时经适配层 `parse_backend_log_events` 返回结构化可读事件列表 `events`（`step`/`thinking`/`tool`/`text`/`error`/`status`），供面板默认渲染「执行过程」时间线并保留「原始日志」切换。 |
 | `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
 | `turnout_ui_apply` | `job_id`, `force?` | 前置冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动（支持 `completed`、`reverted`，以及保留非空工作树改动的 `timed_out`/`stopped` 任务人工审阅抢救） -> 标记 `applied`。 |
@@ -317,7 +317,7 @@ running --(stop)--> stopped --(discard)--> discarded
 2. **注册实例**：在 `server/adapters/__init__.py` 中导出并调用 `register_adapter(YourAdapter())`。
 3. **补充单测**：在 `tests/test_adapters.py` 添加命令构造、`ro` 保护、模型列表与输出解析用例。
 
-> 无需修改 `config.py`、`jobs.py`、`turnout_mcp.py` 或 `ui-src/`；UI 控件根据 `option_specs` 自动渲染，切勿在适配器目录之外硬编码后端分支。
+> **适配层与核心层强解耦铁律**：无需且**禁止**为接入或适配单个外部 CLI 去修改 `config.py`、`jobs.py`、`turnout_mcp.py`、`ctl.py`、`hook_runner.py` 或 `ui-src/`；命令构造、`ro` 防写、模型探测、输出解析及实时流事件/看门狗相位识别均通过 `BackendAdapter` 抽象契约（含 `inspect_stream_line() -> StreamSignal`）收口于 `server/adapters/`，切勿在适配器目录之外硬编码后端名称、私有 CLI 标志或私有 NDJSON 事件字段。
 
 ### 9.2 包结构与核心契约（`server/adapters/base.py`）
 
@@ -328,12 +328,16 @@ OptionSpec(key, label, kind, default="", choices=(), placeholder="", hint="")
 # kind: "boolean" | "select" | "combobox" | "text"
 CommandPlan(backend, backend_type, model, argv, resolved_command, stdin_text=None, cleanup_files=())
 ParsedOutput(summary, session_id=None, usage=None)
+StreamSignal(is_step_end=False, in_llm_step=None, activity=None, event_kind=None, event_detail=None)
+# in_llm_step: True=进入推理期, False=离开推理期, None=中性行保持原相位; activity/event_* 用于运行中实时进度展示
 ```
 
 - **`BackendAdapter` 类属性**：`adapter_type`、`display_name`、`default_command`、`secret_keys: tuple[SecretSpec, ...]`、`option_specs: tuple[OptionSpec, ...]`。
 - **`BackendAdapter` 方法**：
   - `build_command(self, name, bcfg, exe, prompt, model, mode, extra_args, session_id=None, data_dir=None, job_id=None) -> CommandPlan`（抽象，必须实现）。
   - `list_models(self, name, bcfg, exe, env) -> dict[str, Any]`：返回 `{"backend": name, "models": [...], "source": "..."}`；优先实时探测 CLI/API，不要只返回写死的模型列表。
+  - `inspect_stream_line(self, line: str) -> StreamSignal`（可选覆写，默认返回中性 `StreamSignal()`）：逐行翻译自家 CLI 实时流事件为看门狗步数/推理相位与实时人类可读活动信号；统一分发入口为 `server.adapters.inspect_backend_stream_line(backend_type, line)`。
+  - `parse_log_events(self, raw_text: str, limit: int = 200) -> list[dict[str, Any]]`（可选覆写，默认逐行回退为 `status` 事件）：将原始日志翻译为面板「执行过程」结构化时间线事件列表；统一分发入口为 `server.adapters.parse_backend_log_events(backend_type, raw_text, limit=200)`。
   - `parse_output(self, raw_text, raw_tail, tail_chars=1500) -> ParsedOutput`。
   - `default_config(self) -> dict[str, Any]`（可选覆写）。
 

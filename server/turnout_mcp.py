@@ -12,6 +12,7 @@ import concurrent.futures
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -318,15 +319,32 @@ def _compact_job_text(result: dict[str, Any]) -> str:
     parts = [line1, line2]
     usage = result.get("usage")
     if isinstance(usage, dict):
-        parts.append(
+        usage_line = (
             f"usage: in={usage.get('input_tokens', 0)} out={usage.get('output_tokens', 0)} "
             f"reason={usage.get('reasoning_tokens', 0)} cost={usage.get('cost', 0)}"
         )
+        if usage.get("output_tps") is not None:
+            usage_line += f" tps={usage['output_tps']}"
+        parts.append(usage_line)
     if result.get("warning"):
         parts.append(f"warning: {result['warning']}")
     if result.get("error"):
         err = result["error"]
         parts.append(f"error: {err.get('code')} - {err.get('message')}")
+    status = result.get("status")
+    warning = result.get("warning")
+    if status in ("failed", "timed_out", "stopped") or warning:
+        err = result.get("error")
+        if isinstance(err, dict):
+            err_code = str(err.get("code") or "")
+        elif err:
+            err_code = str(err)
+        else:
+            err_code = ""
+        detail = err_code or str(warning or "")[:120]
+        parts.append(
+            f"report_required: Explain this {status} ({detail}) and your fallback/remediation action to the user."
+        )
     if result.get("summary"):
         parts.append(result["summary"])
     if result.get("ctl_hint"):
@@ -433,15 +451,16 @@ def _ui_state(job_id: str | None = None, active_conversation_id: str | None = No
     )
     selected = None
     if job_id:
-        selected = get_job_status(job_id)
+        selected = get_job_status(job_id, tail_chars=12000, include_details=True)
     elif jobs:
         preferred = (
             next((j for j in jobs if j.get("conversation_id") == active_conversation_id), jobs[0])
             if active_conversation_id
             else jobs[0]
         )
-        selected = get_job_status(preferred["job_id"])
+        selected = get_job_status(preferred["job_id"], tail_chars=12000, include_details=True)
     return {
+        "server_now": time.time(),
         "dispatch_mode": summary["dispatch_mode"],
         "delegation_level": summary.get("delegation_level", "balanced"),
         "view_mode": summary["view_mode"],
