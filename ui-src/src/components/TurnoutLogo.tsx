@@ -11,7 +11,6 @@ export interface TurnoutLogoProps {
  */
 export function TurnoutLogo({
   size = 20,
-  status,
   statusLabel,
   className,
 }: TurnoutLogoProps) {
@@ -27,17 +26,6 @@ export function TurnoutLogo({
         <path fill="currentColor" d="M64 18L14 108H54L84 54Z" />
         <path fill="currentColor" d="M92 68.4L70 108H114Z" />
       </svg>
-      {status ? (
-        <span
-          className={`absolute -right-0.5 -bottom-0.5 w-2 h-2 rounded-full ring-[1.5px] ring-surface-0 ${
-            status === 'running'
-              ? 'bg-status-info animate-pulse'
-              : status === 'ready'
-                ? 'bg-status-success'
-                : 'bg-status-warning'
-          }`}
-        />
-      ) : null}
     </span>
   );
 }
