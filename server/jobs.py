@@ -68,12 +68,20 @@ TERMINAL_STATUSES = frozenset({"completed", "applied", "reverted", "failed", "ti
 _AWAIT_WATCHDOG_BUFFER_SEC = 15
 _MAX_AWAIT_TIMEOUT_SEC = 3660
 _DEFAULT_ORPHAN_GRACE_SEC = 15.0
+RO_WORKTREE_TTL_SEC = 24 * 3600
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _MONITOR_THREADS: dict[str, threading.Thread] = {}
 _STOP_REQUESTED: set[str] = set()
 _LOCK = threading.Lock()
 _JOB_IO_LOCK = threading.Lock()
+_CAN_REATTACH: bool = False
+
+
+def enable_monitor_reattach(enabled: bool = True) -> None:
+    """Allow this process (MCP server) to re-attach monitors to live detached jobs."""
+    global _CAN_REATTACH
+    _CAN_REATTACH = bool(enabled)
 
 
 def _job_path(job_id: str, data_dir: Path | None = None) -> Path:
@@ -237,6 +245,84 @@ def _find_latest_job_by_session(session_id: str, data_dir: Path) -> dict[str, An
     return latest
 
 
+def _normalize_fs_path(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        text = str(Path(text).resolve())
+    except (OSError, ValueError):
+        pass
+    return os.path.normcase(os.path.normpath(text))
+
+
+def _same_path_any(raw_a: Any, raw_b: Any) -> bool:
+    key_a = _normalize_fs_path(raw_a)
+    key_b = _normalize_fs_path(raw_b)
+    return bool(key_a and key_b and key_a == key_b)
+
+
+def _find_running_job_using_worktree(
+    wt_path: str | Path, data_dir: Path | None = None
+) -> dict[str, Any] | None:
+    target = _normalize_fs_path(wt_path)
+    if target is None:
+        return None
+    jdir = jobs_dir(data_dir)
+    if not jdir.exists():
+        return None
+    with _JOB_IO_LOCK:
+        for p in jdir.glob("job_*.json"):
+            try:
+                data = read_json_with_retry(p)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(data, dict) or data.get("status") != "running":
+                continue
+            if _normalize_fs_path(data.get("worktree_path")) == target:
+                return data
+    return None
+
+
+def _resolve_reused_run_cwd(prior: dict[str, Any], wt_path: Path) -> Path:
+    raw = prior.get("run_cwd")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            candidate = Path(raw).resolve()
+            wt_resolved = wt_path.resolve()
+            if candidate.exists() and candidate.is_relative_to(wt_resolved):
+                return candidate
+        except (OSError, ValueError):
+            pass
+    return wt_path
+
+
+def _mark_worktree_handed_off(prior_job_id: str, new_job_id: str, data_dir: Path) -> None:
+    with interprocess_file_lock(_job_lock_path(prior_job_id, data_dir), timeout_sec=10.0) as acquired:
+        if not acquired:
+            raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{prior_job_id}")
+        latest = load_job(prior_job_id, data_dir)
+        if latest.get("worktree_handed_off_to"):
+            raise TurnoutError("INVALID_STATE", "原会话关联的 Worktree 已移交，无法复用。")
+        latest["worktree_handed_off_to"] = new_job_id
+        save_job(latest, data_dir)
+
+
+def _release_worktree_handoff(prior_job_id: str, new_job_id: str, data_dir: Path) -> None:
+    try:
+        with interprocess_file_lock(_job_lock_path(prior_job_id, data_dir), timeout_sec=5.0) as acquired:
+            if not acquired:
+                return
+            latest = load_job(prior_job_id, data_dir)
+            if latest.get("worktree_handed_off_to") == new_job_id:
+                latest.pop("worktree_handed_off_to", None)
+                save_job(latest, data_dir)
+    except (TurnoutError, OSError):
+        pass
+
+
 def load_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     path = _job_path(job_id, data_dir)
     with _JOB_IO_LOCK:
@@ -286,8 +372,8 @@ def list_jobs(
                 if norm_repo != filter_repo:
                     continue
             summary = job.get("summary")
-            if isinstance(summary, str) and len(summary) > 1500:
-                job["summary"] = summary[-1500:]
+            if isinstance(summary, str) and len(summary) > 4000:
+                job["summary"] = _truncate_summary(summary, 4000)
             if job.get("status") == "running":
                 job["summary"] = ""
             has_full_prompt = bool(job.get("prompt") or job.get("assembled_prompt"))
@@ -297,6 +383,7 @@ def list_jobs(
             job["current_activity"] = str(job.get("current_activity") or "")
             job["recent_activities"] = list(job.get("recent_activities") or [])
             job["usage"] = _attach_usage_tps(job.get("usage"), job.get("duration_ms"))
+            job["cache_hit_rate"] = compute_cache_hit_rate(job.get("usage"))
             wt_exists = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
             has_changes = bool(job.get("changed_files"))
             partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
@@ -306,6 +393,8 @@ def list_jobs(
             job["steps_count"] = int(job.get("steps_count") or 0)
             job["last_activity_at"] = job.get("last_activity_at")
             job["timeout_reason"] = job.get("timeout_reason")
+            job["termination_reason"] = job.get("termination_reason")
+            job["has_recoverable_changes"] = bool(job.get("has_recoverable_changes", False))
             job["can_apply"] = can_apply
             job["can_undo"] = bool(job.get("status") == "applied")
             job["can_discard"] = bool(
@@ -381,7 +470,7 @@ def tail_log_chunk(job_id: str, offset: int = 0, limit_bytes: int = 65536, data_
         with lpath.open("rb") as efh:
             if size > 524288:
                 efh.seek(size - 524288)
-            raw_for_events = efh.read().decode("utf-8", errors="replace")
+            raw_for_events = redact_secrets(efh.read().decode("utf-8", errors="replace"))
         events = parse_backend_log_events(
             str(job.get("backend_type") or job.get("backend") or ""),
             raw_for_events,
@@ -395,10 +484,24 @@ def tail_log_chunk(job_id: str, offset: int = 0, limit_bytes: int = 65536, data_
         "next_offset": safe_offset + len(raw),
         "size": size,
         "eof": (safe_offset + len(raw)) >= size,
-        "chunk": raw.decode("utf-8", errors="replace"),
+        "chunk": redact_secrets(raw.decode("utf-8", errors="replace")),
         "status": job["status"],
         "events": events,
     }
+
+
+def _sanitize_log_in_place(lpath: Path) -> None:
+    """Redact secrets from a finalized log file only when redaction changes content."""
+    try:
+        if not lpath.exists():
+            return
+        text = lpath.read_text(encoding="utf-8", errors="replace")
+        redacted = redact_secrets(text)
+        if redacted != text:
+            with lpath.open("w", encoding="utf-8", newline="") as fh:
+                fh.write(redacted)
+    except OSError:
+        pass
 
 
 def terminate_process_tree(proc: subprocess.Popen[Any], grace_sec: float = 3.0) -> None:
@@ -557,6 +660,48 @@ def assemble_worker_prompt(
     return "\n\n".join(s for s in sections if s)
 
 
+def _safe_usage_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return int(float(str(value).strip()))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
+def compute_cache_hit_rate(usage: dict[str, Any] | None) -> float | None:
+    """Derive cache hit rate = cache_read / (input + cache_read), rounded to 4 decimals."""
+    if not isinstance(usage, dict):
+        return None
+    cache_read = _safe_usage_int(
+        usage.get("cache_read_tokens", usage.get("cache_read"))
+    )
+    input_tokens = _safe_usage_int(usage.get("input_tokens", usage.get("input")))
+    denominator = input_tokens + cache_read
+    if denominator <= 0:
+        return None
+    return round(cache_read / denominator, 4)
+
+
+def _usage_is_empty_or_zero(usage: Any) -> bool:
+    if not isinstance(usage, dict) or not usage:
+        return True
+    total = 0
+    for key in (
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "total_tokens",
+    ):
+        total += max(0, _safe_usage_int(usage.get(key)))
+    return total <= 0
+
+
 def _attach_usage_tps(usage: dict[str, Any] | None, duration_ms: int | None) -> dict[str, Any] | None:
     """Return a copy of usage with settled output TPS (output + reasoning tokens / duration)."""
     if not isinstance(usage, dict):
@@ -570,7 +715,54 @@ def _attach_usage_tps(usage: dict[str, Any] | None, duration_ms: int | None) -> 
         out["output_tps"] = round(gen_tokens / (duration_ms / 1000.0), 1)
     else:
         out["output_tps"] = None
+    out["cache_hit_rate"] = compute_cache_hit_rate(out)
     return out
+
+
+def _backfill_job_from_log_and_worktree(
+    job: dict[str, Any],
+    *,
+    parse_usage: bool = True,
+    refresh_changes: bool = True,
+) -> dict[str, Any]:
+    """Fill summary/usage/session_id from the job log and refresh changed_files from its worktree."""
+    if not isinstance(job, dict):
+        return job
+    if parse_usage:
+        log_raw = job.get("log_path")
+        lpath = Path(str(log_raw)) if log_raw else None
+        if lpath is not None and lpath.exists() and lpath.stat().st_size > 0:
+            try:
+                parsed = parse_ndjson_summary(
+                    lpath,
+                    backend_type=str(job.get("backend_type") or job.get("backend") or ""),
+                    tail_chars=12000,
+                )
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                parsed_summary = parsed.get("summary")
+                if isinstance(parsed_summary, str) and parsed_summary:
+                    job["summary"] = parsed_summary
+                if parsed.get("session_id"):
+                    job["session_id"] = parsed.get("session_id")
+                if parsed.get("usage") is not None:
+                    job["usage"] = _attach_usage_tps(parsed["usage"], job.get("duration_ms"))
+    if refresh_changes:
+        wt_raw = job.get("worktree_path")
+        if wt_raw:
+            wt_path = Path(str(wt_raw))
+            if wt_path.exists():
+                try:
+                    changed_kwargs: dict[str, Any] = {}
+                    if _accepts_keyword_callable(get_changed_files, "base_commit"):
+                        changed_kwargs["base_commit"] = job.get("base_commit")
+                    job["changed_files"] = [
+                        item["path"] for item in get_changed_files(wt_path, **changed_kwargs)
+                    ]
+                except TurnoutError:
+                    pass
+    return job
 
 
 def _format_job_result(
@@ -610,6 +802,7 @@ def _format_job_result(
         "exit_code": job.get("exit_code"),
         "duration_ms": job.get("duration_ms"),
         "usage": _attach_usage_tps(job.get("usage"), job.get("duration_ms")),
+        "cache_hit_rate": compute_cache_hit_rate(job.get("usage")),
         "changed_files": job.get("changed_files") or [],
         "summary": summary,
         "log_path": job.get("log_path"),
@@ -622,6 +815,8 @@ def _format_job_result(
         "steps_count": int(job.get("steps_count") or 0),
         "last_activity_at": job.get("last_activity_at"),
         "timeout_reason": job.get("timeout_reason"),
+        "termination_reason": job.get("termination_reason"),
+        "has_recoverable_changes": bool(job.get("has_recoverable_changes", False)),
         "can_apply": can_apply,
         "can_undo": bool(job["status"] == "applied"),
         "can_discard": bool(
@@ -631,6 +826,8 @@ def _format_job_result(
     }
     if job.get("task_type"):
         result["task_type"] = job.get("task_type")
+    if job.get("reused_worktree_from"):
+        result["reused_worktree_from"] = job.get("reused_worktree_from")
     if include_details:
         result["prompt"] = str(job.get("prompt") or "")
         result["assembled_prompt"] = str(job.get("assembled_prompt") or "")
@@ -646,7 +843,7 @@ def start_job(
     backend: str = "auto",
     tier: str = "cheap",
     mode: str = "ro",
-    use_worktree: bool = True,
+    use_worktree: bool | None = None,
     session_id: str | None = None,
     timeout_sec: int | None = None,
     idle_timeout_sec: int | None = None,
@@ -687,7 +884,8 @@ def start_job(
     worktree_base = str(limits.get("worktree_base", DEFAULT_WORKTREE_BASE))
     if worktree_base not in VALID_WORKTREE_BASES:
         worktree_base = DEFAULT_WORKTREE_BASE
-    max_summary = int(limits.get("max_summary_chars", 1500))
+    max_summary = int(limits.get("max_summary_chars", 4000))
+    effective_use_worktree = (mode == "rw") if use_worktree is None else bool(use_worktree)
 
     prior: dict[str, Any] | None = None
     if isinstance(session_id, str) and session_id.strip():
@@ -698,6 +896,11 @@ def start_job(
         conv_id = _sanitize_conversation_id(prior.get("conversation_id"))
     effective_backend = backend
     initial_warning: str | None = None
+    reuse_prior_job_id: str | None = None
+    reuse_wt_path: Path | None = None
+    reuse_base_commit: str | None = None
+    reuse_repo_root: Path | None = None
+    reuse_run_cwd: Path | None = None
     if prior:
         prior_backend = str(prior.get("backend") or "").strip()
         if effective_backend and effective_backend != "auto":
@@ -708,19 +911,100 @@ def start_job(
                 )
         elif prior_backend:
             effective_backend = prior_backend
-        if mode == "rw" and use_worktree and prior.get("mode") == "rw":
+        if mode == "rw" and effective_use_worktree:
+            if prior.get("status") == "running":
+                raise TurnoutError("INVALID_STATE", "原会话任务仍在运行，无法复用其 Worktree。")
+            prior_wt = prior.get("worktree_path")
+            prior_wt_reusable = bool(
+                prior_wt
+                and Path(str(prior_wt)).exists()
+                and not prior.get("worktree_handed_off_to")
+            )
+            target_repo_root: Path | None
+            try:
+                target_repo_root = detect_repo_root(target_cwd)
+            except TurnoutError:
+                target_repo_root = None
+            repo_matches = bool(
+                target_repo_root is not None
+                and _same_path_any(prior.get("repo_root"), target_repo_root)
+            )
             if (
-                prior.get("status") == "completed"
-                and prior.get("worktree_path")
-                and Path(str(prior["worktree_path"])).exists()
+                prior.get("mode") == "rw"
+                and prior.get("status") == "completed"
+                and prior_wt
+                and Path(str(prior_wt)).exists()
                 and prior.get("changed_files")
             ):
                 raise TurnoutError(
                     "INVALID_STATE",
                     f"会话 {session_id} 的前置写任务 {prior['job_id']} 尚有未合入改动；请先 apply 或 discard 后再续接，或改用新会话。",
                 )
-            elif prior.get("status") == "applied" and prior.get("changed_files") and worktree_base == "head":
+            elif prior.get("mode") == "ro" and prior_wt_reusable and repo_matches:
+                busy = _find_running_job_using_worktree(prior_wt, ddir)
+                if busy is not None:
+                    raise TurnoutError(
+                        "INVALID_STATE",
+                        f"原会话关联的 Worktree 正被运行中的任务 {busy.get('job_id')} 占用，无法复用。",
+                    )
+                reuse_prior_job_id = str(prior["job_id"])
+                reuse_wt_path = Path(str(prior_wt))
+                reuse_base_commit = prior.get("base_commit")
+                reuse_repo_root = Path(str(prior.get("repo_root")))
+                reuse_run_cwd = _resolve_reused_run_cwd(prior, reuse_wt_path)
+            elif prior.get("mode") == "ro" and not prior_wt:
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    "无法将无 Worktree 的 RO 会话续接到 RW Worktree；请先以 use_worktree=True 运行 RO，或不传 session_id 新建 RW 任务。",
+                )
+            elif prior_wt and (not prior_wt_reusable or not repo_matches):
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    "原会话关联的 Worktree 已清理、已移交或不属于当前仓库，无法续接该 session_id；请不传 session_id 新建 RW 任务。",
+                )
+            elif (
+                prior.get("mode") == "rw"
+                and prior.get("status") == "applied"
+                and prior.get("changed_files")
+                and worktree_base == "head"
+            ):
                 initial_warning = "注意：续接会话基于最新 Git HEAD 创建隔离 Worktree，未提交的前置改动不会自动带入。"
+        elif mode == "ro":
+            prior_wt = prior.get("worktree_path")
+            prior_wt_reusable = bool(
+                prior_wt
+                and Path(str(prior_wt)).exists()
+                and not prior.get("worktree_handed_off_to")
+            )
+            repo_matches = False
+            if prior_wt:
+                try:
+                    target_repo_root = detect_repo_root(target_cwd)
+                except TurnoutError:
+                    target_repo_root = None
+                repo_matches = bool(
+                    target_repo_root is not None
+                    and _same_path_any(prior.get("repo_root"), target_repo_root)
+                )
+            if prior_wt_reusable and repo_matches and use_worktree is not False:
+                if (
+                    prior.get("status") == "running"
+                    or _find_running_job_using_worktree(prior_wt, ddir) is not None
+                ):
+                    raise TurnoutError(
+                        "INVALID_STATE",
+                        "原会话任务仍在运行或 Worktree 正被占用，无法复用其 Worktree。",
+                    )
+                reuse_prior_job_id = str(prior["job_id"])
+                reuse_wt_path = Path(str(prior_wt))
+                reuse_base_commit = prior.get("base_commit")
+                reuse_repo_root = Path(str(prior.get("repo_root")))
+                reuse_run_cwd = _resolve_reused_run_cwd(prior, reuse_wt_path)
+            elif effective_use_worktree and not prior_wt:
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    "无法将无 Worktree 的会话续接到新 Worktree；请保持同目录或新开会话。",
+                )
 
     job_id = new_job_id()
     resolved_model: str | None = None
@@ -780,11 +1064,23 @@ def start_job(
     lpath = _log_path(job_id, ddir)
     job: dict[str, Any] = {}
     persisted_job = False
+    handoff_marked = False
     use_stdin_pipe = plan.stdin_text is not None
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    else:
+        creationflags = 0
 
     try:
-        if mode == "rw" and use_worktree:
+        if reuse_wt_path is not None:
+            wt_path = reuse_wt_path
+            repo_root = reuse_repo_root
+            base_commit = reuse_base_commit
+            run_cwd = reuse_run_cwd or reuse_wt_path
+        elif effective_use_worktree and mode in ("ro", "rw"):
             supports_kwargs = create_worktree is _ORIG_CREATE_WORKTREE
             if supports_kwargs:
                 try:
@@ -816,11 +1112,16 @@ def start_job(
 
         if mode == "ro":
             try:
-                rr = detect_repo_root(target_cwd)
+                rr = detect_repo_root(run_cwd)
                 ro_pre_dirty = has_uncommitted_changes(rr)
-                repo_root = rr
+                if repo_root is None:
+                    repo_root = rr
             except TurnoutError:
                 ro_pre_dirty = None
+
+        if reuse_prior_job_id is not None:
+            _mark_worktree_handed_off(reuse_prior_job_id, job_id, ddir)
+            handoff_marked = True
 
         lpath.parent.mkdir(parents=True, exist_ok=True)
         lpath.write_text("", encoding="utf-8")
@@ -854,6 +1155,8 @@ def start_job(
             "steps_count": 0,
             "last_activity_at": started,
             "timeout_reason": None,
+            "termination_reason": None,
+            "has_recoverable_changes": False,
             "created_at": started,
             "finished_at": None,
             "duration_ms": None,
@@ -867,20 +1170,31 @@ def start_job(
             "error": None,
             "pid": None,
         }
+        if reuse_prior_job_id is not None:
+            job["reused_worktree_from"] = reuse_prior_job_id
         env = build_child_env(bcfg, data_dir=ddir, backend_name=str(job.get("backend") or ""))
         save_job(job, ddir)
         persisted_job = True
-        proc = subprocess.Popen(
-            plan.argv,
-            cwd=str(run_cwd),
-            stdin=subprocess.PIPE if use_stdin_pipe else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-            shell=False,
-            start_new_session=(os.name != "nt"),
-            creationflags=creationflags,
-        )
+        # File-backed stdout: the detached child owns the write handle so jobs survive
+        # MCP server restarts without relying on an in-memory pipe.
+        log_fh = lpath.open("ab")
+        try:
+            proc = subprocess.Popen(
+                plan.argv,
+                cwd=str(run_cwd),
+                stdin=subprocess.PIPE if use_stdin_pipe else subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+                shell=False,
+                start_new_session=(os.name != "nt"),
+                creationflags=creationflags,
+            )
+        finally:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
     except Exception as exc:
         if persisted_job and job:
             job["status"] = "failed"
@@ -893,6 +1207,8 @@ def start_job(
                 save_job(job, ddir)
             except Exception:
                 pass
+        if handoff_marked and not persisted_job and reuse_prior_job_id is not None:
+            _release_worktree_handoff(reuse_prior_job_id, job_id, ddir)
         _cleanup_plan_files(plan)
         if isinstance(exc, TurnoutError):
             raise
@@ -904,89 +1220,344 @@ def start_job(
     with _LOCK:
         _ACTIVE_PROCS[job_id] = proc
 
-    last_activity_mono = [time.monotonic()]
-    last_activity_wall = [started]
+    stream_adapter = get_adapter(plan.backend_type)
+    monitor_thread = _start_monitor_thread(
+        job_id,
+        proc,
+        proc.pid,
+        stream_adapter,
+        cfg,
+        ddir,
+        plan=plan,
+        reattached=False,
+        ro_pre_dirty=ro_pre_dirty,
+    )
+
+    if use_stdin_pipe and proc.stdin is not None:
+        stdin_data = (plan.stdin_text or "").encode("utf-8")
+
+        def _write_stdin() -> None:
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(stdin_data)
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+        stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
+        stdin_thread.start()
+
+    if wait_sec > 0:
+        monitor_thread.join(timeout=wait_sec)
+
+    return _format_job_result(load_job(job_id, ddir), tail_chars=max_summary, data_dir=ddir)
+
+
+def _open_process_handle(pid: int) -> Any | None:
+    """Open a Windows process handle allowing liveness + exact exit-code queries."""
+    if os.name != "nt":
+        return None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    SYNCHRONIZE = 0x00100000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid
+    )
+    return handle or None
+
+
+def _poll_process_handle(handle: Any) -> int | None:
+    """Return None while running (WAIT_TIMEOUT), or exact int exit code when exited."""
+    if handle is None or os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    WAIT_TIMEOUT = 0x00000102
+    WAIT_OBJECT_0 = 0x00000000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    wait_result = kernel32.WaitForSingleObject(handle, 0)
+    if wait_result == WAIT_TIMEOUT:
+        return None
+    if wait_result == WAIT_OBJECT_0:
+        code = wintypes.DWORD(0)
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return int(code.value)
+        return -1
+    return None
+
+
+def _close_process_handle(handle: Any) -> None:
+    """Close a previously opened Windows process handle; safe no-op elsewhere."""
+    if handle is None or os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    try:
+        kernel32.CloseHandle(handle)
+    except OSError:
+        pass
+
+
+def _start_monitor_thread(
+    job_id: str,
+    proc: subprocess.Popen[Any] | None,
+    pid: int | None,
+    adapter: Any,
+    cfg: dict[str, Any],
+    data_dir: Path,
+    plan: Any = None,
+    reattached: bool = False,
+    ro_pre_dirty: list[str] | None = None,
+) -> threading.Thread:
+    """Start a unified job monitor for a fresh child or a re-attached detached child."""
+    ddir = Path(data_dir)
+    try:
+        job_snapshot = load_job(job_id, ddir)
+    except TurnoutError:
+        job_snapshot = {"job_id": job_id}
+    limits = cfg.get("limits", {}) if isinstance(cfg.get("limits"), dict) else {}
+
+    raw_timeout = job_snapshot.get("timeout_sec")
+    if raw_timeout is None:
+        raw_timeout = limits.get("default_timeout_sec", 300)
+    try:
+        timeout_sec = int(raw_timeout)
+    except (TypeError, ValueError):
+        timeout_sec = 0
+    timeout_sec = 0 if timeout_sec <= 0 else max(1, min(timeout_sec, 3600))
+
+    raw_idle = job_snapshot.get("idle_timeout_sec")
+    if raw_idle is None:
+        raw_idle = limits.get("idle_timeout_sec", 90)
+    try:
+        idle_timeout_sec = int(raw_idle)
+    except (TypeError, ValueError):
+        idle_timeout_sec = 0
+    idle_timeout_sec = 0 if idle_timeout_sec <= 0 else max(1, min(idle_timeout_sec, 600))
+
+    try:
+        max_steps = max(0, int(limits.get("max_steps", 0)))
+    except (TypeError, ValueError):
+        max_steps = 0
+    try:
+        started = float(job_snapshot.get("created_at") or time.time())
+    except (TypeError, ValueError):
+        started = time.time()
+    mode = str(job_snapshot.get("mode") or "ro")
+    wt_raw = job_snapshot.get("worktree_path")
+    wt_path = Path(str(wt_raw)) if wt_raw else None
+    repo_raw = job_snapshot.get("repo_root")
+    repo_root = Path(str(repo_raw)) if repo_raw else None
+    run_cwd_raw = job_snapshot.get("run_cwd") or job_snapshot.get("cwd")
+    run_cwd = Path(str(run_cwd_raw)) if run_cwd_raw else (wt_path or repo_root or Path.cwd())
+    base_commit = job_snapshot.get("base_commit")
+    log_raw = job_snapshot.get("log_path")
+    lpath = Path(str(log_raw)) if log_raw else _log_path(job_id, ddir)
+    backend_type = str(getattr(plan, "backend_type", "") or "") if plan is not None else ""
+    if not backend_type:
+        backend_type = str(job_snapshot.get("backend_type") or job_snapshot.get("backend") or "")
+    stream_adapter = adapter
+    if stream_adapter is None and backend_type:
+        stream_adapter = get_adapter(backend_type)
+
+    now_mono_init = time.monotonic()
+    now_wall_init = time.time()
+    if reattached:
+        try:
+            if lpath.exists():
+                mtime_wall = float(lpath.stat().st_mtime)
+            else:
+                raw_act = job_snapshot.get("last_activity_at")
+                mtime_wall = float(raw_act) if raw_act is not None else started
+        except (OSError, TypeError, ValueError):
+            mtime_wall = now_wall_init
+        if mtime_wall > now_wall_init:
+            mtime_wall = now_wall_init
+        activity_mono_init = now_mono_init - max(0.0, now_wall_init - mtime_wall)
+        elapsed_since_created = max(0.0, now_wall_init - started)
+        start_mono = now_mono_init - elapsed_since_created
+        last_activity_mono = [activity_mono_init]
+        last_activity_wall = [mtime_wall]
+    else:
+        start_mono = now_mono_init
+        last_activity_mono = [now_mono_init]
+        last_activity_wall = [started]
+
     steps_count = [0]
     last_flush_mono = [time.monotonic()]
     in_llm_step = [False]
     current_activity = [""]
     recent_activities: list[dict[str, Any]] = []
-    stream_adapter = get_adapter(plan.backend_type)
+    turn_stopped_at: list[float | None] = [None]
+    bg_wait_since: list[float | None] = [None]
+    saw_error_event = [False]
+    usage_parse_mono = [time.monotonic()]
+    new_output_since_usage = [False]
+    pending_step_end = [False]
 
-    def _pump_stdout() -> None:
-        assert proc.stdout is not None
+    offset = 0
+    partial = b""
+
+    def _read_tail_lines(final: bool = False) -> list[str]:
+        nonlocal offset, partial
+        if not lpath.exists():
+            return []
         try:
-            with lpath.open("a", encoding="utf-8", newline="\n") as log_fh:
-                for raw_line in iter(proc.stdout.readline, b""):
-                    text = redact_secrets(raw_line.decode("utf-8", errors="replace"))
-                    log_fh.write(text)
-                    log_fh.flush()
-                    now_mono = time.monotonic()
-                    last_activity_mono[0] = now_mono
-                    last_activity_wall[0] = time.time()
-                    signal = (
-                        stream_adapter.inspect_stream_line(text)
-                        if stream_adapter is not None
-                        else StreamSignal()
+            with lpath.open("rb") as fh:
+                fh.seek(offset)
+                data = fh.read()
+        except OSError:
+            return []
+        if not data:
+            if final and partial:
+                raw_line = partial
+                partial = b""
+                if raw_line.endswith(b"\r"):
+                    raw_line = raw_line[:-1]
+                return [raw_line.decode("utf-8", errors="replace")]
+            return []
+        offset += len(data)
+        chunks = (partial + data).split(b"\n")
+        if final:
+            remainder = chunks.pop()
+            raw_lines = chunks
+            if remainder:
+                raw_lines.append(remainder)
+            partial = b""
+        else:
+            partial = chunks.pop()
+            raw_lines = chunks
+        lines: list[str] = []
+        for raw_line in raw_lines:
+            if raw_line.endswith(b"\r"):
+                raw_line = raw_line[:-1]
+            lines.append(raw_line.decode("utf-8", errors="replace"))
+        return lines
+
+    def _handle_line(line: str, replay: bool = False) -> None:
+        safe_line = redact_secrets(line)
+        if replay:
+            now_mono = last_activity_mono[0]
+            now_wall = last_activity_wall[0]
+        else:
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            last_activity_mono[0] = now_mono
+            last_activity_wall[0] = now_wall
+        new_output_since_usage[0] = True
+        signal = (
+            stream_adapter.inspect_stream_line(safe_line)
+            if stream_adapter is not None
+            else StreamSignal()
+        )
+        if signal.turn_stopped:
+            turn_stopped_at[0] = now_mono
+        if signal.event_kind == "error":
+            saw_error_event[0] = True
+        if signal.awaiting_background:
+            if bg_wait_since[0] is None:
+                bg_wait_since[0] = now_mono
+        elif signal.in_llm_step is True or (
+            signal.is_step_end and not signal.turn_stopped
+        ):
+            bg_wait_since[0] = None
+        if signal.in_llm_step is not None:
+            in_llm_step[0] = signal.in_llm_step
+        if signal.is_step_end:
+            steps_count[0] += 1
+            pending_step_end[0] = True
+        if signal.activity:
+            current_activity[0] = signal.activity
+            entry = {
+                "step": steps_count[0] + (0 if signal.is_step_end else 1),
+                "kind": signal.event_kind or "status",
+                "title": signal.activity,
+                "detail": (signal.event_detail or "")[:240],
+                "ts": now_wall,
+            }
+            dedup_key = (entry["kind"], entry["title"], entry["detail"])
+            prev_key = (
+                (
+                    recent_activities[-1].get("kind"),
+                    recent_activities[-1].get("title"),
+                    recent_activities[-1].get("detail"),
+                )
+                if recent_activities
+                else None
+            )
+            if prev_key != dedup_key:
+                recent_activities.append(entry)
+                if len(recent_activities) > 10:
+                    del recent_activities[:-10]
+        if now_mono - last_flush_mono[0] >= 1.5:
+            last_flush_mono[0] = now_mono
+            live_usage: dict[str, Any] | None = None
+            live_session: str | None = None
+            if new_output_since_usage[0] and (
+                pending_step_end[0] or (now_mono - usage_parse_mono[0] >= 3.0)
+            ):
+                usage_parse_mono[0] = now_mono
+                new_output_since_usage[0] = False
+                pending_step_end[0] = False
+                try:
+                    live_parsed = parse_ndjson_summary(
+                        lpath, backend_type=backend_type, tail_chars=1500
                     )
-                    if signal.in_llm_step is not None:
-                        in_llm_step[0] = signal.in_llm_step
-                    if signal.is_step_end:
-                        steps_count[0] += 1
-                    if signal.activity:
-                        current_activity[0] = signal.activity
-                        entry = {
-                            "step": steps_count[0] + (0 if signal.is_step_end else 1),
-                            "kind": signal.event_kind or "status",
-                            "title": signal.activity,
-                            "detail": (signal.event_detail or "")[:240],
-                            "ts": last_activity_wall[0],
-                        }
-                        dedup_key = (entry["kind"], entry["title"], entry["detail"])
-                        prev_key = (
-                            (
-                                recent_activities[-1].get("kind"),
-                                recent_activities[-1].get("title"),
-                                recent_activities[-1].get("detail"),
-                            )
-                            if recent_activities
-                            else None
-                        )
-                        if prev_key != dedup_key:
-                            recent_activities.append(entry)
-                            if len(recent_activities) > 10:
-                                del recent_activities[:-10]
-                    if now_mono - last_flush_mono[0] >= 1.5:
-                        last_flush_mono[0] = now_mono
-                        with interprocess_file_lock(
-                            _job_lock_path(job_id, ddir), timeout_sec=10.0
-                        ) as acquired:
-                            if acquired:
-                                try:
-                                    cur = load_job(job_id, ddir)
-                                except TurnoutError:
-                                    cur = None
-                                if cur is not None and cur.get("status") == "running":
-                                    cur["steps_count"] = steps_count[0]
-                                    cur["last_activity_at"] = last_activity_wall[0]
-                                    cur["current_activity"] = current_activity[0]
-                                    cur["recent_activities"] = list(recent_activities)
-                                    save_job(cur, ddir)
-        finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
+                    live_usage = live_parsed.get("usage")
+                    live_session = live_parsed.get("session_id")
+                except Exception:
+                    live_usage = None
+            with interprocess_file_lock(
+                _job_lock_path(job_id, ddir), timeout_sec=10.0
+            ) as acquired:
+                if acquired:
+                    try:
+                        cur = load_job(job_id, ddir)
+                    except TurnoutError:
+                        cur = None
+                    if cur is not None and cur.get("status") == "running":
+                        cur["steps_count"] = steps_count[0]
+                        cur["last_activity_at"] = last_activity_wall[0]
+                        cur["current_activity"] = current_activity[0]
+                        cur["recent_activities"] = list(recent_activities)
+                        if live_usage is not None:
+                            live_elapsed_ms = int((time.time() - started) * 1000)
+                            cur["usage"] = _attach_usage_tps(live_usage, live_elapsed_ms)
+                        if live_session:
+                            cur["session_id"] = live_session
+                        save_job(cur, ddir)
 
     def _monitor() -> None:
-        reader = threading.Thread(target=_pump_stdout, daemon=True)
-        reader.start()
-        start_mono = time.monotonic()
         timed_out = False
         timeout_reason: str | None = None
         triggered_idle_sec = idle_timeout_sec
         exit_code: int | None = None
         current: dict[str, Any] | None = None
+        handle: Any = None
+        fallback_exit = False
+        if reattached and os.name == "nt":
+            handle = _open_process_handle(pid)
 
         def _finalization_heartbeat(stop_event: threading.Event, activity: str) -> None:
             while not stop_event.wait(0.8):
@@ -1024,19 +1595,75 @@ def start_job(
                 except (OSError, json.JSONDecodeError, ValueError):
                     continue
 
+        def _terminate_and_poll() -> int | None:
+            nonlocal fallback_exit
+            if proc is not None:
+                terminate_process_tree(proc)
+                return proc.poll()
+            _terminate_external_process(pid)
+            if handle is not None:
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    code = _poll_process_handle(handle)
+                    if code is not None:
+                        return code
+                    time.sleep(0.05)
+                return _poll_process_handle(handle)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and _is_pid_alive(pid):
+                time.sleep(0.05)
+            if not _is_pid_alive(pid):
+                fallback_exit = True
+            return None
+
+        bg_grace_exit = False
         try:
+            if reattached:
+                for replay_line in _read_tail_lines(final=False):
+                    _handle_line(replay_line, replay=True)
             while True:
-                rc = proc.poll()
-                if rc is not None:
-                    exit_code = rc
-                    break
+                if proc is not None:
+                    rc = proc.poll()
+                    if rc is not None:
+                        exit_code = rc
+                        break
+                else:
+                    if handle is not None:
+                        polled = _poll_process_handle(handle)
+                        if polled is not None:
+                            exit_code = polled
+                            break
+                    elif not _is_pid_alive(pid):
+                        fallback_exit = True
+                        break
+                for new_line in _read_tail_lines(final=False):
+                    _handle_line(new_line)
                 now_mono = time.monotonic()
+                # Model already produced its final reply and only a background shell lingers:
+                # gracefully reap the residual process after 20s instead of marking TIMEOUT.
+                if (
+                    not bg_grace_exit
+                    and turn_stopped_at[0] is not None
+                    and bg_wait_since[0] is not None
+                    and (now_mono - max(turn_stopped_at[0], bg_wait_since[0])) >= 20.0
+                ):
+                    if proc is not None:
+                        terminate_process_tree(proc)
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    else:
+                        _terminate_external_process(pid)
+                    exit_code = 0
+                    bg_grace_exit = True
+                    break
                 if timeout_sec > 0 and (now_mono - start_mono) >= timeout_sec:
                     timed_out = True
                     timeout_reason = "hard"
-                    terminate_process_tree(proc)
-                    exit_code = proc.poll()
+                    exit_code = _terminate_and_poll()
                     break
+                # idle_timeout_sec <= 0 completely disables silent-timeout checks (including LLM-step relaxation).
                 if idle_timeout_sec > 0:
                     if in_llm_step[0]:
                         relaxed_idle = max(idle_timeout_sec * 2, 150)
@@ -1049,17 +1676,31 @@ def start_job(
                         timed_out = True
                         timeout_reason = "idle"
                         triggered_idle_sec = effective_idle
-                        terminate_process_tree(proc)
-                        exit_code = proc.poll()
+                        exit_code = _terminate_and_poll()
                         break
                 if max_steps > 0 and steps_count[0] >= max_steps:
                     timed_out = True
                     timeout_reason = "max_steps"
-                    terminate_process_tree(proc)
-                    exit_code = proc.poll()
+                    exit_code = _terminate_and_poll()
                     break
-                time.sleep(0.15)
-            reader.join(timeout=2.0)
+                time.sleep(0.12)
+
+            for tail_line in _read_tail_lines(final=True):
+                _handle_line(tail_line)
+            if fallback_exit:
+                inferred = 0 if turn_stopped_at[0] is not None else 1
+                if inferred != 0 and not saw_error_event[0]:
+                    try:
+                        parsed_inf = parse_ndjson_summary(
+                            lpath, backend_type=backend_type, tail_chars=1500
+                        )
+                        inferred_summary = str(parsed_inf.get("summary") or "").strip()
+                    except Exception:
+                        inferred_summary = ""
+                    if inferred_summary and detect_limit_error(inferred_summary) is None:
+                        inferred = 0
+                exit_code = inferred
+            _sanitize_log_in_place(lpath)
 
             with _LOCK:
                 stopped = job_id in _STOP_REQUESTED
@@ -1094,7 +1735,7 @@ def start_job(
             current["recent_activities"] = list(recent_activities)
             current["timeout_reason"] = timeout_reason
 
-            parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=12000)
+            parsed = parse_ndjson_summary(lpath, backend_type=backend_type, tail_chars=12000)
 
             disk_stop_requested = False
             try:
@@ -1108,16 +1749,31 @@ def start_job(
             if stopped:
                 current["status"] = "stopped"
                 current["error"] = None
+                current["termination_reason"] = "stop_requested"
                 if disk_stop_requested:
                     current["stop_requested"] = True
+            elif bg_grace_exit:
+                current["status"] = "completed"
+                current["exit_code"] = 0
+                current["error"] = None
+                current["termination_reason"] = "background_wait_grace_exit"
+                bg_warn = "模型已输出最终回复，后台残留任务超 20s 已自动收口。"
+                if current.get("warning"):
+                    current["warning"] = f"{current['warning']}；{bg_warn}"
+                else:
+                    current["warning"] = bg_warn
             elif timed_out:
                 current["status"] = "timed_out"
                 if timeout_reason == "idle":
                     current["error"] = {"code": "TIMEOUT", "message": f"子代理连续 {triggered_idle_sec}s 无任何输出（疑似卡死），已自动终止回收。"}
+                    current["termination_reason"] = "idle_timeout"
                 elif timeout_reason == "max_steps":
                     current["error"] = {"code": "TIMEOUT", "message": f"子代理执行步数达到上限 {max_steps} 步（疑似陷入循环），已自动终止回收。"}
+                    current["termination_reason"] = "max_steps"
                 else:
                     current["error"] = {"code": "TIMEOUT", "message": f"任务超过总时长上限 {timeout_sec}s，已自动终止回收。"}
+                    current["termination_reason"] = "hard_timeout"
+                _backfill_job_from_log_and_worktree(current, parse_usage=True, refresh_changes=True)
             elif exit_code == 0:
                 current["status"] = "completed"
                 current["error"] = None
@@ -1134,6 +1790,7 @@ def start_job(
                             "message": f"子代理触发 Token/配额/限流限制（{hit}），建议由主控 AGY 直接接管。",
                             "fallback_to_host": True,
                         }
+                        current["termination_reason"] = "rate_limit"
 
             if wt_path and wt_path.exists():
                 try:
@@ -1145,14 +1802,27 @@ def start_job(
                     ]
                 except TurnoutError:
                     pass
-            elif mode == "ro" and repo_root and ro_pre_dirty is not None:
-                try:
-                    post_dirty = has_uncommitted_changes(repo_root)
-                    new_dirty = sorted(set(post_dirty) - set(ro_pre_dirty))
-                    if new_dirty:
-                        current["warning"] = f"只读模式下检测到工作区出现新未提交改动：{new_dirty}"
-                except TurnoutError:
-                    pass
+            if mode == "ro" and ro_pre_dirty is not None:
+                ro_check_root: Path | None = None
+                if wt_path and wt_path.exists():
+                    try:
+                        ro_check_root = detect_repo_root(run_cwd)
+                    except TurnoutError:
+                        ro_check_root = wt_path
+                elif repo_root:
+                    ro_check_root = repo_root
+                if ro_check_root is not None:
+                    try:
+                        post_dirty = has_uncommitted_changes(ro_check_root)
+                        new_dirty = sorted(set(post_dirty) - set(ro_pre_dirty))
+                        if new_dirty:
+                            ro_warn = f"只读模式下检测到工作区出现新未提交改动：{new_dirty}"
+                            if current.get("warning"):
+                                current["warning"] = f"{current.get('warning')}；{ro_warn}"
+                            else:
+                                current["warning"] = ro_warn
+                    except TurnoutError:
+                        pass
 
             current["summary"] = parsed["summary"]
             if parsed.get("session_id"):
@@ -1227,6 +1897,7 @@ def start_job(
             current["recent_activities"] = list(recent_activities)
             if exit_code is not None and current.get("exit_code") is None:
                 current["exit_code"] = exit_code
+            _backfill_job_from_log_and_worktree(current, parse_usage=True, refresh_changes=True)
             current["error"] = {
                 "code": "INTERNAL_ERROR",
                 "message": f"任务监控线程内部异常：{exc}",
@@ -1266,6 +1937,7 @@ def start_job(
                             if current.get("status") not in ("applied",):
                                 current["status"] = "stopped"
                                 current["error"] = None
+                                current["termination_reason"] = "stop_requested"
                         if latest is not None and (latest_status == "running" or premature_orphan):
                             if current.get("status") in ("completed", "applied", "stopped"):
                                 current["error"] = None
@@ -1274,35 +1946,13 @@ def start_job(
                 _cleanup_plan_files(plan)
                 with _LOCK:
                     _MONITOR_THREADS.pop(job_id, None)
+                _close_process_handle(handle)
 
     monitor_thread = threading.Thread(target=_monitor, daemon=True)
     with _LOCK:
         _MONITOR_THREADS[job_id] = monitor_thread
     monitor_thread.start()
-
-    if use_stdin_pipe and proc.stdin is not None:
-        stdin_data = (plan.stdin_text or "").encode("utf-8")
-
-        def _write_stdin() -> None:
-            assert proc.stdin is not None
-            try:
-                proc.stdin.write(stdin_data)
-                proc.stdin.flush()
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except (OSError, ValueError):
-                    pass
-
-        stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
-        stdin_thread.start()
-
-    if wait_sec > 0:
-        monitor_thread.join(timeout=wait_sec)
-
-    return _format_job_result(load_job(job_id, ddir), tail_chars=max_summary, data_dir=ddir)
+    return monitor_thread
 
 
 def _is_pid_alive(pid: int | None) -> bool:
@@ -1346,6 +1996,110 @@ def _is_pid_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def _reattach_single_job(
+    job_id: str,
+    data_dir: Path,
+    cfg: dict[str, Any] | None = None,
+) -> bool:
+    """Atomically claim a live-but-unmonitored job and start a re-attached monitor."""
+    ddir = Path(data_dir)
+    try:
+        with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                return False
+            path = _job_path(job_id, ddir)
+            try:
+                if not path.exists():
+                    return False
+                job = read_json_with_retry(path)
+            except (OSError, json.JSONDecodeError, ValueError):
+                return False
+            if not isinstance(job, dict) or job.get("status") != "running":
+                return False
+            pid = job.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                return False
+            if not _is_pid_alive(pid):
+                return False
+            raw_mon = job.get("monitor_pid")
+            if (
+                isinstance(raw_mon, int)
+                and not isinstance(raw_mon, bool)
+                and raw_mon > 0
+                and raw_mon != os.getpid()
+                and _is_pid_alive(raw_mon)
+            ):
+                return False
+            with _LOCK:
+                existing_thread = _MONITOR_THREADS.get(job_id)
+            if existing_thread is not None and existing_thread.is_alive():
+                return False
+            if cfg is None:
+                cfg, _, _ = load_config(ddir)
+            job["monitor_pid"] = os.getpid()
+            save_job(job, ddir)
+            adapter = get_adapter(str(job.get("backend_type") or job.get("backend") or ""))
+            _start_monitor_thread(
+                job_id,
+                None,
+                int(pid),
+                adapter,
+                cfg,
+                ddir,
+                plan=None,
+                reattached=True,
+            )
+            return True
+    except (OSError, TurnoutError):
+        return False
+
+
+def reattach_live_jobs(data_dir: Path | None = None) -> list[str]:
+    """Scan running jobs and re-attach monitors for detached children whose monitor died."""
+    ddir = data_dir or get_data_dir()
+    jdir = jobs_dir(ddir)
+    if not jdir.exists():
+        return []
+    try:
+        cfg, _, _ = load_config(ddir)
+    except Exception:
+        cfg = {}
+    reattached: list[str] = []
+    for p in sorted(jdir.glob("job_*.json")):
+        try:
+            job = read_json_with_retry(p)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(job, dict) or job.get("status") != "running":
+            continue
+        jid = str(job.get("job_id") or p.stem)
+        try:
+            validate_job_id(jid)
+        except TurnoutError:
+            continue
+        with _LOCK:
+            mon = _MONITOR_THREADS.get(jid)
+        if mon is not None and mon.is_alive():
+            continue
+        raw_pid = job.get("pid")
+        if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+            continue
+        if not _is_pid_alive(raw_pid):
+            continue
+        raw_mon = job.get("monitor_pid")
+        if (
+            isinstance(raw_mon, int)
+            and not isinstance(raw_mon, bool)
+            and raw_mon > 0
+            and raw_mon != os.getpid()
+            and _is_pid_alive(raw_mon)
+        ):
+            continue
+        if _reattach_single_job(jid, ddir, cfg=cfg):
+            reattached.append(jid)
+    return reattached
 
 
 def _resolve_await_timeout(
@@ -1402,15 +2156,26 @@ def _try_reconcile_orphaned_job(
         dead_since.pop(jid, None)
         return job
 
-    if _is_pid_alive(raw_pid):
-        dead_since.pop(jid, None)
-        return job
-
     raw_mon_pid = job.get("monitor_pid")
     has_mon_pid = isinstance(raw_mon_pid, int) and not isinstance(raw_mon_pid, bool) and raw_mon_pid > 0
     mon_alive = False
     if has_mon_pid:
         mon_alive = _is_pid_alive(raw_mon_pid)
+
+    if _is_pid_alive(raw_pid):
+        dead_since.pop(jid, None)
+        if not mon_alive and _CAN_REATTACH:
+            try:
+                if _reattach_single_job(jid, data_dir or get_data_dir()):
+                    try:
+                        return load_job(jid, data_dir)
+                    except TurnoutError:
+                        return job
+            except Exception:
+                pass
+        return job
+
+    if has_mon_pid:
         required_grace = max(orphan_grace_sec, 120.0) if mon_alive else min(orphan_grace_sec, 0.5)
     else:
         required_grace = orphan_grace_sec
@@ -1468,6 +2233,11 @@ def _try_reconcile_orphaned_job(
             "code": "ORPHANED_JOB",
             "message": f"监控连接已中断且子进程（PID {raw_pid}）已退出，任务已自动标记为失联失败。",
         }
+        latest["termination_reason"] = "monitor_restart"
+        _backfill_job_from_log_and_worktree(latest, parse_usage=True, refresh_changes=True)
+        wt_raw = latest.get("worktree_path")
+        wt_exists = bool(wt_raw and Path(str(wt_raw)).exists())
+        latest["has_recoverable_changes"] = bool(latest.get("changed_files") and wt_exists)
         if not latest.get("summary") and latest.get("log_path"):
             try:
                 tail = read_log_tail(Path(str(latest["log_path"])), tail_chars=tail_chars)
@@ -1555,7 +2325,7 @@ def get_job_status(
     data_dir: Path | None = None,
     include_details: bool = False,
 ) -> dict[str, Any]:
-    safe_tail = max(100, min(int(tail_chars), 12000 if include_details else 4000))
+    safe_tail = max(100, min(int(tail_chars), 12000 if include_details else 8000))
     job = load_job(job_id, data_dir)
     return _format_job_result(job, tail_chars=safe_tail, data_dir=data_dir, include_details=include_details)
 
@@ -1612,6 +2382,8 @@ def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
             latest["finished_at"] = finished
             latest["duration_ms"] = max(0, int((finished - created) * 1000))
             latest["error"] = None
+            latest["termination_reason"] = "stop_requested"
+            _backfill_job_from_log_and_worktree(latest, parse_usage=True, refresh_changes=True)
             save_job(latest, ddir)
 
     if mon_alive and monitor_pid != os.getpid():
@@ -1641,6 +2413,8 @@ def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
                         latest["finished_at"] = finished
                         latest["duration_ms"] = max(0, int((finished - created) * 1000))
                         latest["error"] = None
+                        latest["termination_reason"] = "stop_requested"
+                        _backfill_job_from_log_and_worktree(latest, parse_usage=True, refresh_changes=True)
                         save_job(latest, ddir)
     return get_job_status(job_id, data_dir=ddir)
 
@@ -1658,20 +2432,47 @@ def diff_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     return generate_diff(Path(wt), **diff_kwargs)
 
 
+def _is_orphan_recoverable(job: dict[str, Any]) -> bool:
+    if job.get("status") != "failed":
+        return False
+    err = job.get("error")
+    if not isinstance(err, dict) or err.get("code") != "ORPHANED_JOB":
+        return False
+    if job.get("has_recoverable_changes"):
+        return True
+    wt_raw = job.get("worktree_path")
+    wt_exists = bool(wt_raw and Path(str(wt_raw)).exists())
+    return bool(wt_exists and job.get("changed_files"))
+
+
 def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     cfg, _, _ = load_config(ddir)
     job = load_job(job_id, ddir)
-    if job["status"] not in ("completed", "reverted", "timed_out", "stopped"):
-        raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
-    if job["status"] in ("timed_out", "stopped") and not bool(job.get("changed_files")):
-        raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+
+    def _validate_apply_state(candidate: dict[str, Any]) -> None:
+        status = candidate.get("status")
+        if status in ("completed", "reverted", "timed_out", "stopped"):
+            if status in ("timed_out", "stopped") and not bool(candidate.get("changed_files")):
+                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {status}，不允许合入。")
+            return
+        if force and _is_orphan_recoverable(candidate):
+            return
+        if status == "failed" and isinstance(candidate.get("error"), dict) and candidate["error"].get("code") == "ORPHANED_JOB":
+            raise TurnoutError(
+                "INVALID_STATE",
+                f"任务 {job_id} 为失联失败（ORPHANED_JOB），仅支持 force=true 且存在可恢复改动时恢复合入。",
+            )
+        raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {status}，不允许合入。")
+
+    _validate_apply_state(job)
     if not job.get("worktree_path") or not job.get("repo_root"):
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
     if not Path(str(job["worktree_path"])).exists():
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 关联的隔离工作树已不存在，无法重新应用。")
     repo_root = Path(str(job["repo_root"]))
     max_snap = int(cfg.get("limits", {}).get("max_snapshot_file_bytes", 10485760))
+    orphan_recover = bool(force and _is_orphan_recoverable(job))
     with require_file_lock(
         repo_lock_path(ddir, repo_root),
         timeout_sec=30.0,
@@ -1680,10 +2481,8 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
             if not acquired:
                 raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{job_id}")
             job = load_job(job_id, ddir)
-            if job["status"] not in ("completed", "reverted", "timed_out", "stopped"):
-                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
-            if job["status"] in ("timed_out", "stopped") and not bool(job.get("changed_files")):
-                raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
+            _validate_apply_state(job)
+            orphan_recover = bool(force and _is_orphan_recoverable(job))
             if not job.get("worktree_path") or not job.get("repo_root"):
                 raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
             if not Path(str(job["worktree_path"])).exists():
@@ -1693,7 +2492,7 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
                 repo_root=Path(job["repo_root"]),
                 worktree_path=Path(job["worktree_path"]),
                 base_commit=str(job.get("base_commit") or ""),
-                force=force,
+                force=bool(force or orphan_recover),
                 max_file_bytes=max_snap,
                 data_dir=ddir,
             )
@@ -1701,8 +2500,13 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
             job["applied_at"] = time.time()
             job["snapshot_path"] = res.get("snapshot_path")
             job["error"] = None
+            job["has_recoverable_changes"] = False
             save_job(job, ddir)
-    return {"job_id": job_id, "status": "applied", **res}
+    result: dict[str, Any] = {"job_id": job_id, "status": "applied", **res}
+    if orphan_recover:
+        result["recovered_from_orphan"] = True
+        result["message"] = "ORPHANED_JOB 失联任务已成功恢复并合入改动。"
+    return result
 
 
 def undo_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> dict[str, Any]:
@@ -1766,9 +2570,16 @@ def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
                 raise TurnoutError("INVALID_STATE", "运行中的任务请先执行 stop。")
             if cur["status"] == "applied":
                 raise TurnoutError("INVALID_STATE", "已合入的任务请先执行 undo 撤回后再丢弃。")
+            if _usage_is_empty_or_zero(cur.get("usage")) and cur.get("log_path"):
+                try:
+                    log_file = Path(str(cur["log_path"]))
+                except (TypeError, ValueError):
+                    log_file = None
+                if log_file is not None and log_file.exists():
+                    _backfill_job_from_log_and_worktree(cur, parse_usage=True, refresh_changes=False)
             wt_now = cur.get("worktree_path")
             rr_now = cur.get("repo_root")
-            if wt_now:
+            if wt_now and not cur.get("worktree_handed_off_to"):
                 remove_worktree(
                     Path(rr_now) if rr_now else Path(wt_now).parent,
                     Path(wt_now),
@@ -1797,8 +2608,10 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
     now = time.time()
     removed_logs = 0
     removed_snaps = 0
+    removed_ro_worktrees = 0
+    all_jobs = list_jobs(limit=500, data_dir=data_dir)
 
-    for item in list_jobs(limit=500, data_dir=data_dir):
+    for item in all_jobs:
         age_days = (now - float(item.get("finished_at") or item.get("created_at") or now)) / 86400.0
         if item.get("status") in ("completed", "failed", "stopped", "timed_out", "discarded", "reverted"):
             if age_days > log_days and not item.get("worktree_path"):
@@ -1806,6 +2619,40 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
                 if lp.exists():
                     lp.unlink(missing_ok=True)
                     removed_logs += 1
+
+    for item in all_jobs:
+        if item.get("mode") != "ro":
+            continue
+        if item.get("status") not in ("completed", "failed", "timed_out", "stopped", "discarded"):
+            continue
+        if not item.get("worktree_path") or item.get("worktree_handed_off_to"):
+            continue
+        try:
+            ts_raw = item.get("finished_at") or item.get("created_at")
+            ts_val = float(ts_raw) if ts_raw is not None else now
+        except (TypeError, ValueError):
+            ts_val = now
+        if (now - ts_val) <= RO_WORKTREE_TTL_SEC:
+            continue
+        try:
+            job = load_job(str(item["job_id"]), data_dir)
+        except TurnoutError:
+            continue
+        if job.get("worktree_handed_off_to") or not job.get("worktree_path"):
+            continue
+        wt_now = Path(str(job["worktree_path"]))
+        rr_now = job.get("repo_root")
+        try:
+            remove_worktree(
+                Path(str(rr_now)) if rr_now else wt_now.parent,
+                wt_now,
+                data_dir=data_dir,
+            )
+        except (OSError, TurnoutError):
+            continue
+        job["worktree_path"] = None
+        save_job(job, data_dir)
+        removed_ro_worktrees += 1
 
     sroot = snapshots_dir(data_dir)
     if sroot.exists():
@@ -1819,4 +2666,8 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
                 shutil.rmtree(sdir, ignore_errors=True)
                 removed_snaps += 1
 
-    return {"removed_logs": removed_logs, "removed_snapshots": removed_snaps}
+    return {
+        "removed_logs": removed_logs,
+        "removed_snapshots": removed_snaps,
+        "removed_ro_worktrees": removed_ro_worktrees,
+    }

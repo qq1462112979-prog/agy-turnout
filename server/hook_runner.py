@@ -952,7 +952,10 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
                     "reason": (
                         f"[Turnout Gate] dispatch=auto, delegation={level}: native research subagent is blocked "
                         "while Turnout ro backend is ready. Delegate via "
-                        "turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...) instead."
+                        "turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...) instead. "
+                        "Do NOT bypass via shell Get-Content/Select-String/cat on repo source files; "
+                        "batch into one turnout_run(mode='ro', task_type='explore', ...) "
+                        "(reuse session_id for follow-ups)."
                     ),
                 }
             return {"decision": "allow"}
@@ -996,7 +999,10 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
                         "reason": (
                             f"[Turnout Gate] dispatch=auto, delegation={level}: single native read exceeds the "
                             f"{cap}-line cap. Read a targeted slice (StartLine/EndLine <= {cap} lines) or delegate "
-                            "via turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...)."
+                            "via turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...). "
+                            "Do NOT bypass via shell Get-Content/Select-String/cat on repo source files; "
+                            "batch into one turnout_run(mode='ro', task_type='explore', ...) "
+                            "(reuse session_id for follow-ups)."
                         ),
                     }
             if conv_id:
@@ -1022,8 +1028,11 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
                             "decision": "deny",
                             "reason": (
                                 f"[Turnout Gate] dispatch=auto, delegation={level}: native read budget reached "
-                                f"({len(reads)}/{max_read_files} files this turn). Offload remaining exploration via "
-                                "turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...) instead."
+                                f"({len(reads)}/{max_read_files} files this user turn). Offload remaining exploration via "
+                                "turnout_run(mode='ro', task_type='explore', cwd=..., prompt=...) instead. "
+                                "Do NOT bypass via shell Get-Content/Select-String/cat on repo source files; "
+                                "batch into one turnout_run(mode='ro', task_type='explore', ...) "
+                                "(reuse session_id for follow-ups)."
                             ),
                         }
                     reads.append(path_key)
@@ -1053,9 +1062,10 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
                             "decision": "deny",
                             "reason": (
                                 f"[Turnout Gate] dispatch=auto, delegation={level}: native edit/write of "
-                                f"{est_lines} line(s) exceeds per-turn budget "
-                                f"({edits + est_lines}/{max_edit_lines} lines). Delegate via "
-                                "turnout_run(mode='rw', task_type='edit', files=[...], prompt=...) instead."
+                                f"{est_lines} line(s) exceeds per-user-turn budget "
+                                f"({edits + est_lines}/{max_edit_lines} lines). Split into a scoped "
+                                "turnout_run(mode='rw', task_type='edit', files=[...], prompt=...) with exact line "
+                                "ranges (<=10 steps) instead."
                             ),
                         }
                     entry["turn_edit_lines"] = edits + est_lines

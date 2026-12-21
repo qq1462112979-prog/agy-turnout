@@ -371,6 +371,25 @@ class TestJobs(unittest.TestCase):
             self.assertEqual(calls, ["alpha"])
             self.assertEqual(r_default["backend"], "alpha")
 
+    def test_summary_defaults_and_status_tail_chars_upper_bound(self) -> None:
+        self.assertEqual(config.DEFAULT_CONFIG["limits"]["max_summary_chars"], 4000)
+        self.assertIn("Return <= 2500 chars", config.TASK_TYPE_OUTPUT_PROTOCOLS["explore"])
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            jobs.save_job(
+                {
+                    "job_id": "job_summary_defaults",
+                    "status": "completed",
+                    "summary": "S" * 10000,
+                    "log_path": str(data / "job_summary_defaults.log"),
+                    "changed_files": [],
+                },
+                data_dir=data,
+            )
+            status = jobs.get_job_status("job_summary_defaults", tail_chars=8000, data_dir=data)
+            self.assertLessEqual(len(status["summary"]), 8000)
+            self.assertGreater(len(status["summary"]), 4000)
+
     def test_completed_job_tps_and_ui_vs_llm_summary_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "data"

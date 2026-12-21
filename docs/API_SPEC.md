@@ -103,16 +103,17 @@
 | `backend` | string | 否 | `"auto"` | `"auto"`、`"opencode"` 或 `"dsh"`（或已配置别名）。 |
 | `tier` | `"cheap" \| "strong"` | 否 | `"cheap"` | 抽象档位，映射为后端具体模型。 |
 | `mode` | `"ro" \| "rw"` | 否 | `"ro"` | 默认只读；写入需显式传入 `"rw"`。 |
-| `use_worktree` | boolean | 否 | `true`（仅 `rw` 时生效） | `mode="rw"` 时默认开启隔离 Git Worktree（`limits.worktree_base="workspace"` 时基于主工作区临时隐式提交，多波次自动可见未提交改动）。 |
+| `use_worktree` | boolean | 否 | `true`（`rw`）/ `false`（`ro`） | 默认仅 `mode="rw"` 开启隔离 Git Worktree（`limits.worktree_base="workspace"` 时基于主工作区临时隐式提交，多波次自动可见未提交改动）；`mode="ro"` 显式传 `use_worktree=true` 时创建/保留隔离 Worktree，供后续同 `session_id` 的 `rw` 任务同目录升级复用（`RO -> RO -> RW`）。 |
 | `session_id` | string \| null | 否 | `null` | 多轮续接的外部 CLI 会话 ID。 |
 | `conversation_id` | string \| null | 否 | `null` | 宿主对话 ID（缺省时由 `PreToolUse` Hook 自动 `overwrite` 注入或提取 MCP `params._meta.conversationId`；续接会话自动继承）。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..300`；并行批量派发建议 `0` 并配合 `turnoutctl await` 后台自动唤醒）。 |
 
 - **超时策略（用户所有）**：`turnout_run` **不接受 `timeout_sec` 参数**；执行超时完全由用户在 Settings / `config.json` 中配置的 `limits.default_timeout_sec`（`0` = 关闭总时长硬杀/不限，或 `30–3600` 秒）与 `limits.idle_timeout_sec`（静默卡死看门狗）决定。
-- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`has_full_prompt`、`current_activity`、`recent_activities`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`（结算时附 `output_tps = (output_tokens + reasoning_tokens) / (duration_ms / 1000)`）、`changed_files`、`summary`（运行中为空、完成后按边界保留头尾截断）、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`；选中任务详情（`include_details=True`）额外返回 `prompt`、`assembled_prompt`、`prompt_files`、`prompt_context`、`prompt_verify`。
-- **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`usage`（含 `tps`）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`；出现 `failed`/`timed_out`/`stopped`/`warning` 时附 `report_required:` 提示强制要求向用户说明成因与处置）。
+- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`has_full_prompt`、`current_activity`、`recent_activities`、`conversation_id`、`repo_root`、`worktree_path`、`reused_worktree_from`（可选，复用既有 Worktree 的原 `job_id`）、`worktree_handed_off_to`（可选，当前 Worktree 已移交的同 `session_id` 新 `job_id`）、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`（结算时附 `output_tps = (output_tokens + reasoning_tokens) / (duration_ms / 1000)`）、`cache_hit_rate`（可选 `float | None`，缓存命中率 = `cache_read / (input + cache_read)`）、`has_recoverable_changes`（可选 `bool`）、`termination_reason`（可选 `str | None`，如 `background_wait_grace_exit` / `monitor_restart` / `idle_timeout` / `hard_timeout` / `max_steps` / `stop_requested` / `rate_limit`）、`changed_files`、`summary`（运行中为空、完成后按边界保留头尾截断）、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`；选中任务详情（`include_details=True`）额外返回 `prompt`、`assembled_prompt`、`prompt_files`、`prompt_context`、`prompt_verify`。
+- **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`usage`（含 `tps` 与 `cache_hit`）、`summary`（<= 4000 字符，默认由 `limits.max_summary_chars` 控制）与必要提示（CLI 下含 `ctl_hint`；若存在 `termination_reason` 或 `has_recoverable_changes` 一并回传；出现 `failed`/`timed_out`/`stopped`/`warning` 时附 `report_required:` 提示强制要求向用户说明成因与处置）。
 - **会话续接与嵌套防护（v1.1）**：
   - 传入 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
+  - **同 Worktree `RO -> RW` 升级复用**：原 `ro` 任务以 `use_worktree=true` 保留隔离 Worktree 后，后续同 `session_id` 的 `rw`（含 `RO -> RO -> RW` 链）自动复用同一 Worktree 目录并记录 `reused_worktree_from`，原任务写 `worktree_handed_off_to` 表示归属移交；复用的原会话非 Worktree / Worktree 缺失 / 正被并发占用 / 跨目录复用时 fail-fast 返回 `INVALID_STATE`。`cleanup_expired` 自动清理 24h 过期的孤立 `RO` Worktree。
   - 子进程环境自动注入递增的 `AGY_TURNOUT_DEPTH`；当当前深度达到 `limits.max_recursion_depth`（默认 `1`）时，拒绝执行并返回 `RECURSION_LIMIT`。
 - **UI 挂载规则（已验证，ADR-10）**：
   - `ui.resourceUri`（`ui://agy-turnout/panel.html`）声明在工具定义级（`tools/list` metadata），`turnout_status` 启用 `com.google.antigravity/ui.entrypoints`（右侧栏 `aux_pane` + `hideFloatingComposer: true`，以及左侧常驻导航栏 `global` 入口）。
@@ -121,9 +122,9 @@
 
 ### 3.3 `turnout_status`
 查询单个或批量任务最新状态与截断摘要，可选阻塞等待。
-- **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空且未传 `job_ids` 时返回面板总览状态）、`job_ids`（可选，string[] 批量查询）、`wait_sec`（可选，`0..300`，默认 `0`；`>0` 时该请求被提交至 MCP 线程池执行 `await_jobs` 阻塞等待，不阻塞 stdio 读循环）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `1500`，上限 `4000`）。
+- **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空且未传 `job_ids` 时返回面板总览状态）、`job_ids`（可选，string[] 批量查询）、`wait_sec`（可选，`0..300`，默认 `0`；`>0` 时该请求被提交至 MCP 线程池执行 `await_jobs` 阻塞等待，不阻塞 stdio 读循环）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `4000`，上限 `8000`）。
 - **并发派发与生命周期 Hook（v1.3–v1.4）**：MCP stdio 读循环在收到带 `id` 的 `tools/call` 时，仅将 `_ASYNC_TOOL_NAMES`（`turnout_run`、`turnout_ui_models`）以及 `wait_sec>0` 的 `turnout_status` 提交至 `ThreadPoolExecutor(max_workers=16, thread_name_prefix="turnout-mcp")` 并发执行，响应写出统一经 `_STDOUT_LOCK` 串行化；其余工具（含 `wait_sec<=0` 的 `turnout_status`、面板状态/配置写入工具、`initialize`/`tools/list` 等）仍在 stdin 读线程线性执行。插件根目录 `hooks.json`（由 `server/hook_runner.py` 驱动）提供 `PreInvocation` 变更去重态注入（替代每轮手动 `turnout_list`）与 `PreToolUse` `dispatch=manual` 人工确认门禁及 `conversation_id` 自动补全。
-- **输出**：字段分层与 `turnout_run` 一致（批量查询时 `structuredContent` 返回 `{jobs, all_done, any_done, timed_out}`）。
+- **输出**：字段分层与 `turnout_run` 一致（含可选字段 `cache_hit_rate` / `has_recoverable_changes` / `termination_reason`；批量查询时 `structuredContent` 返回 `{jobs, all_done, any_done, timed_out}`）。
 
 ---
 
@@ -156,7 +157,7 @@ turnoutctl await [<job_id...> | --active] [--conv <id>] [--any] [--brief] [--tim
 turnoutctl watch <job_id>                # 实时跟踪任务日志（Ctrl+C 不杀后台任务）
 turnoutctl diff <job_id> [--json]        # 查看隔离副本相对主项目的完整改动差异
 turnoutctl stop <job_id>                 # 立即终止运行中的任务进程组
-turnoutctl apply <job_id> [--force]      # 前置冲突检查 + 拍快照 + 合入主工作区
+turnoutctl apply <job_id> [--force]      # 前置冲突检查 + 拍快照 + 合入主工作区（--force 仅额外允许 ORPHANED_JOB 可恢复改动任务恢复合入）
 turnoutctl undo <job_id> [--force]       # 基于快照无损撤回（校验人工改动冲突）
 turnoutctl discard <job_id>              # 丢弃临时副本目录（不碰主工作区）
 turnoutctl mode <auto|manual>            # 切换派活模式
@@ -174,9 +175,11 @@ turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [
 turnoutctl config set-secret <KEY>       # 交互式写入 ${PLUGIN_DATA}/.env（不回显）
 turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
+turnoutctl guard-refresh [--json]        # 刷新前守卫：扫描全部对话运行中任务；无活跃任务输出 SAFE_TO_REFRESH 并退出 0，存在则列出详情并提示等待后执行 RefreshMcpServers、退出 2
 turnoutctl doctor                        # 环境自检（Python、Git、配置、双后端探测、Token 预算）
 ```
 
+- **`apply_job` / `turnoutctl apply --force` 恢复合入**：仅当 `force=True` 且任务 `status=="failed"`、`error.code=="ORPHANED_JOB"` 且存在可恢复改动（`has_recoverable_changes` 为真，或 Worktree 存在且 `changed_files` 非空）时允许恢复应用；仍保留路径安全校验与 `max_snapshot_file_bytes` 文件大小护栏。
 - **`turnoutctl await` 退出码**：`0` 无等待超时且全部任务到达终态均为 `completed`/`applied`（或 `--any`/未全部终结时提前返回且未超时）；`1` 全部任务到达终态且任一为 `failed`/`timed_out`/`stopped`/`discarded`/`reverted` 等非成功终态；`124` 等待超时（仍有任务未结束）。
 - **`turnoutctl watch` 退出码**：`0` 任务以 `completed`/`applied` 结束，或用户 `Ctrl+C` 主动退出跟踪（不影响后台任务）；`1` 任务以 `failed`/`timed_out`/`stopped` 等其他终态结束。
 - **通用错误退出码**：`INVALID_ARGUMENT`、`LOCK_TIMEOUT` 等 `TurnoutError` 以 JSON 输出到 stderr 并返回 `1`；argparse 参数错误返回 `2`。
@@ -202,9 +205,9 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
   },
   "priority": [],
   "limits": {
-    "max_summary_chars": 1500,
-    "idle_timeout_sec": 90,
-    "default_timeout_sec": 300,
+    "max_summary_chars": 4000,
+    "idle_timeout_sec": 300,
+    "default_timeout_sec": 0,
     "max_steps": 0,
     "headless_preamble": true,
     "worktree_base": "workspace",
@@ -241,6 +244,12 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
   }
 }
 ```
+
+**默认配置与跨字段校验**：`priority` 默认 `[]`；`limits.max_summary_chars` 默认 `4000`、`limits.idle_timeout_sec` 默认 `300`、`limits.default_timeout_sec` 默认 `0`（关闭总时长硬上限）、`limits.max_steps` 默认 `0`。当 `default_timeout_sec > 0` 且 `idle_timeout_sec > default_timeout_sec`（静默看门狗阈值超过总时长硬上限）时，配置校验报错 `CONFIG_INVALID`。
+
+**MCP 生命周期日志**：`${PLUGIN_DATA}/logs/mcp_lifecycle.log` 为 MCP 服务生命周期黑匣子日志，记录启动（`start`）、正常退出（`exit`）、`atexit` 与未捕获异常（`uncaught_exception`）等事件（脱敏且不含环境变量/密钥）；文件超过 512KB 时自动截断保留尾部最新内容。
+
+**子进程日志直写与 MCP 重启接管**：外部 Worker 的 `stdout`/`stderr` 直写 `${PLUGIN_DATA}/logs/<job_id>.log`（`"ab"` 追加、父进程启动后关闭句柄），Windows 以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 启动（不使用 `CREATE_BREAKAWAY_FROM_JOB`）；监控端改为文件尾随，MCP 启动时调用 `reattach_live_jobs()` 接管存活 Worker 并继续更新任务状态（Windows 经 `ctypes` `GetExitCodeProcess` 取精确退出码），因此 MCP 服务重启不会中止/误标运行中任务为 `ORPHANED_JOB`；`turnoutctl` CLI 设 `_CAN_REATTACH=False`，仅观测不劫持 `monitor_pid`。
 
 **后端优先级（`priority`）**：默认留空 `[]`，`load_config` 在运行期按 `server/adapters/` 已注册适配器顺序与已配置 `backends` 键顺序动态推导；用户显式配置的非空 `priority` 列表始终原样优先。核心层不硬编码任何具体后端名称。
 
@@ -288,6 +297,7 @@ running --(stop)--> stopped --(discard)--> discarded
   - `created`：`post_sha256`（撤回时校验后精确删除）
 - **冲突保护**：
   - `apply` 前：主工作区目标文件相对 Worktree 基准 commit 已存在未提交修改 -> 默认返回 `APPLY_CONFLICT`（除非 `--force`）。
+  - 失联任务恢复合入：`apply_job` / `apply --force` 仅当 `force=True`、`status=="failed"`、`error.code=="ORPHANED_JOB"` 且存在可恢复改动时允许恢复应用（仍保留路径安全与 `max_snapshot_file_bytes` 护栏）；成功后清除 `has_recoverable_changes` 并返回 `recovered_from_orphan=true`。
   - `undo` 前：主工作区目标文件当前原始字节 SHA-256 不等于 `post_sha256`（或 `created` 文件被后续修改）-> 默认返回 `UNDO_CONFLICT`（除非 `--force`）。
 - **原子性**：`manifest.json` 使用临时文件 + `os.replace` 写入；`apply`/`undo` 通过 `server/file_lock.py` 的仓库级锁（`repo_lock_path` / 任务锁）跨进程串行化；`apply` 中途异常尝试按已落盘备份回滚，若回滚未完全成功则抛出 `APPLY_ROLLBACK_FAILED` 并保留临时快照目录供人工抢救；`undo` 校验备份 `pre_sha256` 不符时抛出 `SNAPSHOT_CORRUPT`，删除 `created` 文件后递归清理变空的父目录（严格限定在 `repo_root` 内，永不删除仓库根或非空目录）。
 - **待细化边界**：超出 `max_snapshot_file_bytes` 的大文件或二进制文件拒绝自动快照并告警；`.gitignore` 忽略文件如何提示；多任务先后 `apply` 同一文件时的回滚顺序提示。
@@ -299,14 +309,14 @@ running --(stop)--> stopped --(discard)--> discarded
 | 错误码 | 说明 |
 | :--- | :--- |
 | `CONFIG_MISSING` | `${PLUGIN_DATA}/config.json` 尚未初始化（缺省时自动回落默认配置）。 |
-| `CONFIG_INVALID` | `config.json` 存在但无法解析、顶层非对象或结构非法。 |
+| `CONFIG_INVALID` | `config.json` 存在但无法解析、顶层非对象或结构非法（含 `limits.default_timeout_sec` 非法值，以及 `default_timeout_sec > 0` 且 `idle_timeout_sec > default_timeout_sec` 的跨字段冲突）。 |
 | `INVALID_ARGUMENT` | 工具/CLI 参数非法（如未知工具、缺必填参数、类型错误、越界数值、不支持的模式/路由/限额/`task_type`/`secret_action`、非法路径/`session_id`/凭据键名等）。 |
 | `INTERNAL_ERROR` | 服务端未捕获内部异常或 App UI 资源缺失。 |
 | `NO_BACKEND_AVAILABLE` | 无已启用且本机可用的后端 CLI。 |
 | `INVALID_CWD` | `cwd` 为空、非绝对路径、不存在或不是目录。 |
 | `WORKTREE_ERROR` | 目标非 Git 仓库、无初始提交或 Worktree 创建失败。 |
 | `JOB_NOT_FOUND` | 指定的 `job_id` 不存在。 |
-| `INVALID_STATE` | 当前任务状态不允许执行该操作（如对 `ro` 任务执行 `apply`）。 |
+| `INVALID_STATE` | 当前任务状态不允许执行该操作（如对 `ro` 任务执行 `apply`），或 `session_id` 复用 `ro → rw` 时原任务非 Worktree / Worktree 缺失 / 正被占用 / 跨目录。 |
 | `SUBAGENT_LIMIT_REACHED` | 子代理触发 Token/配额/限流限制（含 `fallback_to_host: true`），应由主控 AGY 直接接管。 |
 | `APPLY_CONFLICT` | 合入目标文件在主工作区存在未提交冲突改动。 |
 | `UNDO_CONFLICT` | 合入后文件已被人工修改，默认阻止覆盖式撤回。 |
@@ -341,8 +351,9 @@ OptionSpec(key, label, kind, default="", choices=(), placeholder="", hint="")
 # kind: "boolean" | "select" | "combobox" | "text"
 CommandPlan(backend, backend_type, model, argv, resolved_command, stdin_text=None, cleanup_files=())
 ParsedOutput(summary, session_id=None, usage=None)
-StreamSignal(is_step_end=False, in_llm_step=None, activity=None, event_kind=None, event_detail=None)
+StreamSignal(is_step_end=False, in_llm_step=None, turn_stopped=False, awaiting_background=False, activity=None, event_kind=None, event_detail=None)
 # in_llm_step: True=进入推理期, False=离开推理期, None=中性行保持原相位; activity/event_* 用于运行中实时进度展示
+# turn_stopped / awaiting_background: 可选 bool（默认 False），分别表示模型本轮已结束、正在等待后台任务，用于看门狗相位放宽与交接宽限退出
 ```
 
 - **`BackendAdapter` 类属性**：`adapter_type`、`display_name`、`default_command`、`secret_keys: tuple[SecretSpec, ...]`、`option_specs: tuple[OptionSpec, ...]`。

@@ -12,6 +12,16 @@ from typing import Any
 from server.config import TurnoutError, get_data_dir, validate_job_id, worktrees_dir
 
 
+def is_ignored_worktree_path(rel_path: str) -> bool:
+    """Return True for Windows literal %SystemDrive% pollution paths (never expandable in child env)."""
+    if not isinstance(rel_path, str):
+        return False
+    normalized = rel_path.replace("\\", "/").strip().lower()
+    if not normalized:
+        return False
+    return normalized == "%systemdrive%" or normalized.startswith("%systemdrive%/")
+
+
 class WorktreeCreateResult(dict):
     """Mapping-style create_worktree result that remains unpackable as a 3-tuple.
 
@@ -421,8 +431,14 @@ def get_changed_files(
             text=False,
         )
         if proc.returncode == 0:
-            entries = _parse_name_status_z(proc.stdout)
+            entries = {
+                rel: op
+                for rel, op in _parse_name_status_z(proc.stdout).items()
+                if not is_ignored_worktree_path(rel)
+            }
             for rel in _list_untracked(worktree_path):
+                if is_ignored_worktree_path(rel):
+                    continue
                 if rel not in entries:
                     entries[rel] = "created"
                 elif entries[rel] == "deleted":
@@ -438,6 +454,8 @@ def get_changed_files(
     parsed = _parse_porcelain_z(proc.stdout)
     entries = {}
     for rel, code in parsed.items():
+        if is_ignored_worktree_path(rel):
+            continue
         if code == "??" or ("A" in code and "D" not in code):
             op = "created"
         elif "D" in code:
@@ -455,10 +473,14 @@ def has_uncommitted_changes(repo_root: Path) -> list[str]:
         check=True,
         text=False,
     )
-    return sorted(_parse_porcelain_z(proc.stdout).keys())
+    return sorted(
+        rel for rel in _parse_porcelain_z(proc.stdout).keys() if not is_ignored_worktree_path(rel)
+    )
 
 
 def is_file_dirty_in_repo(repo_root: Path, relpath: str) -> bool:
+    if is_ignored_worktree_path(relpath):
+        return False
     proc = _run_git(
         repo_root,
         ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--", relpath],

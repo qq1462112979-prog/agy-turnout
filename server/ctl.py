@@ -99,7 +99,11 @@ def _cmd_list(args: argparse.Namespace) -> int:
             flags.append("discard")
         hint = f" [{','.join(flags)}]" if flags else ""
         conv = f"  conv=#{str(j['conversation_id'])[:8]}" if j.get("conversation_id") else ""
-        print(f"{j['job_id']}  {j['status']:<10}  {j.get('backend', '-'):<8}  {j.get('mode', '-')}{hint}{conv}")
+        recoverable = "  recoverable=true" if j.get("has_recoverable_changes") else ""
+        print(
+            f"{j['job_id']}  {j['status']:<10}  {j.get('backend', '-'):<8}  "
+            f"{j.get('mode', '-')}{hint}{conv}{recoverable}"
+        )
     return 0
 
 
@@ -172,6 +176,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
             and not j.get("warning")
             and not j.get("partial_changes")
         )
+        recoverable_suffix = " recoverable=true" if j.get("has_recoverable_changes") else ""
         if brief and healthy:
             duration_ms = j.get("duration_ms") or 0
             try:
@@ -181,7 +186,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
             line = (
                 f"job={j.get('job_id')} status={status} backend={j.get('backend')} "
                 f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
-                f"changed={len(changed)} dur={dur_s:.1f}s"
+                f"changed={len(changed)} dur={dur_s:.1f}s{recoverable_suffix}"
             )
             print(line)
             if changed:
@@ -190,7 +195,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
         print(
             f"job={j.get('job_id')} status={j.get('status')} backend={j.get('backend')} "
             f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
-            f"changed={len(changed)} duration_ms={j.get('duration_ms')}"
+            f"changed={len(changed)} duration_ms={j.get('duration_ms')}{recoverable_suffix}"
         )
         if changed:
             print(f"changed_files: {', '.join(str(x) for x in changed)}")
@@ -220,6 +225,37 @@ def _cmd_await(args: argparse.Namespace) -> int:
     if timed_out:
         print("[AWAIT TIMEOUT] 部分任务仍在运行中。")
     return exit_code
+
+
+def _cmd_guard_refresh(args: argparse.Namespace) -> int:
+    jobs = list_jobs(limit=1_000_000)
+    active_jobs = [
+        {
+            "job_id": j.get("job_id"),
+            "backend": j.get("backend"),
+            "pid": j.get("pid"),
+            "conversation_id": j.get("conversation_id"),
+        }
+        for j in jobs
+        if j.get("status") == "running"
+    ]
+    safe = not active_jobs
+    if args.json:
+        _print_json({"safe": safe, "active_count": len(active_jobs), "active_jobs": active_jobs})
+        return 0 if safe else 2
+    if safe:
+        print("SAFE_TO_REFRESH: 0 active jobs")
+        return 0
+    print(
+        f"[GUARD] 检测到 {len(active_jobs)} 个运行中任务，请先等待任务结束再执行 RefreshMcpServers："
+    )
+    for j in active_jobs:
+        print(
+            f"  - job_id={j.get('job_id')} backend={j.get('backend') or '-'} "
+            f"pid={j.get('pid') if j.get('pid') is not None else '-'} "
+            f"conversation_id={j.get('conversation_id') or '-'}"
+        )
+    return 2
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -358,6 +394,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Worktree 基线：workspace（含未提交改动）或 head",
     )
 
+    p_guard = sub.add_parser("guard-refresh", help="刷新前检查是否存在窗口活跃任务")
+    p_guard.add_argument("--json", action="store_true")
+
     sub.add_parser("cleanup", help="清理过期日志与快照（保护活跃 Worktree）")
     sub.add_parser("doctor", help="环境与配置自检")
     return parser
@@ -475,6 +514,8 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 _print_json(save_backend_settings(limits=lim))
                 return 0
+        if cmd == "guard-refresh":
+            return _cmd_guard_refresh(args)
         if cmd == "cleanup":
             _print_json(cleanup_expired())
             return 0

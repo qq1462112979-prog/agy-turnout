@@ -19,11 +19,11 @@
       "model": ""
     }
   },
-  "priority": ["opencode", "dsh"],
+  "priority": [],
   "limits": {
-    "max_summary_chars": 1500,
-    "idle_timeout_sec": 90,
-    "default_timeout_sec": 300,
+    "max_summary_chars": 4000,
+    "idle_timeout_sec": 300,
+    "default_timeout_sec": 0,
     "max_steps": 0,
     "log_retention_days": 7,
     "snapshot_retention_days": 14,

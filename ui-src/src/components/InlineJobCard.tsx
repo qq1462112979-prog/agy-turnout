@@ -5,6 +5,7 @@ import {
   canDiscardJob,
   canUndoJob,
   formatDuration,
+  formatCacheHitRate,
   formatElapsed,
   formatErrorBadge,
   formatFullTimestamp,
@@ -12,6 +13,9 @@ import {
   formatTimestamp,
   formatTokens,
   formatTps,
+  getJobCacheHitRate,
+  getJobCacheReadTokens,
+  getJobNonCacheTokens,
   getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
@@ -31,7 +35,7 @@ export interface InlineJobCardProps {
   onToast: (type: 'info' | 'success' | 'warning' | 'error', title: string, desc?: string) => void;
   busy: boolean;
   onStop: (jobId: string) => void;
-  onApply: (jobId: string) => void;
+  onApply: (jobId: string, force?: boolean) => void;
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
   onOpenFullPanel?: () => void;
@@ -39,25 +43,20 @@ export interface InlineJobCardProps {
   logEvents?: LogEvent[];
 }
 
-function getTotalTokens(job: JobRecord): number | null {
-  const usage = job.usage;
-  if (!usage) return null;
-  if (typeof usage.total_tokens === 'number') return usage.total_tokens;
-  return (
-    (usage.input_tokens ?? 0) +
-    (usage.output_tokens ?? 0) +
-    (usage.reasoning_tokens ?? 0) +
-    (usage.cache_read_tokens ?? 0)
-  );
-}
-
 function formatJobDuration(job: JobRecord): string {
   return job.duration_ms != null ? formatDuration(job.duration_ms) : '—';
 }
 
 function formatJobTokens(job: JobRecord): string {
-  const total = getTotalTokens(job);
-  return total != null ? formatTokens(total) : '—';
+  if (!job.usage) return '—';
+  return formatTokens(getJobNonCacheTokens(job.usage));
+}
+
+function jobTokenTitle(job: JobRecord): string | undefined {
+  const cacheRead = getJobCacheReadTokens(job.usage);
+  if (cacheRead <= 0) return undefined;
+  const nonCache = getJobNonCacheTokens(job.usage);
+  return `非缓存 ${formatTokens(nonCache)} · 缓存读 ${formatTokens(cacheRead)} · 总吞吐 ${formatTokens(nonCache + cacheRead)}`;
 }
 
 export function InlineJobCard({
@@ -129,7 +128,9 @@ export function InlineJobCard({
   const applyLabel = isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用';
   const showUndo = canUndoJob(job) && Boolean(onUndo);
   const showDiscard = canDiscardJob(job) && Boolean(onDiscard);
-  const hasFooterActions = showStop || showApply || showUndo || showDiscard;
+  const showForceRecover = Boolean(job.has_recoverable_changes) && Boolean(onApply);
+  const cacheHitRate = getJobCacheHitRate(job);
+  const hasFooterActions = showStop || showApply || showUndo || showDiscard || showForceRecover;
   const changedCount = job.changed_files?.length ?? 0;
   const ts = job.finished_at ?? job.created_at;
   const tsShort = formatTimestamp(ts);
@@ -171,6 +172,14 @@ export function InlineJobCard({
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>
+            {showForceRecover ? (
+              <span
+                className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
+                title="任务失联但隔离工作树中保留了可恢复改动，可强制恢复合入"
+              >
+                有可恢复改动
+              </span>
+            ) : null}
             {tsShort ? (
               <span
                 className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
@@ -185,11 +194,15 @@ export function InlineJobCard({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
+            <span
+              className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
+              title={jobTokenTitle(job)}
+            >
               {isActiveRun ? formatElapsed(job.created_at, nowMs) : formatJobDuration(job)}
               {!isActiveRun && hasOutputTps ? ` · ${formatTps(outputTps)}` : ''}
               {' · '}
               {formatJobTokens(job)}
+              {cacheHitRate !== null ? ` · 命中 ${formatCacheHitRate(cacheHitRate)}` : ''}
               {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
             </span>
             {onOpenFullPanel ? (
@@ -254,6 +267,16 @@ export function InlineJobCard({
               className="optical-btn-tonal rounded-full px-3 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
               停止
+            </button>
+          ) : null}
+          {showForceRecover ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onApply(job.job_id, true)}
+              className="optical-btn-tonal rounded-full px-3 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              强制恢复
             </button>
           ) : null}
           {showApply ? (

@@ -31,7 +31,7 @@ import type {
   ViewMode,
   WorkspaceSummary,
 } from './types';
-import { formatTokens } from './utils/format';
+import { formatTokens, getJobCacheReadTokens, getJobNonCacheTokens } from './utils/format';
 
 const DISPATCH_OPTIONS = [
   { value: 'auto', label: '自动委派' },
@@ -1056,10 +1056,44 @@ export function App() {
     [state],
   );
 
-  const totalOffloadedTokens = useMemo(() => {
-    if (!scopedJobs.length) return 0;
-    return scopedJobs.reduce((acc, job) => acc + (job.usage?.total_tokens ?? 0), 0);
+  const tokenStats = useMemo(() => {
+    let nonCacheTokens = 0;
+    let cacheReadTokens = 0;
+    let roCount = 0;
+    let roTokens = 0;
+    let rwCount = 0;
+    let rwTokens = 0;
+    for (const job of scopedJobs) {
+      const nonCache = getJobNonCacheTokens(job.usage);
+      nonCacheTokens += nonCache;
+      cacheReadTokens += getJobCacheReadTokens(job.usage);
+      if (job.mode === 'ro') {
+        roCount += 1;
+        roTokens += nonCache;
+      } else if (job.mode === 'rw') {
+        rwCount += 1;
+        rwTokens += nonCache;
+      }
+    }
+    const roPct = nonCacheTokens > 0 ? Math.round((roTokens / nonCacheTokens) * 100) : 0;
+    const rwPct = nonCacheTokens > 0 ? Math.round((rwTokens / nonCacheTokens) * 100) : 0;
+    return { nonCacheTokens, cacheReadTokens, roCount, roTokens, roPct, rwCount, rwTokens, rwPct };
   }, [scopedJobs]);
+
+  const tokenTitle = useMemo(() => {
+    const lines = [
+      `非缓存 Token（输入+输出+思考）: ${formatTokens(tokenStats.nonCacheTokens)}`,
+      `缓存读: ${formatTokens(tokenStats.cacheReadTokens)}`,
+      `总吞吐（与宿主监控同口径）: ${formatTokens(tokenStats.nonCacheTokens + tokenStats.cacheReadTokens)}`,
+    ];
+    if (scopedJobs.length > 0) {
+      lines.push(
+        `探索 ro (${tokenStats.roCount}): ${formatTokens(tokenStats.roTokens)} (${tokenStats.roPct}%)`,
+        `编码 rw (${tokenStats.rwCount}): ${formatTokens(tokenStats.rwTokens)} (${tokenStats.rwPct}%)`,
+      );
+    }
+    return lines.join('\n');
+  }, [scopedJobs.length, tokenStats]);
 
   const activeBackendInfo = useMemo(() => {
     if (!readyBackends.length) return null;
@@ -1255,7 +1289,7 @@ export function App() {
             onToast={pushToast}
             busy={Boolean(inlineJob && busyJobId === inlineJob.job_id)}
             onStop={(id) => void handleStopJob(id)}
-            onApply={(id) => void handleApplyJob(id, false)}
+            onApply={(id, force) => void handleApplyJob(id, force)}
             onUndo={(id) => void handleUndoJob(id, false)}
             onDiscard={(id) => void handleDiscardJob(id)}
             onOpenFullPanel={() => enterFullPanel(inlineJobId)}
@@ -1428,7 +1462,7 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3 shrink-0 text-[11px] pt-0.5">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0 text-[11px] pt-0.5">
                     <span className="text-ink-muted whitespace-nowrap">
                       任务 <strong className="font-semibold text-ink-primary optical-tabular">{scopedJobs.length}</strong>
                       {jobScope === 'conversation' && effectiveConvId ? (
@@ -1441,8 +1475,16 @@ export function App() {
                         </span>
                       ) : null}
                     </span>
-                    <span className="text-ink-muted whitespace-nowrap">
-                      Token <strong className="font-semibold text-accent-fg optical-tabular">{formatTokens(totalOffloadedTokens)}</strong>
+                    <span
+                      className="text-ink-muted whitespace-nowrap"
+                      title={tokenTitle}
+                    >
+                      Token <strong className="font-semibold text-accent-fg optical-tabular">{formatTokens(tokenStats.nonCacheTokens)}</strong>
+                      {tokenStats.cacheReadTokens > 0 ? (
+                        <span className="ml-1 text-ink-subtle optical-tabular whitespace-nowrap">
+                          · 缓读 {formatTokens(tokenStats.cacheReadTokens)}
+                        </span>
+                      ) : null}
                     </span>
                   </div>
                 </div>
@@ -1575,7 +1617,7 @@ export function App() {
                         );
                       }}
                       onStop={(id) => void handleStopJob(id)}
-                      onApply={(id) => void handleApplyJob(id, false)}
+                      onApply={(id, force) => void handleApplyJob(id, force)}
                       onUndo={(id) => void handleUndoJob(id, false)}
                       onDiscard={(id) => void handleDiscardJob(id)}
                       onLoadMore={
@@ -1641,7 +1683,7 @@ export function App() {
                           void refreshState(id, true);
                         }}
                         onStop={(id) => void handleStopJob(id)}
-                        onApply={(id) => void handleApplyJob(id, false)}
+                        onApply={(id, force) => void handleApplyJob(id, force)}
                         onUndo={(id) => void handleUndoJob(id, false)}
                         onDiscard={(id) => void handleDiscardJob(id)}
                         onLoadMore={

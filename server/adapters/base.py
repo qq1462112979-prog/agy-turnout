@@ -198,6 +198,8 @@ class StreamSignal:
 
     is_step_end: bool = False
     in_llm_step: bool | None = None
+    turn_stopped: bool = False
+    awaiting_background: bool = False
     activity: str | None = field(default=None, compare=False)
     event_kind: str | None = field(default=None, compare=False)
     event_detail: str | None = field(default=None, compare=False)

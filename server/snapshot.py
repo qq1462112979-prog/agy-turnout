@@ -19,7 +19,13 @@ from server.config import (
     validate_job_id,
 )
 from server.file_lock import read_json_with_retry, repo_lock_path, require_file_lock
-from server.worktree import get_changed_files, get_head_commit, is_file_dirty_in_repo, read_blob_at_commit
+from server.worktree import (
+    get_changed_files,
+    get_head_commit,
+    is_file_dirty_in_repo,
+    is_ignored_worktree_path,
+    read_blob_at_commit,
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -204,7 +210,10 @@ def _apply_worktree_changes_locked(
     if not worktree_path.exists():
         raise TurnoutError("WORKTREE_ERROR", f"Worktree 目录不存在：{worktree_path}")
 
-    changes = get_changed_files(worktree_path)
+    changes = [
+        item for item in get_changed_files(worktree_path)
+        if not is_ignored_worktree_path(str(item.get("path", "")))
+    ]
     if not changes:
         return {"applied": [], "snapshot_path": None, "message": "Worktree 无任何待合入改动。"}
 

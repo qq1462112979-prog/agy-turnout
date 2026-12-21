@@ -39,8 +39,15 @@ export interface SettingsDrawerProps {
   onSaveSettings: (args: SaveSettingsArgs) => Promise<void>;
 }
 
-const IDLE_TIMEOUT_PRESETS: readonly number[] = [60, 90, 180];
+const IDLE_TIMEOUT_PRESETS: readonly number[] = [0, 90, 180, 300];
 const HARD_TIMEOUT_PRESETS: readonly number[] = [0, 300, 1800];
+
+function timeoutConflictMessage(idleSec: number, hardSec: number): string | null {
+  if (hardSec > 0 && idleSec > hardSec) {
+    return `静默超时（${idleSec}s）大于总时长上限（${hardSec}s）：静默超时会被总时长上限截断；请调大总时长上限，或将其设为不限（0）。`;
+  }
+  return null;
+}
 
 function normalizeRouteTarget(raw: unknown, fallbackBackend: string): RouteTarget {
   if (raw && typeof raw === 'object') {
@@ -406,11 +413,11 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const persistedIdleTimeout =
     typeof limits?.idle_timeout_sec === 'number' && Number.isFinite(limits.idle_timeout_sec)
       ? limits.idle_timeout_sec
-      : 90;
+      : 300;
   const persistedHardTimeout =
     typeof limits?.default_timeout_sec === 'number' && Number.isFinite(limits.default_timeout_sec)
       ? limits.default_timeout_sec
-      : 300;
+      : 0;
   const [idleTimeoutDraft, setIdleTimeoutDraft] = useState<string>(String(persistedIdleTimeout));
   const [hardTimeoutDraft, setHardTimeoutDraft] = useState<string>(String(persistedHardTimeout));
   const [idleTimeoutError, setIdleTimeoutError] = useState<string | null>(null);
@@ -918,6 +925,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     return Number.isSafeInteger(parsed) ? parsed : null;
   };
 
+  const draftIdleTimeout = parseTimeoutInteger(idleTimeoutDraft) ?? persistedIdleTimeout;
+  const draftHardTimeout = parseTimeoutInteger(hardTimeoutDraft) ?? persistedHardTimeout;
+  const timeoutConflict = timeoutConflictMessage(draftIdleTimeout, draftHardTimeout);
+
   const commitIdleTimeout = async (raw: string) => {
     const parsed = parseTimeoutInteger(raw);
     if (parsed === null) {
@@ -933,6 +944,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     if (parsed === persistedIdleTimeout) {
       setIdleTimeoutDraft(String(persistedIdleTimeout));
       setIdleTimeoutError(null);
+      return;
+    }
+    const conflict = timeoutConflictMessage(parsed, persistedHardTimeout);
+    if (conflict) {
+      setIdleTimeoutDraft(String(persistedIdleTimeout));
+      setIdleTimeoutError(conflict);
       return;
     }
     setIdleTimeoutDraft(String(parsed));
@@ -962,6 +979,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       setHardTimeoutError(null);
       return;
     }
+    const conflict = timeoutConflictMessage(persistedIdleTimeout, parsed);
+    if (conflict) {
+      setHardTimeoutDraft(String(persistedHardTimeout));
+      setHardTimeoutError(conflict);
+      return;
+    }
     setHardTimeoutDraft(String(parsed));
     setHardTimeoutError(null);
     try {
@@ -973,6 +996,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   };
 
   const applyIdleTimeoutPreset = async (sec: number) => {
+    const conflict = timeoutConflictMessage(sec, persistedHardTimeout);
+    if (conflict) {
+      setIdleTimeoutDraft(String(persistedIdleTimeout));
+      setIdleTimeoutError(conflict);
+      return;
+    }
     setIdleTimeoutDraft(String(sec));
     setIdleTimeoutError(null);
     if (sec === persistedIdleTimeout) return;
@@ -985,6 +1014,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   };
 
   const applyHardTimeoutPreset = async (sec: number) => {
+    const conflict = timeoutConflictMessage(persistedIdleTimeout, sec);
+    if (conflict) {
+      setHardTimeoutDraft(String(persistedHardTimeout));
+      setHardTimeoutError(conflict);
+      return;
+    }
     setHardTimeoutDraft(String(sec));
     setHardTimeoutError(null);
     if (sec === persistedHardTimeout) return;
@@ -1742,7 +1777,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-xs font-medium text-ink-primary">静音超时</div>
-                  <div className="text-[10px] text-ink-subtle truncate">无输出卡死自动回收</div>
+                  <div className="text-[10px] text-ink-subtle truncate">无输出卡死自动回收（0=不限）</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   {IDLE_TIMEOUT_PRESETS.map((sec) => {
@@ -1753,11 +1788,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                         type="button"
                         disabled={saving}
                         onClick={() => void applyIdleTimeoutPreset(sec)}
+                        title={sec === 0 ? '0 = 不限（关闭静默看门狗）' : `${sec} 秒`}
                         className={`${
                           active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
                         } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
                       >
-                        {sec}s
+                        {sec === 0 ? '不限' : `${sec}s`}
                       </button>
                     );
                   })}
@@ -1850,6 +1886,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 </div>
               ) : null}
             </div>
+
+            {timeoutConflict ? (
+              <div
+                role="alert"
+                className="px-3.5 py-2.5 text-[11px] text-status-warning leading-relaxed"
+              >
+                {timeoutConflict}
+              </div>
+            ) : null}
           </SectionBlock>
 
           {/* 03 // 4D Optical Appearance */}

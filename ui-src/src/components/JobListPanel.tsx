@@ -5,6 +5,7 @@ import {
   canApplyJob,
   canDiscardJob,
   canUndoJob,
+  formatCacheHitRate,
   formatDuration,
   formatElapsed,
   formatErrorBadge,
@@ -13,6 +14,9 @@ import {
   formatTimestamp,
   formatTokens,
   formatTps,
+  getJobCacheHitRate,
+  getJobCacheReadTokens,
+  getJobNonCacheTokens,
   getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
@@ -29,7 +33,7 @@ export interface JobListPanelProps {
   onToggleExpand?: (jobId: string) => void;
   renderExpandedBody?: (job: JobRecord) => ReactNode;
   onStop: (jobId: string) => void;
-  onApply: (jobId: string) => void;
+  onApply: (jobId: string, force?: boolean) => void;
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
   onLoadMore?: () => void;
@@ -39,25 +43,20 @@ export interface JobListPanelProps {
   emptyMessage?: string;
 }
 
-function getTotalTokens(job: JobRecord): number | null {
-  const usage = job.usage;
-  if (!usage) return null;
-  if (typeof usage.total_tokens === 'number') return usage.total_tokens;
-  return (
-    (usage.input_tokens ?? 0) +
-    (usage.output_tokens ?? 0) +
-    (usage.reasoning_tokens ?? 0) +
-    (usage.cache_read_tokens ?? 0)
-  );
-}
-
 function formatJobDuration(job: JobRecord): string {
   return job.duration_ms != null ? formatDuration(job.duration_ms) : '—';
 }
 
 function formatJobTokens(job: JobRecord): string {
-  const total = getTotalTokens(job);
-  return total != null ? formatTokens(total) : '—';
+  if (!job.usage) return '—';
+  return formatTokens(getJobNonCacheTokens(job.usage));
+}
+
+function jobTokenTitle(job: JobRecord): string | undefined {
+  const cacheRead = getJobCacheReadTokens(job.usage);
+  if (cacheRead <= 0) return undefined;
+  const nonCache = getJobNonCacheTokens(job.usage);
+  return `非缓存 ${formatTokens(nonCache)} · 缓存读 ${formatTokens(cacheRead)} · 总吞吐 ${formatTokens(nonCache + cacheRead)}`;
 }
 
 function jobTimestamp(job: JobRecord): { short: string; full: string } {
@@ -89,7 +88,7 @@ function resolvePrimaryAction(
   job: JobRecord,
   handlers: {
     onStop: (jobId: string) => void;
-    onApply: (jobId: string) => void;
+    onApply: (jobId: string, force?: boolean) => void;
     onUndo: (jobId: string) => void;
   },
 ): PrimaryActionSpec | null {
@@ -98,6 +97,13 @@ function resolvePrimaryAction(
       label: '停止',
       variant: 'tonal',
       onClick: () => handlers.onStop(job.job_id),
+    };
+  }
+  if (job.has_recoverable_changes) {
+    return {
+      label: '强制恢复',
+      variant: 'primary',
+      onClick: () => handlers.onApply(job.job_id, true),
     };
   }
   if (canApplyJob(job)) {
@@ -125,7 +131,7 @@ interface AccordionJobCardProps {
   onToggleExpand?: (jobId: string) => void;
   renderExpandedBody?: (job: JobRecord) => ReactNode;
   onStop: (jobId: string) => void;
-  onApply: (jobId: string) => void;
+  onApply: (jobId: string, force?: boolean) => void;
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
   nowMs?: number;
@@ -160,6 +166,7 @@ function AccordionJobCard({
       : 'bg-status-danger/10 text-status-danger';
   const outputTps = job.usage?.output_tps;
   const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
+  const cacheHitRate = getJobCacheHitRate(job);
 
   const primaryAction = resolvePrimaryAction(job, { onStop, onApply, onUndo });
   const showDiscard = canDiscardJob(job);
@@ -269,6 +276,14 @@ function AccordionJobCard({
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>
+            {job.has_recoverable_changes ? (
+              <span
+                className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
+                title="任务失联但隔离工作树中保留了可恢复改动，可强制恢复合入"
+              >
+                有可恢复改动
+              </span>
+            ) : null}
             {ts.short ? (
               <span
                 className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
@@ -296,6 +311,11 @@ function AccordionJobCard({
                 {hasOutputTps ? (
                   <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
                     · {formatTps(outputTps)}
+                  </span>
+                ) : null}
+                {cacheHitRate !== null ? (
+                  <span className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap hidden sm:inline">
+                    · 命中 {formatCacheHitRate(cacheHitRate)}
                   </span>
                 ) : null}
               </>
@@ -469,6 +489,19 @@ export function JobListPanel({
             停止
           </button>
         ) : null}
+        {job.has_recoverable_changes ? (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onApply(job.job_id, true);
+            }}
+            className="optical-btn-tonal whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            强制恢复
+          </button>
+        ) : null}
         {canApplyJob(job) ? (
           <button
             type="button"
@@ -581,6 +614,7 @@ export function JobListPanel({
               : 'bg-status-danger/10 text-status-danger';
           const outputTps = job.usage?.output_tps;
           const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
+          const cacheHitRate = getJobCacheHitRate(job);
 
           return (
             <div
@@ -620,6 +654,14 @@ export function JobListPanel({
                   <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
                     {job.backend}
                   </span>
+                  {job.has_recoverable_changes ? (
+                    <span
+                      className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
+                      title="任务失联但隔离工作树中保留了可恢复改动，可强制恢复合入"
+                    >
+                      有可恢复改动
+                    </span>
+                  ) : null}
                   {ts.short ? (
                     <span
                       className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
@@ -635,7 +677,22 @@ export function JobListPanel({
                 {/* Hide action buttons on the selected row so they don't duplicate the Live Inspector header */}
                 <div className="flex items-center gap-1 shrink-0">
                   {isSelected ? (
-                    <span className="text-[10px] text-ink-subtle whitespace-nowrap">检视中</span>
+                    <>
+                      {job.has_recoverable_changes ? (
+                        <button
+                          type="button"
+                          disabled={busyJobId === job.job_id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onApply(job.job_id, true);
+                          }}
+                          className="optical-btn-tonal whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          强制恢复
+                        </button>
+                      ) : null}
+                      <span className="text-[10px] text-ink-subtle whitespace-nowrap">检视中</span>
+                    </>
                   ) : (
                     renderQuickActions(job, true)
                   )}
@@ -646,11 +703,15 @@ export function JobListPanel({
                 <span className="truncate min-w-0" title={jobHeadline(job)}>
                   {jobHeadline(job)}
                 </span>
-                <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
+                <span
+                  className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
+                  title={jobTokenTitle(job)}
+                >
                   {isActiveRun ? formatElapsed(job.created_at, nowMs) : formatJobDuration(job)}
                   {!isActiveRun && hasOutputTps ? ` · ${formatTps(outputTps)}` : ''}
                   {' · '}
                   {formatJobTokens(job)}
+                  {cacheHitRate !== null ? ` · 命中 ${formatCacheHitRate(cacheHitRate)}` : ''}
                   {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
                 </span>
                 {isActiveRun && job.steps_count && job.steps_count > 0 ? (

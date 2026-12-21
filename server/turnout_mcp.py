@@ -8,8 +8,10 @@ Exposes:
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import json
+import os
 import re
 import sys
 import threading
@@ -22,7 +24,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from server import __version__  # noqa: E402
+from server import __version__, jobs  # noqa: E402
 from server.adapters import get_adapter_ui_schemas, get_secret_specs
 from server.config import (  # noqa: E402
     TurnoutError,
@@ -34,6 +36,7 @@ from server.config import (  # noqa: E402
     list_backend_models,
     list_secret_slots,
     list_summary,
+    logs_dir,
     plugin_root,
     redact_secrets,
     save_backend_settings,
@@ -112,7 +115,7 @@ TOOLS: list[dict[str, Any]] = [
                 "backend": {"type": "string", "default": "auto"},
                 "tier": {"type": "string", "enum": ["cheap", "strong"], "default": "cheap"},
                 "mode": {"type": "string", "enum": ["ro", "rw"], "default": "ro"},
-                "use_worktree": {"type": "boolean", "default": True},
+                "use_worktree": {"type": "boolean", "description": "Default: rw=true, ro=false"},
                 "session_id": {"type": ["string", "null"]},
                 "conversation_id": {"type": ["string", "null"]},
                 "wait_sec": {"type": "integer", "minimum": 0, "maximum": 300, "default": 10},
@@ -135,7 +138,7 @@ TOOLS: list[dict[str, Any]] = [
                 "job_id": {"type": "string"},
                 "job_ids": {"type": "array", "items": {"type": "string"}},
                 "wait_sec": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0},
-                "tail_chars": {"type": "integer", "minimum": 100, "maximum": 4000, "default": 1500},
+                "tail_chars": {"type": "integer", "minimum": 100, "maximum": 8000, "default": 4000},
                 "conversation_id": {"type": ["string", "null"]},
             },
             "additionalProperties": False,
@@ -359,7 +362,16 @@ def _compact_job_text(result: dict[str, Any]) -> str:
         )
         if usage.get("output_tps") is not None:
             usage_line += f" tps={usage['output_tps']}"
+        cache_rate = usage.get("cache_hit_rate")
+        if cache_rate is None:
+            cache_rate = result.get("cache_hit_rate")
+        if isinstance(cache_rate, (int, float)) and not isinstance(cache_rate, bool):
+            usage_line += f" cache_hit={float(cache_rate) * 100:.1f}%"
         parts.append(usage_line)
+    if result.get("termination_reason"):
+        parts.append(f"termination_reason={result['termination_reason']}")
+    if result.get("has_recoverable_changes"):
+        parts.append(f"recoverable=true (turnoutctl apply --force {result.get('job_id')})")
     if result.get("warning"):
         parts.append(f"warning: {result['warning']}")
     if result.get("error"):
@@ -782,12 +794,16 @@ def handle_tool_call(
         if name == "turnout_run":
             cwd = _require_non_empty_str(params, "cwd")
             prompt = _require_non_empty_str(params, "prompt")
-            use_worktree = _parse_bool(
-                params.get("use_worktree"),
-                "use_worktree",
-                default=True,
-                allow_strings=False,
-            )
+            mode = str(params.get("mode", "ro"))
+            raw_use_worktree = params.get("use_worktree")
+            if raw_use_worktree is None:
+                use_worktree = mode == "rw"
+            else:
+                use_worktree = _parse_bool(
+                    raw_use_worktree,
+                    "use_worktree",
+                    allow_strings=False,
+                )
             wait_sec = _parse_int(
                 params.get("wait_sec"),
                 "wait_sec",
@@ -810,7 +826,7 @@ def handle_tool_call(
                 prompt=prompt,
                 backend=str(params.get("backend", "auto")),
                 tier=str(params.get("tier", "cheap")),
-                mode=str(params.get("mode", "ro")),
+                mode=mode,
                 use_worktree=use_worktree,
                 session_id=session_id,
                 conversation_id=params.get("conversation_id") or meta_conv,
@@ -830,7 +846,7 @@ def handle_tool_call(
                 _parse_int(params.get("wait_sec"), "wait_sec", default=0, minimum=0, maximum=300)
             )
             tail_chars = int(
-                _parse_int(params.get("tail_chars"), "tail_chars", default=1500, minimum=100, maximum=4000)
+                _parse_int(params.get("tail_chars"), "tail_chars", default=4000, minimum=100, maximum=8000)
             )
             if isinstance(job_ids, list) and job_ids:
                 if wait_sec > 0:
@@ -1211,13 +1227,82 @@ def serve_stdio() -> int:
     return 0
 
 
+_LIFECYCLE_LOG_MAX_BYTES = 512 * 1024
+_LIFECYCLE_HOOKS_INSTALLED = False
+
+
+def _append_lifecycle_log(event: str, detail: str = "") -> None:
+    """Append one lightweight lifecycle line; silently ignore any failure (no secrets/env)."""
+    try:
+        lpath = logs_dir() / "mcp_lifecycle.log"
+        lpath.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        line = f"{ts} pid={os.getpid()} event={event}"
+        if detail:
+            cleaned = _sanitize_error_message(detail, fallback="")[:300]
+            if cleaned:
+                line += f" detail={cleaned}"
+        line += "\n"
+        with lpath.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+        try:
+            if lpath.stat().st_size > _LIFECYCLE_LOG_MAX_BYTES:
+                raw = lpath.read_bytes()
+                lpath.write_bytes(raw[-_LIFECYCLE_LOG_MAX_BYTES:])
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+
+def _install_lifecycle_hooks() -> None:
+    global _LIFECYCLE_HOOKS_INSTALLED
+    if _LIFECYCLE_HOOKS_INSTALLED:
+        return
+    _LIFECYCLE_HOOKS_INSTALLED = True
+    atexit.register(lambda: _append_lifecycle_log("atexit"))
+    previous_hook = sys.excepthook
+
+    def _excepthook(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        try:
+            _append_lifecycle_log(
+                "uncaught_exception",
+                f"{getattr(exc_type, '__name__', str(exc_type))}: {exc_value}",
+            )
+        except Exception:
+            pass
+        previous_hook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _excepthook
+
+
 def main() -> int:
     # Ensure UTF-8 stdio on Windows
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    return serve_stdio()
+    _install_lifecycle_hooks()
+    _append_lifecycle_log("start")
+    jobs.enable_monitor_reattach(True)
+    try:
+        reattached = jobs.reattach_live_jobs()
+    except Exception as exc:
+        _append_lifecycle_log("reattach_error", str(exc))
+        reattached = []
+    if reattached:
+        _append_lifecycle_log("reattach", f"count={len(reattached)} jobs={','.join(reattached)}")
+    try:
+        rc = serve_stdio()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        _append_lifecycle_log("exit", f"code={code}")
+        raise
+    except BaseException as exc:
+        _append_lifecycle_log("crash", f"{type(exc).__name__}: {exc}")
+        raise
+    _append_lifecycle_log("exit", f"code={rc}")
+    return rc
 
 
 if __name__ == "__main__":

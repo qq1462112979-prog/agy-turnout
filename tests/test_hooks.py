@@ -580,7 +580,10 @@ class TestHooks(unittest.TestCase):
                 )
                 self.assertEqual(second["decision"], "deny")
                 self.assertIn("1/1", second["reason"])
+                self.assertIn("this user turn", second["reason"])
                 self.assertIn("turnout_run(mode='ro'", second["reason"])
+                self.assertIn("Get-Content", second["reason"])
+                self.assertIn("Select-String", second["reason"])
 
     def test_native_gate_single_read_line_cap_in_max(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -602,6 +605,9 @@ class TestHooks(unittest.TestCase):
                 )
                 self.assertEqual(explicit["decision"], "deny")
                 self.assertIn("150-line cap", explicit["reason"])
+                self.assertIn("Get-Content", explicit["reason"])
+                self.assertIn("Select-String", explicit["reason"])
+                self.assertIn("session_id", explicit["reason"])
                 omitted = hook_runner.handle_pre_tool_use(
                     self._payload(
                         ws,

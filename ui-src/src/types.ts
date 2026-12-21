@@ -90,6 +90,7 @@ export interface JobUsage {
   total_tokens?: number;
   cost?: number;
   output_tps?: number | null;
+  cache_hit_rate?: number | null;
 }
 
 export interface JobActivity {
@@ -162,6 +163,9 @@ export interface JobRecord {
   steps_count?: number;
   last_activity_at?: number | null;
   timeout_reason?: string | null;
+  termination_reason?: string | null;
+  has_recoverable_changes?: boolean;
+  cache_hit_rate?: number | null;
 }
 
 export interface SecretSlot {

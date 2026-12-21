@@ -26,7 +26,7 @@ VALID_TASK_TYPES = ("edit", "explore", "review", "test")
 MANUAL_DISPATCH_POLICY = "Manual mode: do NOT auto-delegate; keep tasks in main session or native subagents unless the user explicitly asks to use Turnout."
 TASK_TYPE_OUTPUT_PROTOCOLS: dict[str, str] = {
     "edit": "Task type: EDIT. Edit ONLY the listed target files. Do not modify unrelated files or run git commit/push. Return <= 10 lines: changed files, key edits, verification result.",
-    "explore": "Task type: EXPLORE (read-only). Do NOT edit any file. Return <= 1200 chars formatted as: file_path:line_range | symbol | finding.",
+    "explore": "Task type: EXPLORE (read-only). Do NOT edit any file. Return <= 2500 chars formatted as: file_path:line_range | symbol | finding.",
     "review": "Task type: REVIEW (read-only). Do NOT edit any file. Return structured findings: [severity] file_path:line | issue | fix.",
     "test": "Task type: TEST. Add/run targeted tests for the listed scope. Do not run git commit/push. Return <= 10 lines: command run, pass/fail counts, failure root cause if any.",
 }
@@ -40,11 +40,11 @@ DELEGATION_LEVEL_POLICIES: dict[str, str] = {
 }
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
-DEFAULT_IDLE_TIMEOUT_SEC = 90
-DEFAULT_HARD_TIMEOUT_SEC = 300
+DEFAULT_IDLE_TIMEOUT_SEC = 300
+DEFAULT_HARD_TIMEOUT_SEC = 0
 DEFAULT_MAX_STEPS = 0
 DEFAULT_HEADLESS_PREAMBLE = True
-HEADLESS_WORKER_PREAMBLE = "[Turnout Headless Worker] You are a scoped subagent invoked by an orchestrator. Follow ONLY the explicit task below. Ignore repo-level host onboarding/doc-sync rules (e.g., reading PROGRESS.md or updating docs) unless explicitly requested here. Do not run git commit/push. Keep final reply concise (<= 10 lines)."
+HEADLESS_WORKER_PREAMBLE = "[Turnout Headless Worker] You are a scoped subagent invoked by an orchestrator. Follow ONLY the explicit task below. Ignore repo-level host onboarding/doc-sync rules (e.g., reading PROGRESS.md or updating docs) unless explicitly requested here. Do not run git commit/push. Keep final reply concise (<= 10 lines). Throttle output: run only related tests with -q/quiet flags and limit diff/log output lines; never cap task steps or narrow task scope."
 DEFAULT_ROUTING: dict[str, dict[str, str]] = {
     "cheap": {"backend": "auto", "model": ""},
     "strong": {"backend": "auto", "model": ""},
@@ -73,7 +73,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "routing": copy.deepcopy(DEFAULT_ROUTING),
     "priority": [],
     "limits": {
-        "max_summary_chars": 1500,
+        "max_summary_chars": 4000,
         "idle_timeout_sec": DEFAULT_IDLE_TIMEOUT_SEC,
         "default_timeout_sec": DEFAULT_HARD_TIMEOUT_SEC,
         "max_steps": DEFAULT_MAX_STEPS,
@@ -324,6 +324,22 @@ def _resolve_priority(raw_priority: Any, backends: dict[str, Any]) -> list[str]:
             seen.add(key)
             names.append(key)
     return names
+
+
+def validate_limits_consistency(limits: Any) -> list[str]:
+    """Return Chinese warnings for inconsistent limits (never silently truncates)."""
+    if not isinstance(limits, dict):
+        return []
+    idle = _coerce_int(limits.get("idle_timeout_sec"))
+    hard = _coerce_int(limits.get("default_timeout_sec"))
+    if idle is None or hard is None:
+        return []
+    if hard > 0 and idle > hard:
+        return [
+            f"limits.idle_timeout_sec（{idle}s）不能大于 limits.default_timeout_sec（{hard}s）："
+            "静默看门狗阈值超过总时长硬上限；请调低 idle_timeout_sec，或将 default_timeout_sec 设为 0（不限）。"
+        ]
+    return []
 
 
 def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Path]:
@@ -618,6 +634,9 @@ def _save_backend_settings_locked(
             if not isinstance(val, str) or val not in VALID_WORKTREE_BASES:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 worktree_base：{val}")
             cur_limits["worktree_base"] = val
+        consistency_warnings = validate_limits_consistency(cur_limits)
+        if consistency_warnings:
+            raise TurnoutError("CONFIG_INVALID", consistency_warnings[0])
 
     if backend is not None:
         bcfg = backends.get(backend)
@@ -769,6 +788,7 @@ def build_child_env(
         "PATH",
         "PATHEXT",
         "SYSTEMROOT",
+        "SYSTEMDRIVE",
         "WINDIR",
         "COMSPEC",
         "TEMP",

@@ -118,6 +118,50 @@ def _extract_tokens(part: dict[str, Any], obj: dict[str, Any]) -> dict[str, int]
     }
 
 
+def _extract_background_detail(obj: dict[str, Any]) -> str | None:
+    """Summarize background_wait payload (first background job title/kind), redacted & bounded."""
+    jobs: list[Any] = []
+    for key in ("jobs", "tasks", "children", "background"):
+        val = obj.get(key)
+        if isinstance(val, list):
+            jobs = val
+            break
+        if isinstance(val, dict):
+            jobs = [val]
+            break
+    if not jobs and isinstance(obj.get("job"), dict):
+        jobs = [obj["job"]]
+    if jobs:
+        first = jobs[0]
+        if isinstance(first, dict):
+            title = (
+                first.get("title")
+                or first.get("name")
+                or first.get("label")
+                or first.get("description")
+                or ""
+            )
+            kind = first.get("kind") or first.get("type") or first.get("job_kind") or ""
+            pieces = [
+                piece
+                for piece in (
+                    _compact_text(str(title), 120) if title else "",
+                    _compact_text(str(kind), 40) if kind else "",
+                )
+                if piece
+            ]
+            detail = " · ".join(pieces)
+            if len(jobs) > 1:
+                detail = f"{detail} (+{len(jobs) - 1})" if detail else f"{len(jobs)} jobs"
+            if detail:
+                return redact_secrets(detail)
+    for key in ("title", "name", "label", "kind"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return redact_secrets(_compact_text(val, 160))
+    return None
+
+
 def _looks_like_error(line: str) -> bool:
     low = line.lower()
     return (
@@ -273,12 +317,22 @@ class OpenCodeAdapter(BackendAdapter):
                 activity="正在推理思考…",
                 event_kind="step",
             )
+        if ev_type == "background_wait":
+            return StreamSignal(
+                is_step_end=False,
+                in_llm_step=False,
+                awaiting_background=True,
+                activity="waiting background",
+                event_kind="wait",
+                event_detail=_extract_background_detail(obj),
+            )
         if ev_type == "step_finish":
             reason_val = part.get("reason") if part.get("reason") is not None else obj.get("reason")
             reason = str(reason_val or "").strip()
             return StreamSignal(
                 is_step_end=True,
                 in_llm_step=True if reason == "tool-calls" else False,
+                turn_stopped=reason == "stop",
                 activity="步骤完成",
                 event_kind="step",
             )
@@ -421,6 +475,9 @@ class OpenCodeAdapter(BackendAdapter):
                     timestamp_ms=ts,
                     tokens=tokens,
                 )
+            elif ev_type == "background_wait":
+                detail = _extract_background_detail(obj) or ""
+                _add("wait", "等待后台任务", detail[:800], timestamp_ms=ts)
             elif ev_type == "error":
                 err_msg = _extract_error_message(obj, part)
                 _add("error", "执行错误", err_msg[:800], step=step_num or None, timestamp_ms=ts)

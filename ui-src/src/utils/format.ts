@@ -1,4 +1,4 @@
-import type { JobRecord, JobStatus } from '../types';
+import type { JobRecord, JobStatus, JobUsage } from '../types';
 
 export interface StatusMeta {
   label: string;
@@ -67,6 +67,8 @@ export function formatErrorBadge(
   if (code === 'ORPHANED_JOB') return '连接失联';
   if (code === 'SUBAGENT_LIMIT_REACHED') return '额度受限';
   if (code === 'APPLY_CONFLICT') return '合入冲突';
+  if (timeoutReason === 'monitor_restart') return '监控重启';
+  if (timeoutReason === 'background_wait_grace_exit') return '后台宽限退出';
   if (code === 'TIMEOUT' || timeoutReason === 'idle' || timeoutReason === 'max_steps') {
     if (timeoutReason === 'idle') return '静默超时';
     if (timeoutReason === 'max_steps') return '步数触顶';
@@ -82,6 +84,47 @@ export function formatTokens(n?: number | null): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(Math.round(n));
+}
+
+export function getJobNonCacheTokens(usage?: JobUsage | null): number {
+  if (typeof usage?.total_tokens === 'number' && Number.isFinite(usage.total_tokens)) {
+    return Math.max(0, usage.total_tokens);
+  }
+  return (
+    (usage?.input_tokens ?? 0) +
+    (usage?.output_tokens ?? 0) +
+    (usage?.reasoning_tokens ?? 0)
+  );
+}
+
+export function getJobCacheReadTokens(usage?: JobUsage | null): number {
+  return Math.max(0, usage?.cache_read_tokens ?? 0);
+}
+
+interface UsageWithCacheHitRate extends JobUsage {
+  cache_hit_rate?: number | null;
+}
+
+export function getJobCacheHitRate(job?: { usage?: JobUsage | null } | null): number | null {
+  const usage = job?.usage as UsageWithCacheHitRate | null | undefined;
+  if (!usage) return null;
+  if (
+    typeof usage.cache_hit_rate === 'number' &&
+    Number.isFinite(usage.cache_hit_rate) &&
+    usage.cache_hit_rate >= 0
+  ) {
+    return Math.min(1, usage.cache_hit_rate);
+  }
+  const cacheRead = getJobCacheReadTokens(usage);
+  const nonCache = getJobNonCacheTokens(usage);
+  const denom = nonCache + cacheRead;
+  if (denom <= 0) return null;
+  return cacheRead / denom;
+}
+
+export function formatCacheHitRate(rate?: number | null): string {
+  if (rate === null || rate === undefined || !Number.isFinite(rate) || rate < 0) return '—';
+  return `${(Math.min(1, rate) * 100).toFixed(1)}%`;
 }
 
 export function formatShortId(jobId: string): string {
