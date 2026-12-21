@@ -108,6 +108,111 @@ def _sanitize_conversation_id(raw: str | None) -> str | None:
     return clean[:128] if clean else None
 
 
+def _accepts_keyword_callable(fn: Any, keyword: str) -> bool:
+    """Return True when `fn` accepts `keyword` (or has **kwargs / mock signature)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    for param in params:
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == keyword and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _unpack_worktree_result(
+    result: Any,
+) -> tuple[Path | None, Path | None, str | None, list[str]]:
+    """Normalize create_worktree return across 3/4-tuple, dict, or result object."""
+    warnings: list[str] = []
+
+    def _extract_warnings(raw: Any) -> list[str]:
+        if isinstance(raw, (list, tuple)):
+            return [str(item).strip() for item in raw if str(item).strip()]
+        if isinstance(raw, dict):
+            nested = raw.get("warnings")
+            if isinstance(nested, (list, tuple)):
+                return [str(item).strip() for item in nested if str(item).strip()]
+        if hasattr(raw, "warnings"):
+            nested = getattr(raw, "warnings", None)
+            if isinstance(nested, (list, tuple)):
+                return [str(item).strip() for item in nested if str(item).strip()]
+        return []
+
+    if isinstance(result, dict):
+        wt_raw = result.get("worktree_path") or result.get("path") or result.get("wt_path")
+        repo_raw = result.get("repo_root") or result.get("repo")
+        base_raw = result.get("base_commit") or result.get("commit")
+        warnings = _extract_warnings(result.get("warnings"))
+        return (
+            Path(str(wt_raw)) if wt_raw else None,
+            Path(str(repo_raw)) if repo_raw else None,
+            str(base_raw) if base_raw else None,
+            warnings,
+        )
+    if isinstance(result, (tuple, list)):
+        if len(result) < 3:
+            raise TurnoutError("WORKTREE_ERROR", "create_worktree 返回值格式无效。")
+        wt_raw, repo_raw, base_raw = result[0], result[1], result[2]
+        if len(result) >= 4:
+            warnings = _extract_warnings(result[3])
+        return (
+            Path(str(wt_raw)) if wt_raw else None,
+            Path(str(repo_raw)) if repo_raw else None,
+            str(base_raw) if base_raw else None,
+            warnings,
+        )
+    wt_raw = getattr(result, "worktree_path", None)
+    repo_raw = getattr(result, "repo_root", None)
+    base_raw = getattr(result, "base_commit", None)
+    warnings = _extract_warnings(result)
+    return (
+        Path(str(wt_raw)) if wt_raw else None,
+        Path(str(repo_raw)) if repo_raw else None,
+        str(base_raw) if base_raw else None,
+        warnings,
+    )
+
+
+def list_active_job_ids(
+    conversation_id: str | None = None,
+    data_dir: Path | None = None,
+) -> list[str]:
+    """Return IDs of currently running jobs sorted by created_at ascending."""
+    filter_raw = conversation_id
+    if filter_raw is None:
+        env_conv = os.environ.get("AGY_CONVERSATION_ID")
+        if env_conv and env_conv.strip():
+            filter_raw = env_conv
+    filter_conv = _sanitize_conversation_id(filter_raw) if filter_raw else None
+    jdir = jobs_dir(data_dir)
+    if not jdir.exists():
+        return []
+    active: list[tuple[float, str]] = []
+    for p in jdir.glob("job_*.json"):
+        try:
+            job = read_json_with_retry(p)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(job, dict) or job.get("status") != "running":
+            continue
+        if filter_conv is not None and job.get("conversation_id") != filter_conv:
+            continue
+        jid = str(job.get("job_id") or p.stem)
+        try:
+            created = float(job.get("created_at") or 0.0)
+        except (TypeError, ValueError):
+            created = 0.0
+        active.append((created, jid))
+    active.sort(key=lambda item: (item[0], item[1]))
+    return [jid for _, jid in active]
+
+
 def _find_latest_job_by_session(session_id: str, data_dir: Path) -> dict[str, Any] | None:
     jdir = jobs_dir(data_dir)
     if not jdir.exists():
@@ -510,6 +615,7 @@ def _format_job_result(
         "log_path": job.get("log_path"),
         "ctl_hint": f"turnoutctl watch {job['job_id']}",
         "warning": job.get("warning"),
+        "worktree_warnings": list(job.get("worktree_warnings") or []),
         "auto_applied": bool(job.get("auto_applied", False)),
         "error": job.get("error"),
         "partial_changes": partial_changes,
@@ -667,6 +773,7 @@ def start_job(
     wt_path: Path | None = None
     repo_root: Path | None = None
     base_commit: str | None = None
+    wt_warnings: list[str] = []
     run_cwd = target_cwd
     ro_pre_dirty: list[str] | None = None
     started = time.time()
@@ -686,7 +793,7 @@ def start_job(
                 except (TypeError, ValueError):
                     supports_kwargs = False
             if supports_kwargs:
-                wt_path, repo_root, base_commit = create_worktree(
+                raw_wt_result = create_worktree(
                     job_id,
                     target_cwd,
                     data_dir=ddir,
@@ -694,7 +801,17 @@ def start_job(
                     max_file_bytes=int(limits.get("max_snapshot_file_bytes", 10485760)),
                 )
             else:
-                wt_path, repo_root, base_commit = create_worktree(job_id, target_cwd, data_dir=ddir)
+                raw_wt_result = create_worktree(job_id, target_cwd, data_dir=ddir)
+            wt_path, repo_root, base_commit, wt_warnings = _unpack_worktree_result(
+                raw_wt_result
+            )
+            if wt_warnings:
+                wt_warning_text = "；".join(wt_warnings)
+                initial_warning = (
+                    f"{initial_warning}；{wt_warning_text}"
+                    if initial_warning
+                    else wt_warning_text
+                )
             run_cwd = wt_path
 
         if mode == "ro":
@@ -745,6 +862,7 @@ def start_job(
             "summary": "",
             "log_path": str(lpath),
             "warning": initial_warning,
+            "worktree_warnings": list(wt_warnings),
             "auto_applied": False,
             "error": None,
             "pid": None,
@@ -1019,7 +1137,12 @@ def start_job(
 
             if wt_path and wt_path.exists():
                 try:
-                    current["changed_files"] = [item["path"] for item in get_changed_files(wt_path)]
+                    changed_kwargs: dict[str, Any] = {}
+                    if _accepts_keyword_callable(get_changed_files, "base_commit"):
+                        changed_kwargs["base_commit"] = current.get("base_commit")
+                    current["changed_files"] = [
+                        item["path"] for item in get_changed_files(wt_path, **changed_kwargs)
+                    ]
                 except TurnoutError:
                     pass
             elif mode == "ro" and repo_root and ro_pre_dirty is not None:
@@ -1529,7 +1652,10 @@ def diff_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     if not wt:
         raise TurnoutError("INVALID_STATE", f"任务 {job_id} 没有关联的 Git Worktree。")
     max_bytes = int(cfg.get("limits", {}).get("max_diff_ui_bytes", 262144))
-    return generate_diff(Path(wt), max_bytes=max_bytes)
+    diff_kwargs: dict[str, Any] = {"max_bytes": max_bytes}
+    if _accepts_keyword_callable(generate_diff, "base_commit"):
+        diff_kwargs["base_commit"] = job.get("base_commit")
+    return generate_diff(Path(wt), **diff_kwargs)
 
 
 def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> dict[str, Any]:

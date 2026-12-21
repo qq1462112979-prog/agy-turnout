@@ -122,6 +122,150 @@ class TestMcpProtocol(unittest.TestCase):
             self.assertIsNotNone(resp)
             self.assertEqual(resp["error"]["code"], -32600)
 
+    def test_malformed_jsonrpc_fuzz_matrix(self) -> None:
+        for bad_root in (["not", "a", "dict"], "str", 42, None, True, 3.14):
+            resp = turnout_mcp.handle_request(bad_root)  # type: ignore[arg-type]
+            self.assertIsInstance(resp, dict, bad_root)
+            self.assertEqual(resp["jsonrpc"], "2.0")
+            self.assertEqual(resp["error"]["code"], -32600, bad_root)
+            self.assertIsNone(resp["id"])
+
+        for bad_method in (123, None, [], {}, True, ""):
+            resp = turnout_mcp.handle_request(
+                {"jsonrpc": "2.0", "id": 40, "method": bad_method, "params": {}}  # type: ignore[dict-item]
+            )
+            self.assertIsInstance(resp, dict, bad_method)
+            self.assertEqual(resp["error"]["code"], -32600, bad_method)
+
+        for bad_params in (["x"], "x", 123, True, [], 3.5):
+            for method in ("initialize", "tools/call", "resources/read"):
+                resp = turnout_mcp.handle_request(
+                    {"jsonrpc": "2.0", "id": 41, "method": method, "params": bad_params}
+                )
+                self.assertIsInstance(resp, dict, (method, bad_params))
+                self.assertEqual(resp["error"]["code"], -32602, (method, bad_params))
+
+        for bad_name in (None, 123, [], {}, "", "   "):
+            resp = turnout_mcp.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "tools/call",
+                    "params": {"name": bad_name, "arguments": {}},
+                }
+            )
+            self.assertEqual(resp["error"]["code"], -32602, bad_name)
+
+        for bad_arguments in ("not-an-object", [], 42, True, 3.5):
+            resp = turnout_mcp.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 43,
+                    "method": "tools/call",
+                    "params": {"name": "turnout_list", "arguments": bad_arguments},
+                }
+            )
+            self.assertEqual(resp["error"]["code"], -32602, bad_arguments)
+
+        resp_no_params_name = turnout_mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 44, "method": "tools/call"}
+        )
+        self.assertEqual(resp_no_params_name["error"]["code"], -32602)
+
+    def test_save_settings_failure_leaves_secrets_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": tmp}, clear=False):
+                resp_first = turnout_mcp.handle_tool_call(
+                    "turnout_ui_save_settings",
+                    {
+                        "secret_action": "add",
+                        "secret_key": "DEEPSEEK_API_KEY",
+                        "secret_value": "sk-first-secret-1234567890",
+                        "secret_label": "first",
+                    },
+                )
+                self.assertFalse(resp_first["isError"], resp_first)
+                before_slots = turnout_mcp.list_secret_slots()
+                self.assertEqual(len(before_slots), 1)
+                vault_path = Path(tmp) / "secrets_vault.json"
+                env_path = Path(tmp) / ".env"
+                before_vault = vault_path.read_bytes()
+                before_env = env_path.read_bytes()
+
+                resp_fail_add = turnout_mcp.handle_tool_call(
+                    "turnout_ui_save_settings",
+                    {
+                        "secret_action": "add",
+                        "secret_key": "DEEPSEEK_API_KEY",
+                        "secret_value": "sk-second-secret-9999999999",
+                        "secret_label": "second",
+                        "limits": {"idle_timeout_sec": 9999},
+                    },
+                )
+                self.assertTrue(resp_fail_add["isError"])
+                self.assertEqual(
+                    resp_fail_add["structuredContent"]["error"]["code"], "INVALID_ARGUMENT"
+                )
+                self.assertEqual(turnout_mcp.list_secret_slots(), before_slots)
+                self.assertEqual(vault_path.read_bytes(), before_vault)
+                self.assertEqual(env_path.read_bytes(), before_env)
+
+                resp_fail_update = turnout_mcp.handle_tool_call(
+                    "turnout_ui_save_settings",
+                    {
+                        "secret_action": "update",
+                        "secret_id": before_slots[0]["id"],
+                        "secret_value": "sk-mutated-secret-0000000000",
+                        "default_backend": "does-not-exist",
+                    },
+                )
+                self.assertTrue(resp_fail_update["isError"])
+                self.assertEqual(
+                    resp_fail_update["structuredContent"]["error"]["code"], "INVALID_ARGUMENT"
+                )
+                self.assertEqual(turnout_mcp.list_secret_slots(), before_slots)
+                self.assertEqual(vault_path.read_bytes(), before_vault)
+                self.assertEqual(env_path.read_bytes(), before_env)
+
+    def test_generic_exceptions_sanitize_host_paths_and_stack(self) -> None:
+        host_message = (
+            r"boom C:\Users\alice\.gemini\token.txt "
+            r"and /home/alice/.config/secret.json"
+            '\nTraceback (most recent call last):\n  File "C:\\work\\server.py", line 1'
+        )
+        with patch.object(turnout_mcp, "list_summary", side_effect=RuntimeError(host_message)):
+            resp = turnout_mcp.handle_tool_call("turnout_list", {})
+        self.assertTrue(resp["isError"])
+        self.assertEqual(resp["structuredContent"]["error"]["code"], "INTERNAL_ERROR")
+        blob = json.dumps(resp, ensure_ascii=False)
+        self.assertIn("RuntimeError", blob)
+        self.assertNotIn("C:\\Users\\alice", blob)
+        self.assertNotIn("/home/alice", blob)
+        self.assertNotIn("Traceback", blob)
+
+        with patch.object(
+            turnout_mcp,
+            "_read_panel_html",
+            side_effect=turnout_mcp.TurnoutError(
+                "INTERNAL_ERROR", r"未找到 UI 资源：C:\Users\alice\panel.html"
+            ),
+        ):
+            resp_resource = turnout_mcp.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 45,
+                    "method": "resources/read",
+                    "params": {"uri": turnout_mcp.APP_URI},
+                }
+            )
+        self.assertEqual(resp_resource["error"]["code"], -32603)
+        self.assertNotIn("C:\\Users\\alice", resp_resource["error"]["message"])
+
+        clear = turnout_mcp._err_result(
+            turnout_mcp.TurnoutError("INVALID_ARGUMENT", "参数无效：limits 超出范围。")
+        )
+        self.assertIn("参数无效：limits 超出范围。", clear["content"][0]["text"])
+
     def test_initialize_protocol_version_negotiation(self) -> None:
         for version in sorted(turnout_mcp.SUPPORTED_PROTOCOL_VERSIONS):
             resp = turnout_mcp.handle_request(

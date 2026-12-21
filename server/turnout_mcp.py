@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import sys
 import threading
 import time
@@ -28,11 +29,13 @@ from server.config import (  # noqa: E402
     activate_secret_slot,
     add_secret_slot,
     clear_secret,
+    config_path,
     delete_secret_slot,
     list_backend_models,
     list_secret_slots,
     list_summary,
     plugin_root,
+    redact_secrets,
     save_backend_settings,
     secret_status,
     set_modes,
@@ -65,6 +68,13 @@ SUPPORTED_PROTOCOL_VERSIONS = frozenset(
 LATEST_PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSION = LATEST_PROTOCOL_VERSION
 _INTERNAL_ERROR_MESSAGE = "Internal error"
+_TRACEBACK_MARKERS = (
+    "Traceback (most recent call last):",
+    '\n  File "',
+    '\nFile "',
+)
+_WIN_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\)[^\s\"'<>|]+")
+_POSIX_ABS_PATH_RE = re.compile(r"(?<![\w:./])/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+")
 
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 MONITOR_TOOL_META = {
@@ -374,10 +384,63 @@ def _ok_result(text: str, structured: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_error_message(message: Any, fallback: str = "内部错误，请查看服务端日志。") -> str:
+    """Strip stack details, secrets, and raw host absolute paths from error text."""
+    text = str(message or "")
+    for marker in _TRACEBACK_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx]
+    text = redact_secrets(text)
+    text = _WIN_ABS_PATH_RE.sub("<path>", text)
+    text = _POSIX_ABS_PATH_RE.sub("<path>", text)
+    text = " ".join(text.split())
+    return text or fallback
+
+
+def _sanitize_details(value: Any) -> Any:
+    if isinstance(value, str):
+        return _sanitize_error_message(value, fallback="")
+    if isinstance(value, dict):
+        return {k: _sanitize_details(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_details(v) for v in value]
+    return value
+
+
+def _file_snapshot(paths: dict[str, Path]) -> dict[str, bytes | None]:
+    snapshot: dict[str, bytes | None] = {}
+    for key, path in paths.items():
+        try:
+            snapshot[key] = path.read_bytes() if path.exists() else None
+        except OSError:
+            snapshot[key] = None
+    return snapshot
+
+
+def _restore_file_snapshot(paths: dict[str, Path], snapshot: dict[str, bytes | None]) -> None:
+    for key, path in paths.items():
+        content = snapshot.get(key)
+        try:
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+        except OSError:
+            pass
+
+
 def _err_result(err: TurnoutError) -> dict[str, Any]:
     payload = err.to_dict()
+    sanitized_message = _sanitize_error_message(
+        payload.get("message"), fallback="内部错误，请查看服务端日志。"
+    )
+    payload["message"] = sanitized_message
+    if "details" in payload:
+        payload["details"] = _sanitize_details(payload.get("details"))
     return {
-        "content": [{"type": "text", "text": f"{err.code}: {err.message}"}],
+        "content": [{"type": "text", "text": f"{err.code}: {sanitized_message}"}],
         "structuredContent": {"error": payload},
         "isError": True,
     }
@@ -721,60 +784,81 @@ def handle_tool_call(
             return _ok_result("ok", res)
 
         if name == "turnout_ui_save_settings":
-            secret_result = None
             secret_action = params.get("secret_action")
             if secret_action is not None and secret_action != "":
-                if secret_action not in ("add", "update", "activate", "delete"):
+                if not isinstance(secret_action, str) or secret_action not in (
+                    "add",
+                    "update",
+                    "activate",
+                    "delete",
+                ):
                     raise TurnoutError("INVALID_ARGUMENT", f"secret_action 非法：{secret_action}")
             secret_backend = params.get("secret_backend") or params.get("backend")
-            if secret_action == "add":
-                secret_result = add_secret_slot(
-                    str(params.get("secret_key") or ""),
-                    str(params.get("secret_value") or ""),
-                    backend=str(secret_backend) if secret_backend else None,
-                    label=str(params.get("secret_label") or ""),
+            from server.secret_vault import secrets_env_path, secrets_vault_path
+
+            rollback_paths = {
+                "config": config_path(),
+                "vault": secrets_vault_path(),
+                "env": secrets_env_path(),
+            }
+            snapshot = _file_snapshot(rollback_paths)
+            secret_result = None
+            try:
+                res = save_backend_settings(
+                    backend=params.get("backend"),
+                    enabled=params.get("enabled"),
+                    default_backend=params.get("default_backend"),
+                    cheap_model=params.get("cheap_model"),
+                    strong_model=params.get("strong_model"),
+                    default_model=params.get("default_model"),
+                    mode_options=params.get("mode_options"),
+                    routing=params.get("routing"),
+                    limits=params.get("limits"),
                 )
-            elif secret_action == "update":
-                secret_result = update_secret_slot(
-                    str(params.get("secret_id") or ""),
-                    value=str(params["secret_value"]) if params.get("secret_value") is not None else None,
-                    label=str(params["secret_label"]) if params.get("secret_label") is not None else None,
-                )
-            elif secret_action == "activate":
-                secret_result = activate_secret_slot(str(params.get("secret_id") or ""))
-            elif secret_action == "delete":
-                secret_result = delete_secret_slot(str(params.get("secret_id") or ""))
-            elif params.get("clear_secret_key"):
-                secret_result = clear_secret(
-                    str(params["clear_secret_key"]),
-                    backend=str(secret_backend) if secret_backend else None,
-                )
-            elif params.get("secret_key") and params.get("secret_value") is not None:
-                secret_result = set_secret(
-                    str(params["secret_key"]),
-                    str(params["secret_value"]),
-                    backend=str(secret_backend) if secret_backend else None,
-                )
-            res = save_backend_settings(
-                backend=params.get("backend"),
-                enabled=params.get("enabled"),
-                default_backend=params.get("default_backend"),
-                cheap_model=params.get("cheap_model"),
-                strong_model=params.get("strong_model"),
-                default_model=params.get("default_model"),
-                mode_options=params.get("mode_options"),
-                routing=params.get("routing"),
-                limits=params.get("limits"),
-            )
+                if secret_action == "add":
+                    secret_result = add_secret_slot(
+                        str(params.get("secret_key") or ""),
+                        str(params.get("secret_value") or ""),
+                        backend=str(secret_backend) if secret_backend else None,
+                        label=str(params.get("secret_label") or ""),
+                    )
+                elif secret_action == "update":
+                    secret_result = update_secret_slot(
+                        str(params.get("secret_id") or ""),
+                        value=str(params["secret_value"]) if params.get("secret_value") is not None else None,
+                        label=str(params["secret_label"]) if params.get("secret_label") is not None else None,
+                    )
+                elif secret_action == "activate":
+                    secret_result = activate_secret_slot(str(params.get("secret_id") or ""))
+                elif secret_action == "delete":
+                    secret_result = delete_secret_slot(str(params.get("secret_id") or ""))
+                elif params.get("clear_secret_key"):
+                    secret_result = clear_secret(
+                        str(params["clear_secret_key"]),
+                        backend=str(secret_backend) if secret_backend else None,
+                    )
+                elif params.get("secret_key") and params.get("secret_value") is not None:
+                    secret_result = set_secret(
+                        str(params["secret_key"]),
+                        str(params["secret_value"]),
+                        backend=str(secret_backend) if secret_backend else None,
+                    )
+            except Exception:
+                _restore_file_snapshot(rollback_paths, snapshot)
+                raise
             if secret_result is not None:
                 res["secret_update"] = secret_result
+                res["secrets"] = secret_status()
+                res["secret_slots"] = list_secret_slots()
             return _ok_result("saved", res)
 
         raise TurnoutError("INVALID_ARGUMENT", f"未知工具：{name}")
     except TurnoutError as exc:
         return _err_result(exc)
-    except Exception:
-        return _err_result(TurnoutError("INTERNAL_ERROR", "内部错误，请查看服务端日志。"))
+    except Exception as exc:
+        return _err_result(
+            TurnoutError("INTERNAL_ERROR", f"内部错误：{type(exc).__name__}（详情已脱敏）")
+        )
 
 
 def _read_panel_html() -> str:
@@ -898,7 +982,12 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32603, "message": exc.message},
+                "error": {
+                    "code": -32603,
+                    "message": _sanitize_error_message(
+                        exc.message, fallback=_INTERNAL_ERROR_MESSAGE
+                    ),
+                },
             }
         return {
             "jsonrpc": "2.0",

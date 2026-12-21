@@ -151,7 +151,7 @@
 
 ```bash
 turnoutctl list [-c <conv_id>] [--limit <n>] [--json]  # 列出最近任务与状态（支持按 conversation_id 过滤，显示 conv=# 短标识）
-turnoutctl await <job_id...> [--any] [--brief] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待任务完成并输出汇总（默认对齐 max(job 硬超时)+15s，含失联孤儿进程自愈，配合 run_command 后台自动唤醒主控，超时退出码 124；--brief 精简输出以节省主控上下文，并行批量推荐）
+turnoutctl await [<job_id...> | --active] [--conv <id>] [--any] [--brief] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待任务完成并输出汇总（默认对齐 max(job 硬超时)+15s，含失联孤儿进程自愈，配合 run_command 后台自动唤醒主控，超时退出码 124；--active [--conv <id>] --brief 为零开销批量等待模式，自动等待当前活跃任务（可按对话过滤），与显式 turnoutctl await <ids> --brief 并列推荐；--brief 精简输出以节省主控上下文）
 turnoutctl watch <job_id>                # 实时跟踪任务日志（Ctrl+C 不杀后台任务）
 turnoutctl diff <job_id> [--json]        # 查看隔离副本相对主项目的完整改动差异
 turnoutctl stop <job_id>                 # 立即终止运行中的任务进程组
@@ -199,7 +199,7 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
     "strong": { "backend": "auto", "model": "" },
     "ro": { "backend": "follow_cheap", "model": "" }
   },
-  "priority": ["opencode", "dsh"],
+  "priority": [],
   "limits": {
     "max_summary_chars": 1500,
     "idle_timeout_sec": 90,
@@ -240,6 +240,8 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
   }
 }
 ```
+
+**后端优先级（`priority`）**：默认留空 `[]`，`load_config` 在运行期按 `server/adapters/` 已注册适配器顺序与已配置 `backends` 键顺序动态推导；用户显式配置的非空 `priority` 列表始终原样优先。核心层不硬编码任何具体后端名称。
 
 ### 可插拔适配器架构（开源扩展契约）
 - 核心服务（`config.py` / `jobs.py` / `turnout_mcp.py` / `ctl.py`）与 Optical Lens 设置抽屉完全面向 `server/adapters/` 注册表解耦：

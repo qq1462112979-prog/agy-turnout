@@ -1153,6 +1153,97 @@ class TestAdapters(unittest.TestCase):
         self.assertTrue(sig.is_step_end)
         self.assertIs(sig.in_llm_step, False)
 
+    def test_deeply_nested_json_lines_do_not_raise(self) -> None:
+        from server.adapters.dsh import DshAdapter
+        from server.adapters.opencode import OpenCodeAdapter
+
+        deep_lines = (
+            "[" * 2000 + "]" * 2000,
+            '{"a":' * 2000 + "null" + "}" * 2000,
+        )
+        neutral = adapters.StreamSignal(is_step_end=False, in_llm_step=None)
+        for adapter in (OpenCodeAdapter(), DshAdapter()):
+            for line in deep_lines:
+                with self.subTest(adapter=adapter.adapter_type, prefix=line[:8]):
+                    self.assertEqual(adapter.inspect_stream_line(line), neutral)
+                    events = adapter.parse_log_events(line, limit=10)
+                    self.assertIsInstance(events, list)
+                    self.assertEqual(adapter.parse_output(line, "raw-tail", tail_chars=100).summary, "raw-tail")
+
+    def test_unknown_backend_type_not_ready_and_falls_back(self) -> None:
+        cfg = {
+            "default_backend": "legacy",
+            "priority": ["legacy", "dsh"],
+            "routing": {
+                "cheap": {"backend": "legacy", "model": ""},
+                "strong": {"backend": "legacy", "model": ""},
+                "ro": "follow_cheap",
+            },
+            "backends": {
+                "legacy": {"enabled": True, "type": "nonexistent_cli", "command": "legacy-cli"},
+                "dsh": {"enabled": True, "type": "dsh", "command": "dsh", "models": {"cheap": "deepseek-flash"}},
+            },
+        }
+        with mock.patch("server.adapters.resolve_executable", side_effect=lambda cmd: (f"/bin/{cmd}", None)):
+            bname, _bcfg, model, warn = adapters.resolve_route(cfg, requested="auto", tier="cheap", mode="rw")
+            self.assertEqual(bname, "dsh")
+            self.assertEqual(model, "deepseek-flash")
+            self.assertIsNotNone(warn)
+            assert warn is not None
+            self.assertIn("适配器未注册", warn)
+
+            auto_cfg = {**cfg, "routing": {"cheap": "auto", "strong": "auto", "ro": "follow_cheap"}}
+            bname_auto, _ = adapters.select_backend(auto_cfg, requested="auto", tier="cheap", mode="rw")
+            self.assertEqual(bname_auto, "dsh")
+
+            with self.assertRaises(config.TurnoutError) as ctx:
+                adapters.resolve_route(cfg, requested="legacy", tier="cheap", mode="rw")
+            self.assertEqual(ctx.exception.code, "NO_BACKEND_AVAILABLE")
+
+    def test_dsh_api_probe_handles_http_exception_and_recursion(self) -> None:
+        import http.client
+
+        from server.adapters import dsh as dsh_mod
+
+        env = {"DEEPSEEK_API_KEY": "sk-test", "DEEPSEEK_BASE_URL": "https://api.deepseek.com"}
+        for exc in (http.client.BadStatusLine("bad status"), RecursionError("too deep")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(dsh_mod.urllib.request, "urlopen", side_effect=exc):
+                    self.assertEqual(dsh_mod._probe_deepseek_api_models(env), [])
+
+        class _DeepResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return ("[" * 2000 + "]" * 2000).encode("utf-8")
+
+        with mock.patch.object(dsh_mod.urllib.request, "urlopen", return_value=_DeepResp()):
+            self.assertEqual(dsh_mod._probe_deepseek_api_models(env), [])
+
+    def test_dsh_profile_and_patch_path_options_are_exposed_and_clearable(self) -> None:
+        from server.adapters.dsh import DshAdapter
+
+        adapter = DshAdapter()
+        spec_keys = {opt.key for opt in adapter.option_specs}
+        self.assertTrue({"profile", "patch_path"} <= spec_keys)
+        self.assertTrue({"profile", "patch_path"} <= adapter.allowed_option_keys())
+
+        plan = adapter.build_command(
+            name="dsh",
+            bcfg={"profile": "", "patch_path": ""},
+            exe="Z:/dsh.cmd",
+            prompt="hi",
+            model="",
+            mode="rw",
+            extra_args=[],
+        )
+        self.assertEqual(plan.argv[plan.argv.index("--profile") + 1], "headless")
+        self.assertNotIn("--patch", plan.argv)
+
 
 if __name__ == "__main__":
     unittest.main()

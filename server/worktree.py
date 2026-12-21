@@ -12,6 +12,56 @@ from typing import Any
 from server.config import TurnoutError, get_data_dir, validate_job_id, worktrees_dir
 
 
+class WorktreeCreateResult(dict):
+    """Mapping-style create_worktree result that remains unpackable as a 3-tuple.
+
+    Supports ``result["worktree_path"|"repo_root"|"base_commit"|"warnings"]``
+    while ``wt, repo_root, base = result`` keeps working for legacy callers.
+    """
+
+    def __init__(
+        self,
+        worktree_path: Path,
+        repo_root: Path,
+        base_commit: str,
+        warnings: list[str] | None = None,
+    ) -> None:
+        super().__init__(
+            {
+                "worktree_path": worktree_path,
+                "repo_root": repo_root,
+                "base_commit": base_commit,
+                "warnings": list(warnings or []),
+            }
+        )
+
+    def __iter__(self):
+        yield self["worktree_path"]
+        yield self["repo_root"]
+        yield self["base_commit"]
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return (self["worktree_path"], self["repo_root"], self["base_commit"])[key]
+        return super().__getitem__(key)
+
+    @property
+    def worktree_path(self) -> Path:
+        return self["worktree_path"]
+
+    @property
+    def repo_root(self) -> Path:
+        return self["repo_root"]
+
+    @property
+    def base_commit(self) -> str:
+        return self["base_commit"]
+
+    @property
+    def warnings(self) -> list[str]:
+        return self["warnings"]
+
+
 def _run_git(
     cwd: Path,
     args: list[str],
@@ -68,11 +118,11 @@ def _create_ephemeral_base_commit(
     job_id: str,
     data_dir: Path | None = None,
     max_file_bytes: int = 10485760,
-) -> tuple[str, bool]:
+) -> tuple[str, bool, list[str]]:
     head_commit = get_head_commit(repo_root)
     dirty = has_uncommitted_changes(repo_root)
     if not dirty:
-        return head_commit, False
+        return head_commit, False, []
 
     wt_root = worktrees_dir(data_dir)
     wt_root.mkdir(parents=True, exist_ok=True)
@@ -94,18 +144,47 @@ def _create_ephemeral_base_commit(
 
         to_add: list[str] = []
         to_remove: list[str] = []
+        warnings: list[str] = []
         for rel in dirty:
             target = repo_root / rel
-            if target.is_file():
-                try:
-                    if target.stat().st_size <= max_file_bytes:
-                        to_add.append(rel)
-                except OSError:
-                    pass
-            elif target.is_symlink():
-                to_add.append(rel)
-            elif not target.exists() and not target.is_symlink():
+            try:
+                st = target.lstat()
+            except FileNotFoundError:
                 to_remove.append(rel)
+                continue
+            except OSError as exc:
+                warnings.append(f"跳过无法读取的工作区条目：{rel}（{exc}）")
+                continue
+
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target_st = target.stat()
+                except FileNotFoundError:
+                    # Broken symlink: git stores the link target itself.
+                    to_add.append(rel)
+                    continue
+                except OSError as exc:
+                    warnings.append(f"跳过无法读取符号链接目标：{rel}（{exc}）")
+                    continue
+                if stat.S_ISREG(target_st.st_mode) and target_st.st_size > max_file_bytes:
+                    warnings.append(
+                        f"跳过符号链接：{rel}（指向 {target_st.st_size} 字节文件，"
+                        f"超过 max_file_bytes={max_file_bytes} 字节）"
+                    )
+                    continue
+                to_add.append(rel)
+            elif stat.S_ISREG(st.st_mode):
+                if st.st_size > max_file_bytes:
+                    warnings.append(
+                        f"跳过超大文件：{rel}（{st.st_size} 字节 > "
+                        f"max_file_bytes={max_file_bytes} 字节）"
+                    )
+                    continue
+                to_add.append(rel)
+            elif stat.S_ISDIR(st.st_mode):
+                warnings.append(f"跳过目录或子模块：{rel}（未纳入临时索引）")
+            else:
+                warnings.append(f"跳过不支持的条目：{rel}（不是普通文件或符号链接）")
 
         if to_add:
             _run_git(
@@ -146,7 +225,7 @@ def _create_ephemeral_base_commit(
             ["commit-tree", tree_sha, "-p", head_commit, "-m", f"turnout-ephemeral-base:{job_id}"],
             env=git_env,
         ).stdout.strip()
-        return base_commit, True
+        return base_commit, True, warnings
     finally:
         try:
             tmp_index.unlink(missing_ok=True)
@@ -175,7 +254,7 @@ def create_worktree(
     data_dir: Path | None = None,
     worktree_base: str = "workspace",
     max_file_bytes: int = 10485760,
-) -> tuple[Path, Path, str]:
+) -> WorktreeCreateResult:
     """Create a detached Git Worktree at current HEAD. Returns (worktree_path, repo_root, base_commit)."""
     validate_job_id(job_id)
     repo_root = detect_repo_root(cwd)
@@ -184,11 +263,12 @@ def create_worktree(
     raw_wt_path = wt_root / job_id
     _assert_no_symlink_components(raw_wt_path, "Worktree")
     if worktree_base == "workspace":
-        base_commit, is_ephemeral = _create_ephemeral_base_commit(
+        base_commit, is_ephemeral, warnings = _create_ephemeral_base_commit(
             repo_root, job_id, data_dir=data_dir, max_file_bytes=max_file_bytes
         )
     else:
         base_commit, is_ephemeral = get_head_commit(repo_root), False
+        warnings = []
     wt_root.mkdir(parents=True, exist_ok=True)
     wt_root_resolved = wt_root.resolve()
     wt_path = raw_wt_path.resolve()
@@ -204,7 +284,7 @@ def create_worktree(
         )
     else:
         _run_git(repo_root, ["worktree", "add", "--detach", str(wt_path), base_commit], check=True)
-    return wt_path, repo_root, base_commit
+    return WorktreeCreateResult(wt_path, repo_root, base_commit, warnings)
 
 
 def _parse_porcelain_z(raw: bytes) -> dict[str, str]:
@@ -234,8 +314,121 @@ def _parse_porcelain_z(raw: bytes) -> dict[str, str]:
     return entries
 
 
-def get_changed_files(worktree_path: Path) -> list[dict[str, str]]:
-    """List modified/created/deleted files inside a worktree relative to its HEAD."""
+def _resolve_base_commit(worktree_path: Path, base_commit: str | None) -> str | None:
+    """Return a verified commit SHA for base_commit, or None when absent/invalid."""
+    if not isinstance(base_commit, str):
+        return None
+    ref = base_commit.strip()
+    if not ref or ref.startswith("-"):
+        return None
+    proc = _run_git(
+        worktree_path,
+        ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        check=False,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    resolved = proc.stdout.strip()
+    return resolved or None
+
+
+def _list_untracked(worktree_path: Path) -> set[str]:
+    proc = _run_git(
+        worktree_path,
+        ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z"],
+        check=False,
+        text=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    paths: set[str] = set()
+    for token in proc.stdout.split(b"\x00"):
+        if not token:
+            continue
+        paths.add(token.decode("utf-8", errors="surrogateescape").replace("\\", "/"))
+    return paths
+
+
+def _parse_name_status_z(raw: bytes) -> dict[str, str]:
+    """Parse `git diff --name-status -z` output into {relpath: semantic_op}."""
+    entries: dict[str, str] = {}
+    tokens = [tok for tok in raw.split(b"\x00") if tok]
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx].decode("utf-8", errors="replace").strip()
+        idx += 1
+        if not status:
+            continue
+        code = status[0]
+        if code in ("R", "C"):
+            if idx + 1 >= len(tokens):
+                break
+            old_rel = tokens[idx].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+            new_rel = tokens[idx + 1].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+            idx += 2
+            if code == "R":
+                entries[old_rel] = "deleted"
+            entries[new_rel] = "created"
+            continue
+        if idx >= len(tokens):
+            break
+        rel = tokens[idx].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+        idx += 1
+        if code == "A":
+            entries[rel] = "created"
+        elif code == "D":
+            entries[rel] = "deleted"
+        else:
+            entries[rel] = "modified"
+    return entries
+
+
+def _build_change_items(entries: dict[str, str]) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    for rel in sorted(entries):
+        op = entries[rel]
+        if op not in ("modified", "created", "deleted"):
+            op = "modified"
+        items.append({"path": rel, "status": op, "op": op})
+    return items
+
+
+def get_changed_files(
+    worktree_path: Path,
+    base_commit: str | None = None,
+) -> list[dict[str, str]]:
+    """List modified/created/deleted files inside a worktree.
+
+    When base_commit is provided (and resolves to a commit in this repo), changes
+    are computed relative to that commit, covering committed + uncommitted
+    modifications, deletions, and untracked files. Otherwise falls back to HEAD.
+    """
+    resolved = _resolve_base_commit(worktree_path, base_commit)
+    if resolved is not None:
+        proc = _run_git(
+            worktree_path,
+            [
+                "--literal-pathspecs",
+                "diff",
+                "--name-status",
+                "-z",
+                "--no-color",
+                "--no-ext-diff",
+                resolved,
+            ],
+            check=False,
+            text=False,
+        )
+        if proc.returncode == 0:
+            entries = _parse_name_status_z(proc.stdout)
+            for rel in _list_untracked(worktree_path):
+                if rel not in entries:
+                    entries[rel] = "created"
+                elif entries[rel] == "deleted":
+                    entries[rel] = "modified"
+            return _build_change_items(entries)
+
     proc = _run_git(
         worktree_path,
         ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "-uall"],
@@ -243,16 +436,16 @@ def get_changed_files(worktree_path: Path) -> list[dict[str, str]]:
         text=False,
     )
     parsed = _parse_porcelain_z(proc.stdout)
-    items: list[dict[str, str]] = []
-    for rel, code in sorted(parsed.items()):
+    entries = {}
+    for rel, code in parsed.items():
         if code == "??" or ("A" in code and "D" not in code):
             op = "created"
         elif "D" in code:
             op = "deleted"
         else:
             op = "modified"
-        items.append({"path": rel, "status": code, "op": op})
-    return items
+        entries[rel] = op
+    return _build_change_items(entries)
 
 
 def has_uncommitted_changes(repo_root: Path) -> list[str]:
@@ -279,18 +472,30 @@ def is_file_dirty_in_repo(repo_root: Path, relpath: str) -> bool:
     return bool(_parse_porcelain_z(proc.stdout))
 
 
-def generate_diff(worktree_path: Path, max_bytes: int = 262144) -> dict[str, Any]:
+def generate_diff(
+    worktree_path: Path,
+    max_bytes: int = 262144,
+    base_commit: str | None = None,
+) -> dict[str, Any]:
     """Generate unified diff (including untracked text files) with hard byte truncation."""
-    changes = get_changed_files(worktree_path)
+    changes = get_changed_files(worktree_path, base_commit=base_commit)
+    resolved_base = _resolve_base_commit(worktree_path, base_commit)
+    diff_ref = resolved_base or "HEAD"
+    untracked = _list_untracked(worktree_path)
     chunks: list[str] = []
     oversized_untracked = False
 
-    tracked = _run_git(worktree_path, ["diff", "--no-color", "--no-ext-diff", "HEAD"], check=False, text=True)
+    tracked = _run_git(
+        worktree_path,
+        ["diff", "--no-color", "--no-ext-diff", diff_ref],
+        check=False,
+        text=True,
+    )
     if tracked.stdout:
         chunks.append(tracked.stdout)
 
     for item in changes:
-        if item["op"] != "created" or item["status"] != "??":
+        if item["op"] != "created" or item["path"] not in untracked:
             continue
         target = worktree_path / item["path"]
         try:

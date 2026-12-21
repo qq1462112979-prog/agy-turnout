@@ -234,6 +234,99 @@ class TestWorktreeEphemeral(unittest.TestCase):
             finally:
                 remove_worktree(repo, wt, data_dir=data)
 
+    def test_oversized_dirty_file_warns_in_workspace_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            clean_res = create_worktree("job_warn_clean", repo, data_dir=data)
+            clean_wt = clean_res[0]
+            try:
+                self.assertEqual(clean_res["warnings"], [])
+            finally:
+                remove_worktree(repo, clean_wt, data_dir=data)
+
+            (repo / "big.bin").write_bytes(b"x" * 4096)
+            res = create_worktree("job_warn_oversize", repo, data_dir=data, max_file_bytes=1024)
+            wt, repo_root, commit = res
+            try:
+                self.assertIn("warnings", res)
+                warnings = res["warnings"]
+                self.assertTrue(warnings)
+                self.assertTrue(any("big.bin" in w for w in warnings))
+                self.assertFalse((wt / "big.bin").exists())
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_base_commit_detects_committed_and_uncommitted_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, base_commit = create_worktree("job_commit_base", repo, data_dir=data)
+            try:
+                # Subagent creates/modifies/deletes files and commits inside the worktree.
+                (wt / "mod.txt").write_bytes(b"committed mod\n")
+                (wt / "del.txt").unlink()
+                (wt / "committed_new.txt").write_bytes(b"committed new\n")
+                _git(wt, "add", "-A")
+                _git(wt, "commit", "-m", "subagent commit")
+
+                # Then makes uncommitted modifications/deletions/untracked files.
+                (wt / "mod.txt").write_bytes(b"uncommitted final mod\n")
+                (wt / "keep.txt").unlink()
+                (wt / "uncommitted_new.txt").write_bytes(b"uncommitted new\n")
+
+                changes = get_changed_files(wt, base_commit=base_commit)
+                by_path = {c["path"]: c for c in changes}
+                self.assertEqual(
+                    sorted(by_path),
+                    [
+                        "committed_new.txt",
+                        "del.txt",
+                        "keep.txt",
+                        "mod.txt",
+                        "uncommitted_new.txt",
+                    ],
+                )
+                self.assertEqual(by_path["mod.txt"]["op"], "modified")
+                self.assertEqual(by_path["del.txt"]["op"], "deleted")
+                self.assertEqual(by_path["keep.txt"]["op"], "deleted")
+                self.assertEqual(by_path["committed_new.txt"]["op"], "created")
+                self.assertEqual(by_path["uncommitted_new.txt"]["op"], "created")
+                for item in changes:
+                    self.assertIn(item["status"], {"modified", "created", "deleted"})
+                    self.assertIn(item["op"], {"modified", "created", "deleted"})
+
+                diff = generate_diff(wt, base_commit=base_commit)
+                self.assertEqual(
+                    [f["path"] for f in diff["files"]],
+                    [c["path"] for c in changes],
+                )
+                text = diff["diff"]
+                self.assertIn("+committed new", text)
+                self.assertIn("+uncommitted final mod", text)
+                self.assertIn("+uncommitted new", text)
+                self.assertIn("-head del", text)
+                self.assertIn("-keep", text)
+
+                # Invalid/unreachable base_commit falls back to HEAD without crashing.
+                fallback = get_changed_files(wt, base_commit="0" * 40)
+                self.assertEqual(
+                    sorted(c["path"] for c in fallback),
+                    ["keep.txt", "mod.txt", "uncommitted_new.txt"],
+                )
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
     def test_is_file_dirty_in_repo_git_failure_is_not_fail_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

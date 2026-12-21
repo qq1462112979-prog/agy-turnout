@@ -71,7 +71,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "apply_policy": "review",
     "default_backend": "auto",
     "routing": copy.deepcopy(DEFAULT_ROUTING),
-    "priority": ["opencode", "dsh"],
+    "priority": [],
     "limits": {
         "max_summary_chars": 1500,
         "idle_timeout_sec": DEFAULT_IDLE_TIMEOUT_SEC,
@@ -299,11 +299,40 @@ def normalize_routing(raw: Any) -> dict[str, dict[str, str]]:
     }
 
 
+def _resolve_priority(raw_priority: Any, backends: dict[str, Any]) -> list[str]:
+    """Resolve backend priority: keep explicit user lists, else derive dynamically."""
+    if isinstance(raw_priority, (list, tuple)):
+        explicit = [str(item).strip() for item in raw_priority if str(item).strip()]
+        if explicit:
+            return explicit
+    names: list[str] = []
+    seen: set[str] = set()
+    try:
+        from server.adapters import registered_adapter_types
+
+        adapter_types = registered_adapter_types()
+    except ImportError:
+        adapter_types = []
+    for name in adapter_types:
+        key = str(name).strip()
+        if key and key not in seen:
+            seen.add(key)
+            names.append(key)
+    for name in backends.keys():
+        key = str(name).strip()
+        if key and key not in seen:
+            seen.add(key)
+            names.append(key)
+    return names
+
+
 def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Path]:
     """Return (config, exists, path). Falls back safely to defaults if missing."""
     path = config_path(data_dir)
     if not path.exists():
-        return copy.deepcopy(DEFAULT_CONFIG), False, path
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["priority"] = _resolve_priority([], cfg.get("backends") or {})
+        return cfg, False, path
     try:
         raw = json.loads(read_text_with_retry(path, encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -316,6 +345,7 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     if not isinstance(backends, dict):
         backends = {}
     cfg["backends"] = {name: bcfg for name, bcfg in backends.items() if isinstance(bcfg, dict)}
+    cfg["priority"] = _resolve_priority(raw.get("priority"), cfg["backends"])
     limits = cfg.get("limits")
     if not isinstance(limits, dict):
         limits = {}

@@ -96,6 +96,25 @@ _EXEMPT_PATH_PREFIXES = ("docs/", ".agents/", ".gemini/")
 _FINISHED_JOB_STATUSES = ("completed", "failed", "timed_out", "stopped", "applied", "reverted")
 _STATE_FILENAME = ".turnout_hook_state.json"
 _MAX_STATE_ENTRIES = 200
+_FAILURE_HISTORY_WINDOW_SEC = 1800
+_NATIVE_TOOL_NAMES = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_file",
+        "write_to_file",
+        "invoke_subagent",
+    }
+)
+_NATIVE_TOOL_PREFIXES = (
+    "default_api:",
+    "default_api__",
+    "antigravity:",
+    "antigravity__",
+)
 
 
 def _ready_backends(cfg: dict[str, Any]) -> list[str]:
@@ -412,7 +431,7 @@ def handle_pre_invocation(
             should_inject = True
         elif prev_step is not None and initial_steps is not None and initial_steps < prev_step:
             should_inject = True
-        elif invocation_num == 0 and "/compact" in last_input.lower():
+        elif "/compact" in last_input.lower():
             should_inject = True
         elif (
             invocation_num == 0
@@ -510,10 +529,16 @@ def _extract_turnout_status_call(tool_call: Any) -> tuple[bool, bool, dict[str, 
 
 def _base_tool_name(raw_name: Any) -> str:
     name = str(raw_name or "").strip().lower()
-    if ":" in name:
-        name = name.rsplit(":", 1)[-1]
-    while "__" in name:
-        name = name.rsplit("__", 1)[-1]
+    if name in _NATIVE_TOOL_NAMES:
+        return name
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _NATIVE_TOOL_PREFIXES:
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+                changed = True
+                break
     return name
 
 
@@ -781,6 +806,17 @@ def _recent_host_fallback(conv_id: str, data_dir: Path | None) -> bool:
             return True
         finished: list[dict[str, Any]] = []
         for _, job in matches:
+            job_ts = 0.0
+            for key in ("ended_at", "created_at"):
+                try:
+                    candidate = float(job.get(key) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if candidate > 0:
+                    job_ts = candidate
+                    break
+            if job_ts <= 0 or now - job_ts > _FAILURE_HISTORY_WINDOW_SEC:
+                continue
             status = str(job.get("status") or "")
             if status in _FINISHED_JOB_STATUSES:
                 finished.append(job)

@@ -448,7 +448,7 @@ class OpenCodeAdapter(BackendAdapter):
                 continue
             try:
                 evt = json.loads(stripped)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
             if not isinstance(evt, dict):
                 continue

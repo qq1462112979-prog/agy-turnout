@@ -211,6 +211,12 @@ def resolve_route(
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"未找到后端配置：{requested}")
         if not bcfg.get("enabled", False):
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端未启用：{requested}")
+        btype = str(bcfg.get("type", requested)).strip().lower()
+        if get_adapter(btype) is None:
+            raise TurnoutError(
+                "NO_BACKEND_AVAILABLE",
+                f"后端 {requested} 适配器未注册：{btype}",
+            )
         exe, reason = _resolve_cmd_argv(str(bcfg.get("command", "")))
         if not exe:
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {requested} 不可用：{reason}")

@@ -322,6 +322,95 @@ class TestV14Invocation(unittest.TestCase):
                 self.assertEqual(rc_watch, 1)
                 self.assertIn("任务已结束：failed", buf_watch.getvalue())
 
+    def test_list_active_job_ids_filters_and_sorts(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            self._save_fake_job(
+                data, "job_act_old", status="running", created_at=100.0, conversation_id="conv_a"
+            )
+            self._save_fake_job(
+                data, "job_act_new", status="running", created_at=300.0, conversation_id="conv_b"
+            )
+            self._save_fake_job(
+                data, "job_act_mid", status="running", created_at=200.0, conversation_id="conv_a"
+            )
+            self._save_fake_job(
+                data, "job_act_done", status="completed", created_at=50.0, conversation_id="conv_a"
+            )
+            self._save_fake_job(
+                data, "job_act_failed", status="failed", created_at=60.0, conversation_id="conv_a"
+            )
+            with patch.dict(os.environ, {"AGY_CONVERSATION_ID": ""}, clear=False):
+                self.assertEqual(
+                    jobs.list_active_job_ids(data_dir=data),
+                    ["job_act_old", "job_act_mid", "job_act_new"],
+                )
+                self.assertEqual(
+                    jobs.list_active_job_ids(conversation_id="conv_a", data_dir=data),
+                    ["job_act_old", "job_act_mid"],
+                )
+                self.assertEqual(
+                    jobs.list_active_job_ids(conversation_id="missing", data_dir=data), []
+                )
+            with patch.dict(os.environ, {"AGY_CONVERSATION_ID": "conv_b"}, clear=False):
+                self.assertEqual(
+                    jobs.list_active_job_ids(data_dir=data), ["job_act_new"]
+                )
+                self.assertEqual(
+                    jobs.list_active_job_ids(conversation_id="conv_a", data_dir=data),
+                    ["job_act_old", "job_act_mid"],
+                )
+
+    def test_ctl_await_active_brief_when_running_and_none(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            env = {
+                **os.environ,
+                "AGY_TURNOUT_DATA_DIR": str(data),
+                "AGY_CONVERSATION_ID": "",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                buf_none = io.StringIO()
+                with contextlib.redirect_stdout(buf_none):
+                    rc_none = ctl.main(["await", "--active", "--brief"])
+                self.assertEqual(rc_none, 0)
+                self.assertIn("no active running jobs", buf_none.getvalue())
+
+                buf_none_json = io.StringIO()
+                with contextlib.redirect_stdout(buf_none_json):
+                    rc_none_json = ctl.main(["await", "--active", "--json"])
+                self.assertEqual(rc_none_json, 0)
+                self.assertEqual(
+                    json.loads(buf_none_json.getvalue()),
+                    {"jobs": [], "timed_out": False, "all_ok": True},
+                )
+
+                self._save_fake_job(
+                    data, "job_active_run", status="running", conversation_id="conv_x"
+                )
+                self._save_fake_job(
+                    data, "job_active_done", status="completed", conversation_id="conv_x"
+                )
+                timer = threading.Timer(
+                    0.15, self._mark_completed, args=(data, "job_active_run")
+                )
+                timer.start()
+                try:
+                    buf_running = io.StringIO()
+                    with contextlib.redirect_stdout(buf_running):
+                        rc_running = ctl.main(
+                            ["await", "--active", "--brief", "--timeout", "3"]
+                        )
+                finally:
+                    timer.cancel()
+                self.assertEqual(rc_running, 0)
+                out = buf_running.getvalue()
+                self.assertIn("job=job_active_run", out)
+                self.assertIn("status=completed", out)
+                self.assertNotIn("job_active_done", out)
+
     def test_ctl_idle_boundary_validation(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             data = Path(tmp) / "data"

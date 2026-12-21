@@ -105,8 +105,13 @@ class TestHooks(unittest.TestCase):
             self.assertIn("injectSteps", hook_runner.handle_pre_invocation(base, ddir))
             self.assertEqual(hook_runner.handle_pre_invocation(base, ddir), {})
 
-            non_zero = dict(base, invocationNum=1, lastUserInput="/compact")
-            self.assertEqual(hook_runner.handle_pre_invocation(non_zero, ddir), {})
+            non_zero = dict(base, invocationNum=12, lastUserInput="/compact")
+            non_zero_res = hook_runner.handle_pre_invocation(non_zero, ddir)
+            self.assertIn("injectSteps", non_zero_res)
+            self.assertIn(
+                "[Turnout State]",
+                non_zero_res["injectSteps"][0]["systemMessage"]["systemMessage"],
+            )
 
             compact = dict(base, lastUserInput="please /compact this session")
             res = hook_runner.handle_pre_invocation(compact, ddir)
@@ -1097,6 +1102,105 @@ class TestHooks(unittest.TestCase):
                     ddir,
                 )
                 self.assertEqual(control["decision"], "deny")
+
+    def test_native_gate_failure_history_time_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp) / "data"
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            jobs = ddir / "jobs"
+            jobs.mkdir(parents=True)
+            now = time.time()
+
+            def make_job(
+                job_id: str,
+                conv: str,
+                age_sec: float,
+                *,
+                ended_age: float | None = None,
+            ) -> None:
+                data: dict = {
+                    "conversation_id": conv,
+                    "created_at": now - age_sec,
+                    "status": "failed",
+                }
+                if ended_age is not None:
+                    data["ended_at"] = now - ended_age
+                (jobs / f"{job_id}.json").write_text(
+                    json.dumps(data), encoding="utf-8"
+                )
+
+            make_job("job_old_a", "c-stale-fail", 7200)
+            make_job("job_old_b", "c-stale-fail", 7300)
+            make_job("job_new_a", "c-recent-fail", 120)
+            make_job("job_new_b", "c-recent-fail", 130)
+            make_job("job_ended_old_a", "c-ended-stale", 60, ended_age=7200)
+            make_job("job_ended_old_b", "c-ended-stale", 90, ended_age=7300)
+
+            research = {"TypeName": "research"}
+            with self._ready_gate(ddir, level="max"):
+                stale = hook_runner.handle_pre_tool_use(
+                    self._payload(ws, "invoke_subagent", research, conv="c-stale-fail"),
+                    ddir,
+                )
+                self.assertEqual(stale["decision"], "deny")
+                ended_stale = hook_runner.handle_pre_tool_use(
+                    self._payload(
+                        ws, "invoke_subagent", research, conv="c-ended-stale"
+                    ),
+                    ddir,
+                )
+                self.assertEqual(ended_stale["decision"], "deny")
+                recent = hook_runner.handle_pre_tool_use(
+                    self._payload(
+                        ws, "invoke_subagent", research, conv="c-recent-fail"
+                    ),
+                    ddir,
+                )
+                self.assertEqual(recent, {"decision": "allow"})
+
+    def test_native_gate_third_party_mcp_tools_not_intercepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp) / "data"
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            a_path = str(ws / "src" / "a.py")
+            args = {
+                "Path": a_path,
+                "StartLine": 1,
+                "EndLine": 500,
+                "Target": "old",
+                "Replacement": "new\n" * 500,
+            }
+            self.assertEqual(
+                hook_runner._base_tool_name("mcp__other__read_file"),
+                "mcp__other__read_file",
+            )
+            self.assertEqual(
+                hook_runner._base_tool_name("some_plugin__edit_file"),
+                "some_plugin__edit_file",
+            )
+            for raw, expected in (
+                ("default_api:read_file", "read_file"),
+                ("default_api__read_file", "read_file"),
+                ("antigravity:edit_file", "edit_file"),
+                ("read_file", "read_file"),
+            ):
+                self.assertEqual(hook_runner._base_tool_name(raw), expected, msg=raw)
+
+            with self._ready_gate(ddir, level="max"):
+                for idx, name in enumerate(
+                    (
+                        "mcp__other__read_file",
+                        "some_plugin__edit_file",
+                        "custom__read_file",
+                    )
+                ):
+                    res = hook_runner.handle_pre_tool_use(
+                        self._payload(ws, name, args, conv=f"c-third-party-{idx}"),
+                        ddir,
+                    )
+                    self.assertEqual(res, {"decision": "allow"}, msg=name)
 
     def test_pre_tool_use_native_fail_open_turnout_run_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

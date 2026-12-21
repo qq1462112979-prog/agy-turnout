@@ -35,6 +35,7 @@ from server.jobs import (  # noqa: E402
     diff_job,
     discard_job,
     get_job_status,
+    list_active_job_ids,
     list_jobs,
     stop_job,
     tail_log_chunk,
@@ -136,8 +137,22 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_await(args: argparse.Namespace) -> int:
+    job_ids = [str(jid) for jid in (getattr(args, "job_ids", None) or [])]
+    if getattr(args, "active", False):
+        active_ids = list_active_job_ids(conversation_id=getattr(args, "conv", None))
+        for jid in active_ids:
+            if jid not in job_ids:
+                job_ids.append(jid)
+        if not job_ids:
+            if args.json:
+                _print_json({"jobs": [], "timed_out": False, "all_ok": True})
+            else:
+                print("no active running jobs")
+            return 0
+    if not job_ids:
+        raise TurnoutError("INVALID_ARGUMENT", "请提供至少一个 job_id，或使用 --active 等待运行中任务。")
     res = await_jobs(
-        args.job_ids,
+        job_ids,
         any_mode=args.any,
         timeout_sec=args.timeout,
         tail_chars=args.tail,
@@ -282,7 +297,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("job_id")
 
     p_await = sub.add_parser("await", help="阻塞等待一个或多个任务完成（零轮询）")
-    p_await.add_argument("job_ids", nargs="+")
+    p_await.add_argument("job_ids", nargs="*")
+    p_await.add_argument(
+        "--active",
+        action="store_true",
+        help="自动等待当前所有运行中任务（可按 --conv 或 AGY_CONVERSATION_ID 过滤）",
+    )
+    p_await.add_argument(
+        "--conv",
+        "--conversation",
+        dest="conv",
+        default=None,
+        help="配合 --active 按 conversation_id 过滤运行中任务",
+    )
     p_await.add_argument("--any", action="store_true", help="任一任务完成即返回")
     p_await.add_argument(
         "--timeout",

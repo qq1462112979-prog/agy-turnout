@@ -187,7 +187,7 @@ def _parse_json_object_line(line: str) -> dict[str, Any] | None:
         return None
     try:
         obj = json.loads(stripped)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     return obj if isinstance(obj, dict) else None
 

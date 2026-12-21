@@ -11,6 +11,7 @@ Key verified behaviors:
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import secrets
@@ -73,7 +74,7 @@ def _detail_text(value: Any, limit: int = 800) -> str:
         return value[:limit]
     try:
         return json.dumps(value, ensure_ascii=False)[:limit]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return str(value)[:limit]
 
 
@@ -212,7 +213,15 @@ def _probe_deepseek_api_models(env: dict[str, str], timeout: float = 5.0) -> lis
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (ValueError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+    except (
+        ValueError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        RecursionError,
+        json.JSONDecodeError,
+    ):
         return []
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list):
@@ -388,6 +397,23 @@ class DshAdapter(BackendAdapter):
             choices=(OptionChoice(_DEFAULT_DSH_PROVIDER, "deepseek-official"),),
             placeholder="deepseek-official",
             hint="留空默认 deepseek-official；若模型填写 provider/model 则优先生效",
+        ),
+        OptionSpec(
+            key="profile",
+            label="运行配置（Profile）",
+            kind="combobox",
+            default="headless",
+            choices=(OptionChoice("headless", "headless"),),
+            placeholder="headless",
+            hint="无头后台运行固定为 headless；留空时回退为 headless",
+        ),
+        OptionSpec(
+            key="patch_path",
+            label="附加补丁文件",
+            kind="text",
+            default="",
+            placeholder="可选：自定义 --patch YAML 路径（仅 rw 生效）",
+            hint="仅 rw 生效；留空则不传 --patch",
         ),
     )
 
@@ -736,7 +762,7 @@ class DshAdapter(BackendAdapter):
                 continue
             try:
                 evt = json.loads(stripped)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
             if not isinstance(evt, dict):
                 continue

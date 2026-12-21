@@ -409,6 +409,35 @@ class TestConfig(unittest.TestCase):
         self.assertIsInstance(example, dict)
         self.assertEqual(set(example.keys()), set(config.DEFAULT_CONFIG.keys()))
 
+    def test_default_priority_not_hardcoded_and_user_override_preserved(self) -> None:
+        self.assertEqual(config.DEFAULT_CONFIG["priority"], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            cfg, exists, _ = config.load_config(data)
+            self.assertFalse(exists)
+            self.assertEqual(cfg["priority"], ["opencode", "dsh"])
+
+            (data / "config.json").write_text(
+                json.dumps({"priority": ["custom-b", "custom-a"]}),
+                encoding="utf-8",
+            )
+            cfg2, _, _ = config.load_config(data)
+            self.assertEqual(cfg2["priority"], ["custom-b", "custom-a"])
+
+            (data / "config.json").write_text(
+                json.dumps(
+                    {
+                        "priority": [],
+                        "backends": {
+                            "custom": {"enabled": False, "type": "custom", "command": "custom-cli"}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg3, _, _ = config.load_config(data)
+            self.assertIn("custom", cfg3["priority"])
+
     def test_validate_cli_token_blocks_injection_payloads(self) -> None:
         from server.adapters.base import normalize_exe_prefix, validate_cli_token
 
