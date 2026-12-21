@@ -351,6 +351,35 @@ def _err_result(err: TurnoutError) -> dict[str, Any]:
     }
 
 
+def _parse_bool(value: Any, field: str, default: bool | None = None) -> bool:
+    if value is None:
+        if default is None:
+            raise TurnoutError("INVALID_ARGUMENT", f"{field} 必须为布尔值。")
+        return default
+    if isinstance(value, bool):
+        return value
+    raise TurnoutError("INVALID_ARGUMENT", f"{field} 必须为布尔值。")
+
+
+def _parse_int(
+    value: Any,
+    field: str,
+    *,
+    default: int | None = None,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int | None:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TurnoutError("INVALID_ARGUMENT", f"{field} 必须为整数。")
+    if minimum is not None and value < minimum:
+        raise TurnoutError("INVALID_ARGUMENT", f"{field} 不能小于 {minimum}。")
+    if maximum is not None and value > maximum:
+        raise TurnoutError("INVALID_ARGUMENT", f"{field} 不能大于 {maximum}。")
+    return value
+
+
 _STDOUT_LOCK = threading.Lock()
 
 
@@ -459,17 +488,31 @@ def handle_tool_call(
             return _ok_result(_compact_list_text(res), res)
 
         if name == "turnout_run":
+            use_worktree = _parse_bool(params.get("use_worktree"), "use_worktree", default=True)
+            timeout_sec = _parse_int(
+                params.get("timeout_sec"),
+                "timeout_sec",
+                minimum=10,
+                maximum=1800,
+            )
+            wait_sec = _parse_int(
+                params.get("wait_sec"),
+                "wait_sec",
+                default=10,
+                minimum=0,
+                maximum=300,
+            )
             res = start_job(
                 cwd=str(params.get("cwd", "")),
                 prompt=str(params.get("prompt", "")),
                 backend=str(params.get("backend", "auto")),
                 tier=str(params.get("tier", "cheap")),
                 mode=str(params.get("mode", "ro")),
-                use_worktree=bool(params.get("use_worktree", True)),
+                use_worktree=use_worktree,
                 session_id=params.get("session_id"),
                 conversation_id=params.get("conversation_id") or meta_conv,
-                timeout_sec=int(params["timeout_sec"]) if params.get("timeout_sec") is not None else None,
-                wait_sec=int(params.get("wait_sec", 10)),
+                timeout_sec=timeout_sec,
+                wait_sec=int(wait_sec),
                 task_type=params.get("task_type"),
                 files=params.get("files"),
                 context=params.get("context"),
@@ -480,8 +523,12 @@ def handle_tool_call(
         if name == "turnout_status":
             job_id = params.get("job_id")
             job_ids = params.get("job_ids")
-            wait_sec = int(params.get("wait_sec") or 0)
-            tail_chars = int(params.get("tail_chars", 1500))
+            wait_sec = int(
+                _parse_int(params.get("wait_sec"), "wait_sec", default=0, minimum=0, maximum=300)
+            )
+            tail_chars = int(
+                _parse_int(params.get("tail_chars"), "tail_chars", default=1500, minimum=100, maximum=4000)
+            )
             if isinstance(job_ids, list) and job_ids:
                 if wait_sec > 0:
                     res = await_jobs(
@@ -495,6 +542,7 @@ def handle_tool_call(
                 res = {
                     "jobs": items,
                     "all_done": all(item.get("status") != "running" for item in items),
+                    "any_done": any(item.get("status") != "running" for item in items),
                     "timed_out": False,
                 }
                 return _ok_result("\n---\n".join(_compact_job_text(j) for j in items), res)
@@ -570,6 +618,9 @@ def handle_tool_call(
         if name == "turnout_ui_save_settings":
             secret_result = None
             secret_action = params.get("secret_action")
+            if secret_action is not None and secret_action != "":
+                if secret_action not in ("add", "update", "activate", "delete"):
+                    raise TurnoutError("INVALID_ARGUMENT", f"secret_action 非法：{secret_action}")
             secret_backend = params.get("secret_backend") or params.get("backend")
             if secret_action == "add":
                 secret_result = add_secret_slot(
@@ -738,14 +789,9 @@ def _process_tools_call(msg: dict[str, Any]) -> None:
         _write_json_line(resp)
 
 
-def main() -> int:
-    # Ensure UTF-8 stdio on Windows
-    if hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8")
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="turnout-mcp") as executor:
+def serve_stdio() -> int:
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="turnout-mcp")
+    try:
         for line in sys.stdin:
             stripped = line.strip()
             if not stripped:
@@ -779,7 +825,18 @@ def main() -> int:
             resp = handle_request(msg)
             if resp is not None:
                 _write_json_line(resp)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
     return 0
+
+
+def main() -> int:
+    # Ensure UTF-8 stdio on Windows
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    return serve_stdio()
 
 
 if __name__ == "__main__":

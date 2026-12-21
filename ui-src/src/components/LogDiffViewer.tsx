@@ -12,6 +12,7 @@ import {
   formatTimestamp,
   formatTokens,
   getStatusMeta,
+  isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
 
@@ -173,7 +174,7 @@ export function LogDiffViewer({
   const meta = getStatusMeta(job.status);
   const showStop = job.status === 'running' && Boolean(onStop);
   const showApply = canApplyJob(job) && Boolean(onApply);
-  const applyLabel = isReapplyJob(job) ? '重新应用' : '应用';
+  const applyLabel = isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用';
   const showUndo = canUndoJob(job) && Boolean(onUndo);
   const showDiscard = canDiscardJob(job) && Boolean(onDiscard);
   const hasFooterActions = showStop || showApply || showUndo || showDiscard;

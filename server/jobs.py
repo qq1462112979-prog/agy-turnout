@@ -52,7 +52,7 @@ _ORIG_CREATE_WORKTREE = create_worktree
 TERMINAL_STATUSES = frozenset({"completed", "applied", "reverted", "failed", "timed_out", "stopped", "discarded"})
 _AWAIT_WATCHDOG_BUFFER_SEC = 15
 _MAX_AWAIT_TIMEOUT_SEC = 1800 + _AWAIT_WATCHDOG_BUFFER_SEC
-_DEFAULT_ORPHAN_GRACE_SEC = 3.0
+_DEFAULT_ORPHAN_GRACE_SEC = 15.0
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _MONITOR_THREADS: dict[str, threading.Thread] = {}
@@ -616,18 +616,6 @@ def start_job(
         save_job(job, ddir)
         raise TurnoutError("ADAPTER_ERROR", f"启动外部 CLI 失败：{exc}") from exc
 
-    if use_stdin_pipe and proc.stdin is not None:
-        try:
-            proc.stdin.write((plan.stdin_text or "").encode("utf-8"))
-            proc.stdin.flush()
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-
     job["pid"] = proc.pid
     job["monitor_pid"] = os.getpid()
     save_job(job, ddir)
@@ -638,18 +626,35 @@ def start_job(
     last_activity_wall = [started]
     steps_count = [0]
     last_flush_mono = [time.monotonic()]
+    in_llm_step = [False]
 
-    def _inspect_stream_line(text: str) -> bool:
+    def _inspect_stream_line(text: str) -> tuple[bool, bool]:
         line = text.strip()
-        if line.startswith("{"):
-            try:
-                obj = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                return False
-            if isinstance(obj, dict):
-                ev_type = str(obj.get("type") or "")
-                return ev_type in ("step_finish", "step_end", "turn_end")
-        return False
+        if not line.startswith("{"):
+            return False, False
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            return False, False
+        if not isinstance(obj, dict):
+            return False, False
+        ev_type = str(obj.get("type") or "")
+        if ev_type == "status":
+            phase = str(obj.get("phase") or "")
+            if phase == "step_start":
+                return False, True
+            if phase in ("step_end", "turn_end"):
+                return True, False
+            return False, False
+        if ev_type == "step_start":
+            return False, True
+        if ev_type == "step_finish":
+            return True, False
+        if ev_type in ("step_end", "turn_end"):
+            return True, False
+        if ev_type in ("tool_use", "tool_call", "thinking", "text", "final"):
+            return False, False
+        return False, False
 
     def _pump_stdout() -> None:
         assert proc.stdout is not None
@@ -662,7 +667,9 @@ def start_job(
                     now_mono = time.monotonic()
                     last_activity_mono[0] = now_mono
                     last_activity_wall[0] = time.time()
-                    if _inspect_stream_line(text):
+                    is_step_end, in_step = _inspect_stream_line(text)
+                    in_llm_step[0] = in_step
+                    if is_step_end:
                         steps_count[0] += 1
                     if now_mono - last_flush_mono[0] >= 1.5:
                         last_flush_mono[0] = now_mono
@@ -687,95 +694,101 @@ def start_job(
         timed_out = False
         timeout_reason: str | None = None
         exit_code: int | None = None
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                exit_code = rc
-                break
-            now_mono = time.monotonic()
-            if (now_mono - start_mono) >= timeout_sec:
-                timed_out = True
-                timeout_reason = "hard"
-                terminate_process_tree(proc)
-                exit_code = proc.poll()
-                break
-            if idle_timeout_sec > 0 and (now_mono - last_activity_mono[0]) >= idle_timeout_sec:
-                timed_out = True
-                timeout_reason = "idle"
-                terminate_process_tree(proc)
-                exit_code = proc.poll()
-                break
-            if max_steps > 0 and steps_count[0] >= max_steps:
-                timed_out = True
-                timeout_reason = "max_steps"
-                terminate_process_tree(proc)
-                exit_code = proc.poll()
-                break
-            time.sleep(0.15)
-        reader.join(timeout=2.0)
-
-        with _LOCK:
-            stopped = job_id in _STOP_REQUESTED
-            _STOP_REQUESTED.discard(job_id)
-            _ACTIVE_PROCS.pop(job_id, None)
-
-        finished = time.time()
-        current = load_job(job_id, ddir)
-        current["exit_code"] = exit_code
-        current["finished_at"] = finished
-        current["duration_ms"] = int((finished - started) * 1000)
-        current["steps_count"] = steps_count[0]
-        current["last_activity_at"] = last_activity_wall[0]
-        current["timeout_reason"] = timeout_reason
-
-        parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=max_summary)
-
-        if stopped:
-            current["status"] = "stopped"
-        elif timed_out:
-            current["status"] = "timed_out"
-            if timeout_reason == "idle":
-                current["error"] = {"code": "TIMEOUT", "message": f"子代理连续 {idle_timeout_sec}s 无任何输出（疑似卡死），已自动终止回收。"}
-            elif timeout_reason == "max_steps":
-                current["error"] = {"code": "TIMEOUT", "message": f"子代理执行步数达到上限 {max_steps} 步（疑似陷入循环），已自动终止回收。"}
-            else:
-                current["error"] = {"code": "TIMEOUT", "message": f"任务超过总时长上限 {timeout_sec}s，已自动终止回收。"}
-        elif exit_code == 0:
-            current["status"] = "completed"
-        else:
-            current["status"] = "failed"
-            current["error"] = {"code": "ADAPTER_ERROR", "message": f"外部 CLI 退出码：{exit_code}"}
-            if not stopped and not timed_out and exit_code != 0:
-                hit = detect_limit_error(parsed["summary"])
-                if not hit:
-                    hit = detect_limit_error(read_log_tail(lpath, tail_chars=2000))
-                if hit:
-                    current["error"] = {
-                        "code": "SUBAGENT_LIMIT_REACHED",
-                        "message": f"子代理触发 Token/配额/限流限制（{hit}），建议由主控 AGY 直接接管。",
-                        "fallback_to_host": True,
-                    }
-
-        if wt_path and wt_path.exists():
-            try:
-                current["changed_files"] = [item["path"] for item in get_changed_files(wt_path)]
-            except TurnoutError:
-                pass
-        elif mode == "ro" and repo_root and ro_pre_dirty is not None:
-            try:
-                post_dirty = has_uncommitted_changes(repo_root)
-                new_dirty = sorted(set(post_dirty) - set(ro_pre_dirty))
-                if new_dirty:
-                    current["warning"] = f"只读模式下检测到工作区出现新未提交改动：{new_dirty}"
-            except TurnoutError:
-                pass
-
-        current["summary"] = parsed["summary"]
-        if parsed.get("session_id"):
-            current["session_id"] = parsed["session_id"]
-        if parsed.get("usage") is not None:
-            current["usage"] = parsed["usage"]
+        current: dict[str, Any] | None = None
         try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    exit_code = rc
+                    break
+                now_mono = time.monotonic()
+                if (now_mono - start_mono) >= timeout_sec:
+                    timed_out = True
+                    timeout_reason = "hard"
+                    terminate_process_tree(proc)
+                    exit_code = proc.poll()
+                    break
+                if idle_timeout_sec > 0:
+                    if in_llm_step[0]:
+                        effective_idle = min(timeout_sec, max(idle_timeout_sec * 2, 150))
+                    else:
+                        effective_idle = idle_timeout_sec
+                    if (now_mono - last_activity_mono[0]) >= effective_idle:
+                        timed_out = True
+                        timeout_reason = "idle"
+                        terminate_process_tree(proc)
+                        exit_code = proc.poll()
+                        break
+                if max_steps > 0 and steps_count[0] >= max_steps:
+                    timed_out = True
+                    timeout_reason = "max_steps"
+                    terminate_process_tree(proc)
+                    exit_code = proc.poll()
+                    break
+                time.sleep(0.15)
+            reader.join(timeout=2.0)
+
+            with _LOCK:
+                stopped = job_id in _STOP_REQUESTED
+                _STOP_REQUESTED.discard(job_id)
+                _ACTIVE_PROCS.pop(job_id, None)
+
+            finished = time.time()
+            current = load_job(job_id, ddir)
+            current["exit_code"] = exit_code
+            current["finished_at"] = finished
+            current["duration_ms"] = int((finished - started) * 1000)
+            current["steps_count"] = steps_count[0]
+            current["last_activity_at"] = last_activity_wall[0]
+            current["timeout_reason"] = timeout_reason
+
+            parsed = parse_ndjson_summary(lpath, backend_type=plan.backend_type, tail_chars=max_summary)
+
+            if stopped:
+                current["status"] = "stopped"
+            elif timed_out:
+                current["status"] = "timed_out"
+                if timeout_reason == "idle":
+                    current["error"] = {"code": "TIMEOUT", "message": f"子代理连续 {idle_timeout_sec}s 无任何输出（疑似卡死），已自动终止回收。"}
+                elif timeout_reason == "max_steps":
+                    current["error"] = {"code": "TIMEOUT", "message": f"子代理执行步数达到上限 {max_steps} 步（疑似陷入循环），已自动终止回收。"}
+                else:
+                    current["error"] = {"code": "TIMEOUT", "message": f"任务超过总时长上限 {timeout_sec}s，已自动终止回收。"}
+            elif exit_code == 0:
+                current["status"] = "completed"
+            else:
+                current["status"] = "failed"
+                current["error"] = {"code": "ADAPTER_ERROR", "message": f"外部 CLI 退出码：{exit_code}"}
+                if not stopped and not timed_out and exit_code != 0:
+                    hit = detect_limit_error(parsed["summary"])
+                    if not hit:
+                        hit = detect_limit_error(read_log_tail(lpath, tail_chars=2000))
+                    if hit:
+                        current["error"] = {
+                            "code": "SUBAGENT_LIMIT_REACHED",
+                            "message": f"子代理触发 Token/配额/限流限制（{hit}），建议由主控 AGY 直接接管。",
+                            "fallback_to_host": True,
+                        }
+
+            if wt_path and wt_path.exists():
+                try:
+                    current["changed_files"] = [item["path"] for item in get_changed_files(wt_path)]
+                except TurnoutError:
+                    pass
+            elif mode == "ro" and repo_root and ro_pre_dirty is not None:
+                try:
+                    post_dirty = has_uncommitted_changes(repo_root)
+                    new_dirty = sorted(set(post_dirty) - set(ro_pre_dirty))
+                    if new_dirty:
+                        current["warning"] = f"只读模式下检测到工作区出现新未提交改动：{new_dirty}"
+                except TurnoutError:
+                    pass
+
+            current["summary"] = parsed["summary"]
+            if parsed.get("session_id"):
+                current["session_id"] = parsed["session_id"]
+            if parsed.get("usage") is not None:
+                current["usage"] = parsed["usage"]
             if current.get("status") == "completed":
                 latest_cfg, _, _ = load_config(ddir)
                 if (
@@ -808,20 +821,76 @@ def start_job(
                             current["warning"] = f"{current['warning']}；{warn_msg}"
                         else:
                             current["warning"] = warn_msg
-        finally:
-            save_job(current, ddir)
-            for temp_file in plan.cleanup_files:
+        except Exception as exc:
+            if current is None:
                 try:
-                    Path(temp_file).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            with _LOCK:
-                _MONITOR_THREADS.pop(job_id, None)
+                    current = load_job(job_id, ddir)
+                except Exception:
+                    current = {"job_id": job_id, "status": "failed"}
+            current["status"] = "failed"
+            if not current.get("finished_at"):
+                current["finished_at"] = time.time()
+            if current.get("duration_ms") is None:
+                current["duration_ms"] = int((time.time() - started) * 1000)
+            current["steps_count"] = steps_count[0]
+            current["last_activity_at"] = last_activity_wall[0]
+            if exit_code is not None and current.get("exit_code") is None:
+                current["exit_code"] = exit_code
+            current["error"] = {
+                "code": "INTERNAL_ERROR",
+                "message": f"任务监控线程内部异常：{exc}",
+            }
+        finally:
+            if current is None:
+                try:
+                    current = load_job(job_id, ddir)
+                except Exception:
+                    current = {"job_id": job_id, "status": "failed"}
+            try:
+                with _JOB_IO_LOCK:
+                    path = _job_path(job_id, ddir)
+                    latest: dict[str, Any] | None = None
+                    try:
+                        if path.exists():
+                            raw_latest = json.loads(path.read_text(encoding="utf-8"))
+                            if isinstance(raw_latest, dict):
+                                latest = raw_latest
+                    except (OSError, json.JSONDecodeError):
+                        latest = None
+                    if latest is not None and latest.get("status") == "running":
+                        atomic_write_json(path, current)
+            finally:
+                for temp_file in plan.cleanup_files:
+                    try:
+                        Path(temp_file).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                with _LOCK:
+                    _MONITOR_THREADS.pop(job_id, None)
 
     monitor_thread = threading.Thread(target=_monitor, daemon=True)
     with _LOCK:
         _MONITOR_THREADS[job_id] = monitor_thread
     monitor_thread.start()
+
+    if use_stdin_pipe and proc.stdin is not None:
+        stdin_data = (plan.stdin_text or "").encode("utf-8")
+
+        def _write_stdin() -> None:
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(stdin_data)
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+        stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
+        stdin_thread.start()
 
     if wait_sec > 0:
         monitor_thread.join(timeout=wait_sec)
@@ -837,25 +906,28 @@ def _is_pid_alive(pid: int | None) -> bool:
         import ctypes
         from ctypes import wintypes
 
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+        WAIT_OBJECT_0 = 0x00000000
         ERROR_ACCESS_DENIED = 5
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
 
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
         if not handle:
             return ctypes.get_last_error() == ERROR_ACCESS_DENIED
         try:
-            exit_code = wintypes.DWORD(0)
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            wait_result = kernel32.WaitForSingleObject(handle, 0)
+            if wait_result == WAIT_TIMEOUT:
                 return True
-            return exit_code.value == STILL_ACTIVE
+            if wait_result == WAIT_OBJECT_0:
+                return False
+            return True
         finally:
             kernel32.CloseHandle(handle)
     try:
@@ -936,29 +1008,38 @@ def _try_reconcile_orphaned_job(
     if (now_mono - first_seen) < required_grace:
         return job
 
-    # Re-read right before writing so a last-millisecond _monitor save is never overwritten.
-    latest = load_job(jid, data_dir)
-    if latest.get("status") != "running":
-        dead_since.pop(jid, None)
-        return latest
-
     finished = time.time()
-    created = float(latest.get("created_at") or finished)
-    latest["status"] = "failed"
-    latest["finished_at"] = finished
-    latest["duration_ms"] = max(0, int((finished - created) * 1000))
-    latest["error"] = {
-        "code": "ORPHANED_JOB",
-        "message": f"监控连接已中断且子进程（PID {raw_pid}）已退出，任务已自动标记为失联失败。",
-    }
-    if not latest.get("summary") and latest.get("log_path"):
+    # Atomic read-check-write under _JOB_IO_LOCK: only overwrite if disk status is still 'running'.
+    with _JOB_IO_LOCK:
+        path = _job_path(jid, data_dir)
+        latest: dict[str, Any] | None = None
         try:
-            tail = read_log_tail(Path(str(latest["log_path"])), tail_chars=tail_chars)
-            if tail:
-                latest["summary"] = tail
-        except OSError:
-            pass
-    save_job(latest, data_dir)
+            if path.exists():
+                raw_latest = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw_latest, dict):
+                    latest = raw_latest
+        except (OSError, json.JSONDecodeError):
+            latest = None
+        if latest is None or latest.get("status") != "running":
+            dead_since.pop(jid, None)
+            return latest if latest is not None else job
+
+        created = float(latest.get("created_at") or finished)
+        latest["status"] = "failed"
+        latest["finished_at"] = finished
+        latest["duration_ms"] = max(0, int((finished - created) * 1000))
+        latest["error"] = {
+            "code": "ORPHANED_JOB",
+            "message": f"监控连接已中断且子进程（PID {raw_pid}）已退出，任务已自动标记为失联失败。",
+        }
+        if not latest.get("summary") and latest.get("log_path"):
+            try:
+                tail = read_log_tail(Path(str(latest["log_path"])), tail_chars=tail_chars)
+                if tail:
+                    latest["summary"] = tail
+            except OSError:
+                pass
+        atomic_write_json(path, latest)
     dead_since.pop(jid, None)
     return latest
 
@@ -1120,6 +1201,8 @@ def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     job = load_job(job_id, data_dir)
     if job["status"] == "running":
         raise TurnoutError("INVALID_STATE", "运行中的任务请先执行 stop。")
+    if job["status"] == "applied":
+        raise TurnoutError("INVALID_STATE", "已合入的任务请先执行 undo 撤回后再丢弃。")
     wt = job.get("worktree_path")
     rr = job.get("repo_root")
     if wt:

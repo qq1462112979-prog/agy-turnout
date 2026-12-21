@@ -12,13 +12,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
-
-from server.config import TurnoutError, atomic_write_json, atomic_write_text, get_data_dir
 
 ALLOWED_SECRET_KEYS = frozenset({"DEEPSEEK_API_KEY", "OPENCODE_API_KEY"})
 FORBIDDEN_ENV_KEYS = frozenset(
@@ -40,12 +39,20 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHONSTARTUP",
+        "PYTHONWARNINGS",
         "NODE_OPTIONS",
         "NODE_PATH",
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
         "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "SSLKEYLOGFILE",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
@@ -61,6 +68,7 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "LC_ALL",
     }
 )
+FORBIDDEN_ENV_PREFIXES = ("AGY_TURNOUT_", "TURNOUT_", "LD_", "DYLD_")
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _BACKEND_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -68,12 +76,28 @@ _SLOT_ID_RE = re.compile(r"^sec_[a-f0-9]{8,16}$")
 _VAULT_LOCK = threading.RLock()
 
 
+def _config():
+    """Lazy import server.config to avoid a circular import at module load time."""
+    from server import config as config_module
+
+    return config_module
+
+
+def is_forbidden_env_key(key: str) -> bool:
+    clean = str(key or "").strip().upper()
+    if not clean:
+        return False
+    if clean in FORBIDDEN_ENV_KEYS:
+        return True
+    return any(clean.startswith(prefix) for prefix in FORBIDDEN_ENV_PREFIXES)
+
+
 def secrets_env_path(data_dir: Path | None = None) -> Path:
-    return (data_dir or get_data_dir()) / ".env"
+    return (data_dir or _config().get_data_dir()) / ".env"
 
 
 def secrets_vault_path(data_dir: Path | None = None) -> Path:
-    return (data_dir or get_data_dir()) / "secrets_vault.json"
+    return (data_dir or _config().get_data_dir()) / "secrets_vault.json"
 
 
 def allowed_secret_keys() -> frozenset[str]:
@@ -106,16 +130,16 @@ def _infer_backend_for_env_key(env_key: str) -> str:
 def validate_secret_key(key: str, *, allow_custom: bool = True) -> str:
     clean = str(key or "").strip().upper()
     if not _ENV_KEY_RE.match(clean):
-        raise TurnoutError(
+        raise _config().TurnoutError(
             "INVALID_ARGUMENT",
             f"凭据环境变量名格式不合法：{key}（仅限大写字母、数字与下划线，如 OPENAI_API_KEY）",
         )
-    if clean in FORBIDDEN_ENV_KEYS or clean.startswith("TURNOUT_"):
-        raise TurnoutError("INVALID_ARGUMENT", f"禁止将系统/宿主关键环境变量用作凭据键名：{clean}")
+    if is_forbidden_env_key(clean):
+        raise _config().TurnoutError("INVALID_ARGUMENT", f"禁止将系统/宿主关键环境变量用作凭据键名：{clean}")
     if not allow_custom:
         allowed = allowed_secret_keys()
         if clean not in allowed:
-            raise TurnoutError(
+            raise _config().TurnoutError(
                 "INVALID_ARGUMENT",
                 f"不支持的凭据键名：{key}（目前支持：{', '.join(sorted(allowed))}）",
             )
@@ -129,16 +153,16 @@ def _normalize_backend_scope(backend: str | None, env_key: str) -> str:
     if raw == "*":
         return "*"
     if not _BACKEND_SCOPE_RE.match(raw):
-        raise TurnoutError("INVALID_ARGUMENT", f"非法的后端作用域：{backend}")
+        raise _config().TurnoutError("INVALID_ARGUMENT", f"非法的后端作用域：{backend}")
     return raw
 
 
 def _validate_secret_value(value: str, *, empty_msg: str = "密钥值不能为空。") -> str:
     clean_val = str(value or "").strip()
     if not clean_val:
-        raise TurnoutError("INVALID_ARGUMENT", empty_msg)
+        raise _config().TurnoutError("INVALID_ARGUMENT", empty_msg)
     if "\n" in clean_val or "\r" in clean_val:
-        raise TurnoutError("INVALID_ARGUMENT", "密钥值不能包含换行符。")
+        raise _config().TurnoutError("INVALID_ARGUMENT", "密钥值不能包含换行符。")
     return clean_val
 
 
@@ -154,7 +178,7 @@ def _read_legacy_env(data_dir: Path | None = None) -> dict[str, str]:
                 continue
             k, v = line.split("=", 1)
             key = k.strip().upper()
-            if not _ENV_KEY_RE.match(key) or key in FORBIDDEN_ENV_KEYS or key.startswith("TURNOUT_"):
+            if not _ENV_KEY_RE.match(key) or is_forbidden_env_key(key):
                 continue
             val = v.strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
@@ -173,7 +197,7 @@ def _write_env_file(secrets_map: dict[str, str], data_dir: Path | None = None) -
         val = secrets_map[k].replace("\r", "").replace("\n", "")
         if val:
             lines.append(f"{k}={val}")
-    atomic_write_text(path, "\n".join(lines) + "\n")
+    _config().atomic_write_text(path, "\n".join(lines) + "\n")
     if os.name != "nt":
         try:
             os.chmod(path, 0o600)
@@ -187,35 +211,45 @@ def _load_vault_slots(data_dir: Path | None = None) -> list[dict[str, Any]]:
     if vpath.exists():
         try:
             raw = json.loads(vpath.read_text(encoding="utf-8"))
-            slots = raw.get("slots") if isinstance(raw, dict) else []
-            if isinstance(slots, list):
-                cleaned: list[dict[str, Any]] = []
-                for item in slots:
-                    if not isinstance(item, dict):
-                        continue
-                    sid = str(item.get("id") or "").strip()
-                    env_key = str(item.get("env_key") or "").strip().upper()
-                    val = str(item.get("value") or "").strip()
-                    if not sid or not env_key or not val:
-                        continue
-                    if not _ENV_KEY_RE.match(env_key) or env_key in FORBIDDEN_ENV_KEYS:
-                        continue
-                    cleaned.append(
-                        {
-                            "id": sid,
-                            "backend": str(item.get("backend") or _infer_backend_for_env_key(env_key)).strip().lower()
-                            or "*",
-                            "env_key": env_key,
-                            "label": str(item.get("label") or "密钥 1").strip()[:40] or "密钥 1",
-                            "value": val,
-                            "active": bool(item.get("active", False)),
-                            "created_at": float(item.get("created_at") or time.time()),
-                            "updated_at": float(item.get("updated_at") or time.time()),
-                        }
-                    )
-                return cleaned
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            _backup_corrupt_vault(vpath)
+            raise _config().TurnoutError(
+                "CONFIG_INVALID",
+                f"secrets_vault.json 解析失败，已保留备份以避免覆盖丢失槽位：{exc}",
+                {"path": str(vpath)},
+            ) from exc
+        if not isinstance(raw, dict) or not isinstance(raw.get("slots"), list):
+            _backup_corrupt_vault(vpath)
+            raise _config().TurnoutError(
+                "CONFIG_INVALID",
+                "secrets_vault.json 结构无效（需为包含 slots 列表的 JSON 对象），已保留备份以避免覆盖丢失槽位。",
+                {"path": str(vpath)},
+            )
+        cleaned: list[dict[str, Any]] = []
+        for item in raw["slots"]:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or "").strip()
+            env_key = str(item.get("env_key") or "").strip().upper()
+            val = str(item.get("value") or "").strip()
+            if not sid or not env_key or not val:
+                continue
+            if not _ENV_KEY_RE.match(env_key) or is_forbidden_env_key(env_key):
+                continue
+            cleaned.append(
+                {
+                    "id": sid,
+                    "backend": str(item.get("backend") or _infer_backend_for_env_key(env_key)).strip().lower()
+                    or "*",
+                    "env_key": env_key,
+                    "label": str(item.get("label") or "密钥 1").strip()[:40] or "密钥 1",
+                    "value": val,
+                    "active": bool(item.get("active", False)),
+                    "created_at": float(item.get("created_at") or time.time()),
+                    "updated_at": float(item.get("updated_at") or time.time()),
+                }
+            )
+        return cleaned
 
     legacy = _read_legacy_env(data_dir)
     if not legacy:
@@ -238,9 +272,18 @@ def _load_vault_slots(data_dir: Path | None = None) -> list[dict[str, Any]]:
     return migrated
 
 
+def _backup_corrupt_vault(vpath: Path) -> Path:
+    backup = vpath.with_name(vpath.name + ".corrupt")
+    try:
+        shutil.copyfile(vpath, backup)
+    except OSError:
+        pass
+    return backup
+
+
 def _save_vault_slots(slots: list[dict[str, Any]], data_dir: Path | None = None) -> Path:
     vpath = secrets_vault_path(data_dir)
-    atomic_write_json(vpath, {"version": 1, "slots": slots})
+    _config().atomic_write_json(vpath, {"version": 1, "slots": slots})
     if os.name != "nt":
         try:
             os.chmod(vpath, 0o600)
@@ -345,12 +388,12 @@ def update_secret_slot(
 ) -> dict[str, Any]:
     sid = str(slot_id or "").strip()
     if not _SLOT_ID_RE.match(sid):
-        raise TurnoutError("INVALID_ARGUMENT", f"非法的凭据槽位 ID：{slot_id}")
+        raise _config().TurnoutError("INVALID_ARGUMENT", f"非法的凭据槽位 ID：{slot_id}")
     with _VAULT_LOCK:
         slots = _load_vault_slots(data_dir)
         target = next((s for s in slots if s["id"] == sid), None)
         if target is None:
-            raise TurnoutError("INVALID_ARGUMENT", f"未找到凭据槽位：{sid}")
+            raise _config().TurnoutError("INVALID_ARGUMENT", f"未找到凭据槽位：{sid}")
         if value is not None:
             target["value"] = _validate_secret_value(value, empty_msg="密钥值不能为空；如需删除请使用删除操作。")
         if label is not None:
@@ -365,12 +408,12 @@ def update_secret_slot(
 def activate_secret_slot(slot_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     sid = str(slot_id or "").strip()
     if not _SLOT_ID_RE.match(sid):
-        raise TurnoutError("INVALID_ARGUMENT", f"非法的凭据槽位 ID：{slot_id}")
+        raise _config().TurnoutError("INVALID_ARGUMENT", f"非法的凭据槽位 ID：{slot_id}")
     with _VAULT_LOCK:
         slots = _load_vault_slots(data_dir)
         target = next((s for s in slots if s["id"] == sid), None)
         if target is None:
-            raise TurnoutError("INVALID_ARGUMENT", f"未找到凭据槽位：{sid}")
+            raise _config().TurnoutError("INVALID_ARGUMENT", f"未找到凭据槽位：{sid}")
         for s in slots:
             if s["backend"] == target["backend"] and s["env_key"] == target["env_key"]:
                 s["active"] = s["id"] == sid
@@ -382,12 +425,12 @@ def activate_secret_slot(slot_id: str, data_dir: Path | None = None) -> dict[str
 def delete_secret_slot(slot_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     sid = str(slot_id or "").strip()
     if not _SLOT_ID_RE.match(sid):
-        raise TurnoutError("INVALID_ARGUMENT", f"非法的凭据槽位 ID：{slot_id}")
+        raise _config().TurnoutError("INVALID_ARGUMENT", f"非法的凭据槽位 ID：{slot_id}")
     with _VAULT_LOCK:
         slots = _load_vault_slots(data_dir)
         target = next((s for s in slots if s["id"] == sid), None)
         if target is None:
-            raise TurnoutError("INVALID_ARGUMENT", f"未找到凭据槽位：{sid}")
+            raise _config().TurnoutError("INVALID_ARGUMENT", f"未找到凭据槽位：{sid}")
         was_active = bool(target.get("active"))
         remaining = [s for s in slots if s["id"] != sid]
         if was_active:

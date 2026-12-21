@@ -22,7 +22,20 @@ from server.adapters.base import (
 )
 from server.config import TurnoutError, resolve_executable
 
-_DANGEROUS_RO_FLAGS = frozenset({"--auto", "--yes", "-y", "--yolo", "--dangerously-skip-permissions"})
+_DANGEROUS_RO_FLAGS = frozenset(
+    {
+        "--auto",
+        "--yes",
+        "-y",
+        "--yolo",
+        "--dangerously-skip-permissions",
+        "--permission-mode",
+        "--approval-policy",
+        "--agent",
+        "--patch",
+        "--add-dir",
+    }
+)
 _REGISTRY: dict[str, BackendAdapter] = {}
 
 
@@ -74,8 +87,9 @@ def get_secret_specs() -> list[dict[str, Any]]:
 def get_allowed_mode_options(adapter_type: str | None = None) -> set[str]:
     if adapter_type:
         adapter = get_adapter(adapter_type)
-        if adapter is not None:
-            return adapter.allowed_option_keys()
+        if adapter is None:
+            return set()
+        return adapter.allowed_option_keys()
     opts: set[str] = set()
     for adapter in _REGISTRY.values():
         opts.update(adapter.allowed_option_keys())
@@ -276,7 +290,8 @@ def _filter_extra_args(extra_args: Any, mode: str) -> list[str]:
     result: list[str] = []
     for item in extra_args:
         arg = str(item)
-        if mode == "ro" and arg in _DANGEROUS_RO_FLAGS:
+        flag = arg.split("=", 1)[0].strip()
+        if mode == "ro" and flag in _DANGEROUS_RO_FLAGS:
             raise TurnoutError("ADAPTER_ERROR", f"只读模式（mode='ro'）禁止在 extra_args 中传入写授权标志：{arg}")
         result.append(arg)
     return result

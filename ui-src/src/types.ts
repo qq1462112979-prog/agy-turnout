@@ -16,6 +16,7 @@ export interface LimitsConfig {
   default_timeout_sec: number;
   max_steps?: number;
   headless_preamble?: boolean;
+  worktree_base?: 'workspace' | 'head';
 }
 export type JobStatus =
   | 'queued'
@@ -103,6 +104,7 @@ export interface JobRecord {
   model?: string;
   tier?: 'cheap' | 'strong' | string;
   mode?: 'ro' | 'rw' | string;
+  task_type?: string | null;
   cwd?: string;
   prompt?: string;
   prompt_preview?: string;
@@ -115,6 +117,7 @@ export interface JobRecord {
   duration_ms?: number | null;
   exit_code?: number | null;
   use_worktree?: boolean;
+  worktree_base?: string | null;
   worktree_path?: string | null;
   changed_files?: string[];
   summary?: string;

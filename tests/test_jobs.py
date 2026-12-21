@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -8,6 +9,12 @@ from server import adapters, config, jobs
 
 
 class TestJobs(unittest.TestCase):
+    def setUp(self) -> None:
+        depth_env = mock.patch.dict(os.environ, {}, clear=False)
+        depth_env.start()
+        os.environ.pop("AGY_TURNOUT_DEPTH", None)
+        self.addCleanup(depth_env.stop)
+
     def _write_cfg(self, data_dir: Path) -> None:
         cfg = {
             "version": 1,

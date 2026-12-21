@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,7 @@ def _create_ephemeral_base_commit(
             _run_git(
                 repo_root,
                 [
+                    "--literal-pathspecs",
                     "-c",
                     "core.autocrlf=false",
                     "-c",
@@ -126,6 +128,7 @@ def _create_ephemeral_base_commit(
             _run_git(
                 repo_root,
                 [
+                    "--literal-pathspecs",
                     "rm",
                     "--cached",
                     "--ignore-unmatch",
@@ -211,7 +214,12 @@ def _parse_porcelain_z(raw: bytes) -> dict[str, str]:
 
 def get_changed_files(worktree_path: Path) -> list[dict[str, str]]:
     """List modified/created/deleted files inside a worktree relative to its HEAD."""
-    proc = _run_git(worktree_path, ["status", "--porcelain=v1", "-z", "-uall"], check=True, text=False)
+    proc = _run_git(
+        worktree_path,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "-uall"],
+        check=True,
+        text=False,
+    )
     parsed = _parse_porcelain_z(proc.stdout)
     items: list[dict[str, str]] = []
     for rel, code in sorted(parsed.items()):
@@ -226,14 +234,26 @@ def get_changed_files(worktree_path: Path) -> list[dict[str, str]]:
 
 
 def has_uncommitted_changes(repo_root: Path) -> list[str]:
-    proc = _run_git(repo_root, ["status", "--porcelain=v1", "-z", "-uall"], check=True, text=False)
+    proc = _run_git(
+        repo_root,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "-uall"],
+        check=True,
+        text=False,
+    )
     return sorted(_parse_porcelain_z(proc.stdout).keys())
 
 
 def is_file_dirty_in_repo(repo_root: Path, relpath: str) -> bool:
-    proc = _run_git(repo_root, ["status", "--porcelain=v1", "-z", "--", relpath], check=False, text=False)
+    proc = _run_git(
+        repo_root,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--", relpath],
+        check=False,
+        text=False,
+    )
     if proc.returncode != 0:
-        return False
+        raw_err = proc.stderr or ""
+        err = raw_err if isinstance(raw_err, str) else raw_err.decode("utf-8", errors="replace")
+        raise TurnoutError("WORKTREE_ERROR", f"检测主工作区文件状态失败：{relpath}：{err.strip()}")
     return bool(_parse_porcelain_z(proc.stdout))
 
 
@@ -241,6 +261,7 @@ def generate_diff(worktree_path: Path, max_bytes: int = 262144) -> dict[str, Any
     """Generate unified diff (including untracked text files) with hard byte truncation."""
     changes = get_changed_files(worktree_path)
     chunks: list[str] = []
+    oversized_untracked = False
 
     tracked = _run_git(worktree_path, ["diff", "--no-color", "--no-ext-diff", "HEAD"], check=False, text=True)
     if tracked.stdout:
@@ -250,16 +271,38 @@ def generate_diff(worktree_path: Path, max_bytes: int = 262144) -> dict[str, Any
         if item["op"] != "created" or item["status"] != "??":
             continue
         target = worktree_path / item["path"]
-        if not target.is_file():
+        try:
+            st = target.lstat()
+        except OSError:
             continue
-        raw = target.read_bytes()
+        if stat.S_ISLNK(st.st_mode):
+            chunks.append(
+                f"diff --git a/{item['path']} b/{item['path']}\n"
+                f"... [symlink omitted: {item['path']}]\n"
+            )
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            chunks.append(
+                f"diff --git a/{item['path']} b/{item['path']}\n"
+                f"... [non-regular file omitted: {item['path']}]\n"
+            )
+            continue
+        with target.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        file_truncated = len(raw) > max_bytes
+        if file_truncated:
+            raw = raw[:max_bytes]
+            oversized_untracked = True
         if b"\x00" in raw[:8192]:
-            chunks.append(f"diff --git a/{item['path']} b/{item['path']}\nBinary file {item['path']} added ({len(raw)} bytes)\n")
+            chunks.append(
+                f"diff --git a/{item['path']} b/{item['path']}\n"
+                f"Binary file {item['path']} added ({st.st_size} bytes)\n"
+            )
             continue
         text = raw.decode("utf-8", errors="replace")
         lines = text.splitlines()
         body = "\n".join(f"+{line}" for line in lines)
-        chunks.append(
+        chunk = (
             f"diff --git a/{item['path']} b/{item['path']}\n"
             f"new file mode 100644\n"
             f"--- /dev/null\n"
@@ -267,10 +310,13 @@ def generate_diff(worktree_path: Path, max_bytes: int = 262144) -> dict[str, Any
             f"@@ -0,0 +1,{len(lines)} @@\n"
             f"{body}\n"
         )
+        if file_truncated:
+            chunk += f"... [untracked file truncated at {max_bytes} bytes]\n"
+        chunks.append(chunk)
 
     full = "\n".join(chunks)
     encoded = full.encode("utf-8")
-    truncated = False
+    truncated = oversized_untracked
     if len(encoded) > max_bytes:
         full = encoded[:max_bytes].decode("utf-8", errors="ignore") + "\n... [diff truncated]\n"
         truncated = True
@@ -282,13 +328,43 @@ def generate_diff(worktree_path: Path, max_bytes: int = 262144) -> dict[str, Any
     }
 
 
+def _handle_remove_readonly(func: Any, path: str, exc_info: Any) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    func(path)
+
+
+def _is_safe_removal_target(repo_resolved: Path, target_resolved: Path) -> bool:
+    if target_resolved == repo_resolved:
+        return False
+    # Refuse deleting any ancestor of the repository root.
+    if target_resolved in repo_resolved.parents:
+        return False
+    # Refuse deleting a filesystem anchor such as "/" or "C:\\".
+    if target_resolved == Path(target_resolved.anchor):
+        return False
+    return True
+
+
 def remove_worktree(repo_root: Path, worktree_path: Path) -> None:
+    try:
+        repo_resolved = repo_root.resolve()
+        target_resolved = worktree_path.resolve()
+    except OSError as exc:
+        raise TurnoutError("WORKTREE_ERROR", f"无法解析 Worktree 路径：{exc}") from exc
+    if not _is_safe_removal_target(repo_resolved, target_resolved):
+        raise TurnoutError("WORKTREE_ERROR", f"拒绝删除不安全的 Worktree 路径：{worktree_path}")
     if repo_root.exists():
         proc = _run_git(repo_root, ["worktree", "remove", "--force", str(worktree_path)], check=False)
         if proc.returncode == 0:
             _run_git(repo_root, ["worktree", "prune"], check=False)
             return
     if worktree_path.exists():
-        shutil.rmtree(worktree_path, ignore_errors=False)
+        try:
+            shutil.rmtree(worktree_path, onerror=_handle_remove_readonly)
+        except OSError as exc:
+            raise TurnoutError("WORKTREE_ERROR", f"删除 Worktree 失败：{worktree_path}：{exc}") from exc
     if repo_root.exists():
         _run_git(repo_root, ["worktree", "prune"], check=False)

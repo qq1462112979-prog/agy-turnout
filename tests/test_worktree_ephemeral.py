@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from server.config import TurnoutError
 from server.snapshot import apply_worktree_changes, sha256_file, undo_snapshot
@@ -12,6 +13,7 @@ from server.worktree import (
     get_changed_files,
     get_head_commit,
     has_uncommitted_changes,
+    is_file_dirty_in_repo,
     remove_worktree,
 )
 
@@ -231,6 +233,89 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertEqual(get_changed_files(wt), [])
             finally:
                 remove_worktree(repo, wt)
+
+    def test_is_file_dirty_in_repo_git_failure_is_not_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            failed = subprocess.CompletedProcess(
+                args=["git"], returncode=128, stdout=b"", stderr=b"fatal: simulated git failure"
+            )
+            with mock.patch("server.worktree._run_git", return_value=failed):
+                with self.assertRaises(TurnoutError) as ctx:
+                    is_file_dirty_in_repo(repo, "mod.txt")
+            self.assertEqual(ctx.exception.code, "WORKTREE_ERROR")
+
+            # A real non-repository directory also raises instead of returning False.
+            not_repo = base / "not_repo"
+            not_repo.mkdir()
+            with self.assertRaises(TurnoutError) as ctx2:
+                is_file_dirty_in_repo(not_repo, "anything.txt")
+            self.assertEqual(ctx2.exception.code, "WORKTREE_ERROR")
+
+    def test_generate_diff_bounds_large_untracked_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_diff_big", repo, data_dir=data)
+            try:
+                (wt / "big_untracked.txt").write_bytes(b"A" * 5000 + b"\n")
+                diff = generate_diff(wt, max_bytes=1024)
+                self.assertTrue(diff["truncated"])
+                self.assertIn("big_untracked.txt", diff["diff"])
+                self.assertNotIn("A" * 2000, diff["diff"])
+                self.assertLessEqual(
+                    len(diff["diff"].encode("utf-8")),
+                    1024 + len("\n... [diff truncated]\n"),
+                )
+            finally:
+                remove_worktree(repo, wt)
+
+    def test_generate_diff_does_not_follow_untracked_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+            secret = base / "secret.txt"
+            secret.write_bytes(b"SECRET_SYMLINK_TARGET_CONTENT\n")
+
+            wt, repo_root, commit = create_worktree("job_diff_link", repo, data_dir=data)
+            try:
+                link = wt / "leak_link.txt"
+                try:
+                    link.symlink_to(secret)
+                except (OSError, NotImplementedError):
+                    self.skipTest("当前环境不支持创建符号链接")
+                diff = generate_diff(wt)
+                self.assertIn("symlink omitted", diff["diff"])
+                self.assertNotIn("SECRET_SYMLINK_TARGET_CONTENT", diff["diff"])
+            finally:
+                remove_worktree(repo, wt)
+
+    def test_remove_worktree_refuses_repo_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+
+            with self.assertRaises(TurnoutError) as ctx:
+                remove_worktree(repo, repo)
+            self.assertEqual(ctx.exception.code, "WORKTREE_ERROR")
+            self.assertTrue((repo / "mod.txt").exists())
 
 
 if __name__ == "__main__":

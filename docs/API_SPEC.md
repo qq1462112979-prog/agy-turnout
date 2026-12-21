@@ -1,7 +1,7 @@
 # agy-turnout 契约规范（MCP / App UI / CLI / Config / Snapshot）
 
 > 本文件是跨模块联调与协议实现的唯一事实来源（SSOT）。任何工具名、参数、返回结构、字段名或错误码变更必须同步更新本文件。
-> **状态**：v1.3 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / App UI / CLI / 双后端契约均已实测验证）。
+> **状态**：v1.4.1 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / App UI / CLI / 双后端契约均已实测验证）。
 
 ---
 
@@ -64,7 +64,11 @@
   "apply_policy": "review",
   "view_mode": "minimal",
   "default_backend": "auto",
-  "routing": { "cheap": "auto", "strong": "auto", "ro": "auto" },
+  "routing": {
+    "cheap": { "backend": "auto", "model": "" },
+    "strong": { "backend": "auto", "model": "" },
+    "ro": { "backend": "follow_cheap", "model": "" }
+  },
   "config_path": "/path/to/plugin-data/config.json",
   "config_exists": true,
   "backends": [
@@ -104,7 +108,7 @@
 | `timeout_sec` | integer | 否 | `300` | 超时秒数（`10..1800`）。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..300`；并行批量派发建议 `0` 并配合 `turnoutctl await` 后台自动唤醒）。 |
 
-- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`prompt_preview`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`。
+- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`conversation_id`、`repo_root`、`worktree_path`、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`、`changed_files`、`summary`、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`。
 - **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`session=<id>`（当存在外部会话 ID 时）、`summary`（<= 1500 字符）与必要提示（CLI 下含 `ctl_hint`）。
 - **会话续接与嵌套防护（v1.1）**：
   - 传入 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
@@ -137,7 +141,7 @@
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `apply_policy?`, `view_mode?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，`apply_policy` 支持 `review`/`auto_apply`，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `limits?`, `backend?`, `enabled?`, `default_model?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置（含兜底模型 `default_model`）、统一任务路由表（`routing.{cheap,strong,ro}` 支持 `{backend, model}` 原子绑定与旧字符串兼容）及双时钟看门狗/交接上限（`limits.{idle_timeout_sec,default_timeout_sec,max_steps,headless_preamble}`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（零回显）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `limits?`, `backend?`, `enabled?`, `default_model?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置（含兜底模型 `default_model`）、统一任务路由表（`routing.{cheap,strong,ro}` 支持 `{backend, model}` 原子绑定与旧字符串兼容）及双时钟看门狗/交接上限（`limits.{idle_timeout_sec,default_timeout_sec,max_steps,headless_preamble,worktree_base}`，其中 `worktree_base` 支持 `workspace`（默认）/`head`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（零回显）。 |
 
 ---
 
@@ -284,7 +288,10 @@ running --(stop)--> stopped --(discard)--> discarded
 
 | 错误码 | 说明 |
 | :--- | :--- |
-| `CONFIG_MISSING` | `${PLUGIN_DATA}/config.json` 尚未初始化。 |
+| `CONFIG_MISSING` | `${PLUGIN_DATA}/config.json` 尚未初始化（缺省时自动回落默认配置）。 |
+| `CONFIG_INVALID` | `config.json` 存在但无法解析、顶层非对象或结构非法。 |
+| `INVALID_ARGUMENT` | 工具/CLI 参数非法（如未知工具、不支持的模式/路由/限额取值、非法 `task_type` 等）。 |
+| `INTERNAL_ERROR` | 服务端未捕获内部异常或 App UI 资源缺失。 |
 | `NO_BACKEND_AVAILABLE` | 无已启用且本机可用的后端 CLI。 |
 | `INVALID_CWD` | `cwd` 非绝对路径、不存在或不是目录。 |
 | `WORKTREE_ERROR` | 目标非 Git 仓库、无初始提交或 Worktree 创建失败。 |
@@ -294,7 +301,7 @@ running --(stop)--> stopped --(discard)--> discarded
 | `APPLY_CONFLICT` | 合入目标文件在主工作区存在未提交冲突改动。 |
 | `UNDO_CONFLICT` | 合入后文件已被人工修改，默认阻止覆盖式撤回。 |
 | `SNAPSHOT_MISSING` | 快照元数据缺失或已过期被清理。 |
-| `SNAPSHOT_LIMIT_EXCEEDED` | 改动文件超出快照单文件大小保护上限（拟新增）。 |
+| `SNAPSHOT_LIMIT_EXCEEDED` | 改动文件超出快照单文件大小保护上限。 |
 | `ADAPTER_ERROR` | 适配器参数构造失败或外部 CLI 不兼容。 |
 | `RECURSION_LIMIT` | 检测到 `AGY_TURNOUT_DEPTH` 达到 `limits.max_recursion_depth` 上限，拦截嵌套递归委派。 |
 | `TIMEOUT` | 任务超过 `timeout_sec` 被强杀回收。 |

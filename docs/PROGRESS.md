@@ -4,10 +4,10 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.0 调用架构全面升级落地：零轮询事件唤醒（`turnoutctl await` 后台自动唤醒、动态对齐 `max(job.timeout_sec)+15s` 与 `ORPHANED_JOB` 孤儿进程自愈 + `wait_sec` 上限 300s + 批量/阻塞 `turnout_status`）、Antigravity 生命周期 `hooks.json` + `server/hook_runner.py`（`PreInvocation` 变更去重注入状态 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`，临时 `GIT_INDEX_FILE` + `git commit-tree` + 非 `HEAD` 原始字节冲突校验）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级；73/73 单测全过并同步本机插件目录。
+- **当前阶段**：v1.4.1 安全与稳定性全面硬化落地：根治块缓冲 NDJSON 引发的 60s 静默误杀（相位感知看门狗推理期放宽 + 修复 `dsh` `status:step_end` 步数统计）、修复 `stdin` 写管道死锁/`_monitor` 全程 `try/finally`+CAS/Windows `WaitForSingleObject` 判活/孤儿宽限期 15s/`discard_job` 禁删 `applied`、加固 `hooks.json`（`/compact` 与 40 步周期重注、`manual` 否定词防护与 fail-closed、`Arguments` 字符串保护）、解除 `secret_vault` 循环导入与扩展黑名单/防损坏覆写、强化 `adapters` `ro` 防写与 `--` 分隔符、补齐 `snapshot` 仓锁/事务预检/Windows CRLF `git hash-object` 假冲突根治、校准 `turnout_mcp`/`ctl`/面板按钮与核心文档契约；109/109 单测 + `tsc` 0 错 + `ui/panel.html`（921.8 KB）全过并同步本机插件目录。
 - **下一步动作**：
-  1. 重启/刷新 Antigravity 加载最新 `hooks.json`、`server/`、`rules/` 与 `skills/`，实测 `PreInvocation` 自动注入 `[Turnout State]` 与 `PreToolUse` 手动模式门禁/`conversation_id` 自动补全。
-  2. 后续按需推进扩展后端适配器（Codex / Claude Code）或打标签发布 GitHub `v1.4.0` Release。
+  1. 重启 Antigravity 让内存中的 `turnout_mcp.py` 进程加载最新 v1.4.1（含 `monitor_pid`、相位感知看门狗、CRLF 冲突修复与 `PreInvocation` `/compact` 重注）。
+  2. 按需打标签发布 GitHub `v1.4.1` Release，或继续扩展 Codex / Claude Code 适配器。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
 - **待用户决策**：是否打标签发布 GitHub `v1.4.0` Release。
 
@@ -26,8 +26,8 @@
 - [x] v1.1 核心升级：后门 `apply_policy`（`review`/`auto_apply` + 冲突安全回退）、多后端 `routing.{cheap,strong,ro}` 分流、成本感知 4 档委派与技术总监读码外包、`AGY_TURNOUT_DEPTH` 递归守卫、`session_id` 续接闭环与面板/CLI 全量同步（43/43 单测，`ui/panel.html` 907.9 KB）
 - [x] v1.2 核心升级：连接层/路由层分离的原子 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、降级附 `warning`）、双时钟活动看门狗（`idle_timeout_sec`/`default_timeout_sec`/实时步数遥测）、超时部分改动人工抢救与 6 项代码审计根治（50/50 单测，`ui/panel.html` 915.6 KB）
 - [x] v1.3 核心升级：对话/项目作用域隔离（`conversation_id` + `repo_root` + `_meta.conversationId` 提取 + 面板 3 档切换与联动统计）、80-token 无头前置声明（防 `AGENTS.md` 误伤，可配置开关）、DSH `danger-full-access` 适配 Windows Worktree、`turnout_mcp.py` 线程池并发派发（仅异步长耗时工具，保持配置写入有序）与 Surgical Brief 技能升级（56/56 单测，`ui/panel.html` 919.9 KB）
-- [x] v1.4 调用架构升级：零轮询唤醒（`turnoutctl await` 后台自动唤醒、动态超时对齐看门狗与 `ORPHANED_JOB` 孤儿自愈 + `wait_sec<=300` + 批量 `turnout_status`）、`hooks.json` + `server/hook_runner.py`（`PreInvocation` 去重注入 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`）与 `turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）（73/73 单测全过）
-- [x] 自动化测试矩阵（`tests/` 共 73 个测试全部通过，覆盖 `await` 看门狗联动与孤儿自愈、Worktree 隐式基底与非 HEAD 冲突校验、`hooks.json` 生命周期钩子、结构化 Brief 与 `turnoutctl await`、对话/项目隔离、MCP 并发派发、DSH 沙箱与 `ro` 强制、任务路由、看门狗、自动合入回滚、多槽位密钥库与 Token 预算）
+- [x] v1.4.1 全仓审查与安全稳定性硬化：相位感知看门狗与 `dsh` 步数统计、`stdin` 管道防死锁、`_monitor`/孤儿自愈 CAS 与 15s 宽限期、`WaitForSingleObject` 判活、`discard_job` 禁删 `applied`、`hooks` `/compact` 重注与 fail-closed、`secret_vault` 解循环导入与防损坏覆写、`adapters` `ro` 硬约束、`snapshot` 仓锁/预检/Windows CRLF `git hash-object` 假冲突根治、MCP/CLI 校验与面板/文档全量校准（109/109 单测 + 921.8 KB 面板全过）
+- [x] 自动化测试矩阵（`tests/` 共 109 个测试全部通过，覆盖相位感知看门狗、孤儿自愈、Hook `/compact`/否定句/fail-closed、Worktree/快照事务与 CRLF/大文件/symlink 保护、适配器 `ro` 硬防写、密钥库黑名单与防覆写、MCP/CLI 参数校验、对话隔离、路由与 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -62,9 +62,12 @@
 | 仓库 `AGENTS.md` 误伤子代理 | `dsh`/`opencode` 自动加载根目录 `AGENTS.md` 中的主控规则，导致子代理多跑 3–5 步通读 `PROGRESS.md`/`API_SPEC.md` 浪费 1.5w–3w Token | Turnout 执行层对新会话默认注入 ~80-token `HEADLESS_WORKER_PREAMBLE`（默认常开，不在 UI 暴露冗余开关，仅留 `config.json`/CLI 隐藏覆写），同时在 `AGENTS.md` 声明子代理豁免 |
 | 侧栏 `aux_pane` 被单任务卡劫持 | `turnout_status` 声明为 `aux_pane` 入口后，主控调 `turnout_status(job_id)` 会把 `job_id` 推入已打开的侧栏 iframe，旧前端无条件 `setInlineJobId(jid)` 致侧栏塌缩为单卡且 `lockedInlineId` 切不回 | 依据 MCP Apps `hostContext.containerDimensions.maxHeight`（仅内嵌对话卡有该字段）+ 面板态锁定区分 `panel`/`inline`，`panel` 收到 `job_id` 仅在总控面板内聚焦高亮而不切 `InlineJobCard`，且「总控面板」按钮彻底清空 `inlineJobId` |
 | Worktree 非 `HEAD` 基底冲突校验与 CRLF | `worktree_base="workspace"` 从主工作区隐式提交建 Worktree 后，`is_file_dirty_in_repo` 对比的是旧 `HEAD` 会误报 `APPLY_CONFLICT`；Windows `core.autocrlf=true` 会改写临时索引换行符 | 临时索引阶段与 Worktree 检出均传 `-c core.autocrlf=false -c core.safecrlf=false` 保原始字节；`apply_worktree_changes` 在 `base_commit != HEAD` 时改为比对主工作区当前 SHA-256 与 `git cat-file -p <base_commit>:<rel>` |
-| 插件 `hooks.json` 位置与热发现 | 临时 `.agents/hooks.json` 在已运行 Turn 内不会热加载；原生插件必须把 `hooks.json` 放插件根目录且 `server/hook_runner.py` 需同时兼容直接 `turnout_run` 与 `call_mcp_tool` 包装格式 | `hooks.json` 置于插件根目录（同步拷贝至本机插件目录生效）；`PreToolUse` `matcher` 匹配 `.*(mcp|turnout).*` 并双格式解析 `toolCall`；`PreInvocation` 借 `scratch/.turnout_hook_state.json` 按配置指纹去重防刷屏 |
+| 插件 `hooks.json` 位置与热发现 | 临时 `.agents/hooks.json` 在已运行 Turn 内不会热加载；原生插件必须把 `hooks.json` 放插件根目录且 `server/hook_runner.py` 需同时兼容直接 `turnout_run` 与 `call_mcp_tool` 包装格式 | `hooks.json` 置于插件根目录（同步拷贝至本机插件目录生效）；`PreToolUse` `matcher` 使用 `(?i).*(mcp|turnout).*` 并双格式解析 `toolCall`（异常 fail-closed 返回 `ask`）；`PreInvocation` 按 `fp` + `/compact` + `step>=40` 周期重注 |
+| 块缓冲 NDJSON 误触发 60s 静默超时与 `dsh` 步数漏计 | `dsh --json`/`opencode --format json` 整块推理完才吐单行 NDJSON（思考期 0 字节输出超 60s 误杀健康任务）；`dsh` 吐 `{"type":"status","phase":"step_end"}` 致 `steps_count` 恒为 0 | `_inspect_stream_line` 识别 `status:step_start/step_end` 维护 `in_llm_step` 状态机并正确计步，推理期静默阈值放宽为 `min(timeout_sec, max(idle_timeout_sec*2, 150))`，非推理/工具挂起仍按严格 `idle_timeout_sec` 回收 |
+| Windows CRLF 隐式基底假冲突 | `worktree_base="workspace"` 从 `read-tree HEAD` 生成的 LF blob 与主工作区 CRLF 原字节 SHA-256 不同，触发 `APPLY_CONFLICT` | `snapshot._matches_base_blob` 在原字节 SHA-256 不等时回退比对 `git hash-object --path` 与 `git rev-parse <base_commit>:<rel>` OID，兼顾 Windows CRLF 归一化与真冲突拦截 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：完成全仓 Review（5 路并发只读自举）与 v1.4.1 安全稳定性全面硬化（两批共 7 路 `rw` 并行自举，109/109 单测 + `tsc` 0 错 + 921.8 KB 面板全过并同步本机部署）：落地相位感知看门狗（解块缓冲 NDJSON 60s 误杀 + 修 `dsh` 步数统计）、`stdin` 管道防死锁、`_monitor`/孤儿自愈 CAS 与 15s 宽限期、`WaitForSingleObject` 判活、`discard_job` 保护、`hooks` `/compact` 重注与 fail-closed、`secret_vault` 解循环导入/扩黑名单/防损坏覆写、`adapters` `ro` 硬防写、`snapshot` 仓锁/事务预检/Windows CRLF `git hash-object` 假冲突根治，以及 MCP/CLI/面板/文档全量校准。
 - `2026-12-21`：完成 v1.4.0 调用架构升级（全程经 Turnout 两波共 4 个并发子任务 + 零轮询后台自动唤醒自举过关，73/73 单测全过并同步本机部署）：落地 `turnoutctl await` 后台事件唤醒（动态对齐 `max(job.timeout_sec)+15s` + `ORPHANED_JOB` 孤儿进程自愈）与 `wait_sec<=300`/批量 `turnout_status`、插件 `hooks.json` + `server/hook_runner.py`（`PreInvocation` 动态状态去重注入 + `PreToolUse` `manual` 确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的 Worktree 隐式工作区基底（`worktree_base="workspace"`）与 `turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`），并收口正交无冲突优先级规则。
 - `2026-12-21`：完成 v1.3.0 升级（全程经 Turnout 两波共 7 个并发子任务 18s–107s 一次自举过关，56/56 单测 + `tsc` 0 错 + 919.9 KB 面板构建全通过并同步本机部署）：落地 `conversation_id`/`repo_root` 作用域隔离与面板「当前对话 / 当前项目 / 全部」联动筛选、可开关 80-token 无头工人前置声明、DSH `danger-full-access` 预设（解 Windows Worktree ACL 5）、MCP 线程池并发派发（`turnout_run`/`turnout_ui_models` 非阻塞 + 状态写入有序）与 Surgical Brief 技能升级。
 - `2026-12-21`：完成 v1.2.0 升级（50/50 单测 + `tsc` 0 错 + 915.6 KB 单文件面板构建全通过并同步本机部署）：落地连接层/路由层分离的 `(backend, model)` 任务路由表（兼容旧配置、`ro` 默认 `follow_cheap`、目标不可用降级并附 `warning`）、双时钟活动看门狗（`idle_timeout_sec=90s` + `default_timeout_sec=300s` + 实时步数遥测）与超时/停止 Worktree 部分改动「审阅应用」抢救，修复顶卡多后端显示错配、`limits.default_timeout_sec` 死配置及 `DshAdapter.default_config()` 硬编码模型残留。

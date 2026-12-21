@@ -406,7 +406,7 @@ export function JobListPanel({
   const renderQuickActions = (job: JobRecord, includeDiscard: boolean) => {
     const isBusy = busyJobId === job.job_id;
     const isRunning = job.status === 'running';
-    const applyLabel = isReapplyJob(job) ? '重新应用' : '应用';
+    const applyLabel = isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用';
 
     return (
       <>

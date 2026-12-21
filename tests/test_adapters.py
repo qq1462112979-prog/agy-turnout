@@ -222,6 +222,316 @@ class TestAdapters(unittest.TestCase):
             bname, _ = adapters.select_backend(cfg, requested="auto")
         self.assertEqual(bname, "dsh")
 
+    def test_dsh_ro_rejects_non_headless_profile(self) -> None:
+        bcfg = {
+            "enabled": True,
+            "type": "dsh",
+            "command": "dsh",
+            "profile": "interactive",
+            "extra_args": [],
+        }
+        with mock.patch("server.adapters.resolve_executable", return_value=("Z:/dsh.cmd", None)):
+            with self.assertRaises(config.TurnoutError) as ctx:
+                adapters.build_command("dsh", bcfg, prompt="inspect", mode="ro")
+        self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+
+    def test_dsh_ro_ignores_patch_path_and_blocks_controlled_extra_args(self) -> None:
+        from server.adapters.dsh import DshAdapter
+
+        adapter = DshAdapter()
+        bcfg = {
+            "profile": "headless",
+            "patch_path": "/tmp/user-patch.yml",
+            "permission_mode": "workspace-write",
+            "approval_policy": "never",
+        }
+        plan = adapter.build_command(
+            name="dsh",
+            bcfg=bcfg,
+            exe="Z:/dsh.cmd",
+            prompt="inspect",
+            model="",
+            mode="ro",
+            extra_args=[],
+        )
+        self.assertNotIn("/tmp/user-patch.yml", plan.argv)
+        self.assertIn("read-only", plan.argv)
+
+        rw_plan = adapter.build_command(
+            name="dsh",
+            bcfg=bcfg,
+            exe="Z:/dsh.cmd",
+            prompt="edit",
+            model="",
+            mode="rw",
+            extra_args=[],
+        )
+        self.assertIn("/tmp/user-patch.yml", rw_plan.argv)
+
+        for flag in (
+            "--permission-mode=workspace-write",
+            "--permission-mode",
+            "--approval-policy=never",
+            "--patch=/tmp/evil.yml",
+            "--add-dir=/tmp",
+        ):
+            with self.subTest(flag=flag):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    adapter.build_command(
+                        name="dsh",
+                        bcfg=bcfg,
+                        exe="Z:/dsh.cmd",
+                        prompt="inspect",
+                        model="",
+                        mode="ro",
+                        extra_args=[flag],
+                    )
+                self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+
+    def test_dsh_base_url_validation_and_probe_error_handling(self) -> None:
+        from server.adapters import dsh as dsh_mod
+
+        with mock.patch.object(dsh_mod.urllib.request, "urlopen") as urlopen:
+            for bad in ("file:///etc/passwd", "http://example.com", "ftp://host", "not a url", "https://"):
+                with self.subTest(url=bad):
+                    res = dsh_mod._probe_deepseek_api_models(
+                        {"DEEPSEEK_API_KEY": "sk-test", "DEEPSEEK_BASE_URL": bad}
+                    )
+                    self.assertEqual(res, [])
+            urlopen.assert_not_called()
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"data":[{"id":"deepseek-chat"}]}'
+
+        with mock.patch.object(dsh_mod.urllib.request, "urlopen", return_value=_FakeResp()) as urlopen:
+            res = dsh_mod._probe_deepseek_api_models(
+                {"DEEPSEEK_API_KEY": "sk-test", "DEEPSEEK_BASE_URL": "http://127.0.0.1:8080"}
+            )
+        self.assertEqual(res, ["deepseek-chat"])
+        requested = urlopen.call_args.args[0]
+        self.assertEqual(requested.full_url, "http://127.0.0.1:8080/models")
+
+        with mock.patch.object(
+            dsh_mod.urllib.request, "urlopen", side_effect=ValueError("bad url")
+        ):
+            res = dsh_mod._probe_deepseek_api_models(
+                {"DEEPSEEK_API_KEY": "sk-test", "DEEPSEEK_BASE_URL": "https://api.deepseek.com"}
+            )
+        self.assertEqual(res, [])
+
+    def test_dsh_dump_config_probe_only_reads_default_model_entry(self) -> None:
+        from server.adapters import dsh as dsh_mod
+
+        dump = "\n".join(
+            [
+                "- id: other-agent",
+                "  config:",
+                "    model: other-model",
+                "- id: agent-default-model",
+                "  config:",
+                "    provider: deepseek-official",
+                "    model: deepseek-flash",
+                "- id: next-agent",
+                "  config:",
+                "    model: leaked-model",
+            ]
+        )
+        proc = mock.Mock(returncode=0, stdout=dump, stderr="")
+        with mock.patch.object(dsh_mod.subprocess, "run", return_value=proc):
+            models = dsh_mod._probe_dsh_dump_config_models("Z:/dsh.cmd", "headless", {})
+        self.assertEqual(models, ["deepseek-flash"])
+
+    def test_dsh_empty_model_id_rejected_and_patch_names_unique(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            bcfg = {
+                "enabled": True,
+                "type": "dsh",
+                "command": "dsh",
+                "profile": "headless",
+                "provider": "deepseek-official",
+                "models": {"cheap": "deepseek-official/", "strong": ""},
+            }
+            with mock.patch("server.adapters.resolve_executable", return_value=("Z:/dsh.cmd", None)):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    adapters.build_command(
+                        "dsh", bcfg, prompt="hi", tier="cheap", mode="rw", data_dir=ddir, job_id="job_empty"
+                    )
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+            bcfg["models"]["cheap"] = "deepseek-flash"
+            with mock.patch("server.adapters.resolve_executable", return_value=("Z:/dsh.cmd", None)):
+                plan1 = adapters.build_command(
+                    "dsh", bcfg, prompt="a", tier="cheap", mode="rw", data_dir=ddir, job_id="job_same"
+                )
+                plan2 = adapters.build_command(
+                    "dsh", bcfg, prompt="b", tier="cheap", mode="rw", data_dir=ddir, job_id="job_same"
+                )
+            self.assertNotEqual(plan1.cleanup_files, plan2.cleanup_files)
+            self.assertTrue(Path(plan1.cleanup_files[0]).exists())
+            self.assertTrue(Path(plan2.cleanup_files[0]).exists())
+
+    def test_dsh_usage_tolerance_and_tail_chars_non_positive(self) -> None:
+        import json
+
+        ndjson = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "status",
+                        "usage": {
+                            "inputTokens": "oops",
+                            "outputTokens": "12",
+                            "reasoningTokens": None,
+                            "cacheReadTokens": [],
+                            "cacheWriteTokens": "3",
+                            "cost": "1.5",
+                        },
+                    }
+                ),
+                json.dumps({"type": "final", "text": "A" * 50}),
+            ]
+        )
+        parsed = adapters.parse_backend_output("dsh", ndjson, "raw-tail", tail_chars=500)
+        assert parsed.usage is not None
+        self.assertEqual(parsed.usage["input_tokens"], 0)
+        self.assertEqual(parsed.usage["output_tokens"], 12)
+        self.assertEqual(parsed.usage["reasoning_tokens"], 0)
+        self.assertEqual(parsed.usage["cache_read_tokens"], 0)
+        self.assertEqual(parsed.usage["cache_write_tokens"], 3)
+        self.assertEqual(parsed.usage["cost"], 1.5)
+        self.assertEqual(parsed.summary, "A" * 50)
+
+        zero_tail = adapters.parse_backend_output("dsh", ndjson, "raw-tail", tail_chars=0)
+        self.assertEqual(zero_tail.summary, "")
+        neg_tail = adapters.parse_backend_output("dsh", ndjson, "raw-tail", tail_chars=-5)
+        self.assertEqual(neg_tail.summary, "")
+
+    def test_opencode_prompt_separator_blocks_option_injection(self) -> None:
+        bcfg = {
+            "enabled": True,
+            "type": "opencode",
+            "command": "opencode",
+        }
+        with mock.patch("server.adapters.resolve_executable", return_value=("C:/bin/opencode.exe", None)):
+            plan = adapters.build_command("opencode", bcfg, prompt="--help", mode="ro")
+        self.assertEqual(plan.argv[-2:], ["--", "--help"])
+        self.assertEqual(plan.argv.count("--"), 1)
+
+    def test_opencode_ro_downgrades_build_agent_and_blocks_extra_flags(self) -> None:
+        from server.adapters.opencode import OpenCodeAdapter
+
+        adapter = OpenCodeAdapter()
+        bcfg = {"standalone": True, "agent": "build"}
+        plan = adapter.build_command(
+            name="opencode",
+            bcfg=bcfg,
+            exe="C:/bin/opencode.exe",
+            prompt="inspect",
+            model="",
+            mode="ro",
+            extra_args=[],
+        )
+        self.assertIn("--agent", plan.argv)
+        self.assertIn("plan", plan.argv)
+        self.assertNotIn("build", plan.argv)
+
+        for flag in ("--agent=build", "--agent", "--auto", "--auto=true"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    adapter.build_command(
+                        name="opencode",
+                        bcfg=bcfg,
+                        exe="C:/bin/opencode.exe",
+                        prompt="inspect",
+                        model="",
+                        mode="ro",
+                        extra_args=[flag],
+                    )
+                self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+
+        rw_plan = adapter.build_command(
+            name="opencode",
+            bcfg=bcfg,
+            exe="C:/bin/opencode.exe",
+            prompt="edit",
+            model="",
+            mode="rw",
+            extra_args=[],
+        )
+        self.assertIn("--auto", rw_plan.argv)
+        self.assertIn("build", rw_plan.argv)
+
+    def test_opencode_usage_tolerance_and_tail_chars_non_positive(self) -> None:
+        import json
+
+        ndjson = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "text",
+                        "part": {
+                            "text": "B" * 50,
+                            "tokens": {
+                                "input": "bad",
+                                "output": "7",
+                                "reasoning": None,
+                                "cache": {"read": "x", "write": 2},
+                            },
+                            "cost": "0.25",
+                        },
+                    }
+                )
+            ]
+        )
+        parsed = adapters.parse_backend_output("opencode", ndjson, "raw-tail", tail_chars=500)
+        assert parsed.usage is not None
+        self.assertEqual(parsed.usage["input_tokens"], 0)
+        self.assertEqual(parsed.usage["output_tokens"], 7)
+        self.assertEqual(parsed.usage["reasoning_tokens"], 0)
+        self.assertEqual(parsed.usage["cache_read_tokens"], 0)
+        self.assertEqual(parsed.usage["cache_write_tokens"], 2)
+        self.assertEqual(parsed.usage["cost"], 0.25)
+        self.assertEqual(parsed.summary, "B" * 50)
+
+        zero_tail = adapters.parse_backend_output("opencode", ndjson, "raw-tail", tail_chars=0)
+        self.assertEqual(zero_tail.summary, "")
+
+    def test_adapter_registry_filters_flag_equals_value_and_unknown_options(self) -> None:
+        bcfg = {
+            "enabled": True,
+            "type": "opencode",
+            "command": "opencode",
+        }
+        for flag in (
+            "--auto=true",
+            "--permission-mode=workspace-write",
+            "--approval-policy=never",
+            "--agent=build",
+            "--patch=/tmp/x.yml",
+            "--dangerously-skip-permissions=true",
+            "-y",
+        ):
+            with self.subTest(flag=flag):
+                bad_cfg = {**bcfg, "extra_args": [flag]}
+                with mock.patch("server.adapters.resolve_executable", return_value=("C:/bin/opencode.exe", None)):
+                    with self.assertRaises(config.TurnoutError) as ctx:
+                        adapters.build_command("opencode", bad_cfg, prompt="hi", mode="ro")
+                self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+
+        self.assertEqual(adapters.get_allowed_mode_options("unknown_adapter_type"), set())
+        self.assertIn("profile", adapters.get_allowed_mode_options("dsh"))
+
 
 if __name__ == "__main__":
     unittest.main()

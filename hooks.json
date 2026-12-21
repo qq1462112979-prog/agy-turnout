@@ -3,17 +3,17 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python -m server.hook_runner pre-invocation",
+        "command": "python server/hook_runner.py pre-invocation",
         "timeout": 5
       }
     ],
     "PreToolUse": [
       {
-        "matcher": ".*(mcp|turnout).*",
+        "matcher": "(?i).*(mcp|turnout).*",
         "hooks": [
           {
             "type": "command",
-            "command": "python -m server.hook_runner pre-tool-use",
+            "command": "python server/hook_runner.py pre-tool-use",
             "timeout": 5
           }
         ]

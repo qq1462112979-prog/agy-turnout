@@ -54,7 +54,7 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}"), "sk-[REDACTED]"),
     (
         re.compile(
-            r"((?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|PASSWORD|TOKEN)\s*[=:]\s*['\"]?)([^\s'\",;]{6,})",
+            r"((?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|PASSWORD|TOKEN)[\"']?\s*[=:]\s*[\"']?)([^\s\"',;]{6,})",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
@@ -630,17 +630,24 @@ def build_child_env(
     vault = load_secrets(data_dir, backend=scope)
     # Inject all active vault secrets scoped to this backend (or "*")
     for k, v in vault.items():
-        if k not in FORBIDDEN_ENV_KEYS and v:
+        if not is_forbidden_env_key(k) and v:
             env[k] = v
     # Fallback to process environment for declared env_passthrough keys not overridden by vault
-    for extra in bcfg.get("env_passthrough") or []:
-        k = str(extra).strip()
-        if not k or k in env:
+    for k in _normalize_env_passthrough(bcfg.get("env_passthrough")):
+        if k in env or is_forbidden_env_key(k):
             continue
         if k in os.environ:
             env[k] = os.environ[k]
     env[RECURSION_DEPTH_ENV] = str(get_recursion_depth() + 1)
     return env
+
+
+def _normalize_env_passthrough(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        raise TurnoutError("CONFIG_INVALID", "env_passthrough 必须为字符串列表。")
+    return [item.strip() for item in raw if item.strip()]
 
 
 def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
@@ -687,10 +694,12 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
 from server.secret_vault import (  # noqa: E402, F401
     ALLOWED_SECRET_KEYS,
     FORBIDDEN_ENV_KEYS,
+    FORBIDDEN_ENV_PREFIXES,
     activate_secret_slot,
     add_secret_slot,
     clear_secret,
     delete_secret_slot,
+    is_forbidden_env_key,
     list_secret_slots,
     load_secrets,
     secret_status,

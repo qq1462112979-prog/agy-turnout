@@ -7,6 +7,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
 from server.config import (
     DELEGATION_LEVEL_POLICIES,
     atomic_write_json,
@@ -17,6 +21,22 @@ from server.config import (
 )
 
 MANUAL_OVERRIDE_KEYWORDS = ("turnout", "子代理", "opencode", "dsh", "委派", "外包", "subagent", "delegate")
+NEGATION_KEYWORDS = (
+    "不要用",
+    "别用",
+    "不用",
+    "禁止",
+    "不要走",
+    "别走",
+    "不要委派",
+    "别委派",
+    "don't use",
+    "do not use",
+    "no turnout",
+    "not turnout",
+    "without turnout",
+    "never use",
+)
 _STATE_FILENAME = ".turnout_hook_state.json"
 _MAX_STATE_ENTRIES = 200
 
@@ -96,48 +116,115 @@ def _load_state(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def handle_pre_invocation(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
-    cfg, _, _ = load_config(data_dir)
-    fp, system_msg = _build_state_fingerprint(cfg)
-    state_path = _state_file_path(payload, data_dir)
-    conv_id = str(payload.get("conversationId") or "default")
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
 
-    state = _load_state(state_path)
-    if state.get(conv_id) == fp:
-        return {}
 
-    state.pop(conv_id, None)
-    state[conv_id] = fp
-    while len(state) > _MAX_STATE_ENTRIES:
-        del state[next(iter(state))]
+def _persist_state(state_path: Path, state: dict[str, Any]) -> None:
     try:
         atomic_write_json(state_path, state)
     except OSError:
         pass
 
-    return {"injectSteps": [{"systemMessage": {"systemMessage": system_msg}}]}
+
+def handle_pre_invocation(
+    payload: dict[str, Any],
+    data_dir: Path | None = None,
+    deferred_writes: list[tuple[Path, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    cfg, _, _ = load_config(data_dir)
+    fp, system_msg = _build_state_fingerprint(cfg)
+    state_path = _state_file_path(payload, data_dir)
+    raw_conv = payload.get("conversationId")
+    conv_id = raw_conv.strip() if isinstance(raw_conv, str) else ""
+    injected = {"injectSteps": [{"systemMessage": {"systemMessage": system_msg}}]}
+    if not conv_id:
+        # No valid conversation id: always inject, but never persist shared state.
+        return injected
+
+    invocation_num = _as_int(payload.get("invocationNum"))
+    initial_steps = _as_int(payload.get("initialNumSteps"))
+    last_input = str(payload.get("lastUserInput") or "")
+
+    state = _load_state(state_path)
+    entry = state.get(conv_id)
+    prev_fp: str | None = None
+    prev_step: int | None = None
+    if isinstance(entry, str):
+        prev_fp = entry
+    elif isinstance(entry, dict):
+        entry_fp = entry.get("fp")
+        prev_fp = entry_fp if isinstance(entry_fp, str) else None
+        prev_step = _as_int(entry.get("step"))
+
+    should_inject = False
+    if entry is None or prev_fp != fp:
+        should_inject = True
+    elif prev_step is not None and initial_steps is not None and initial_steps < prev_step:
+        should_inject = True
+    elif invocation_num == 0 and "/compact" in last_input.lower():
+        should_inject = True
+    elif (
+        invocation_num == 0
+        and prev_step is not None
+        and initial_steps is not None
+        and initial_steps - prev_step >= 40
+    ):
+        should_inject = True
+
+    if not should_inject:
+        return {}
+
+    state.pop(conv_id, None)
+    state[conv_id] = {"fp": fp, "step": initial_steps}
+    while len(state) > _MAX_STATE_ENTRIES:
+        del state[next(iter(state))]
+
+    if deferred_writes is not None:
+        deferred_writes.append((state_path, state))
+    else:
+        _persist_state(state_path, state)
+
+    return injected
 
 
-def _extract_turnout_run_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any]]:
+def _extract_turnout_run_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any], bool]:
     if not isinstance(tool_call, dict):
-        return False, False, {}
+        return False, False, {}, False
     tname = str(tool_call.get("name") or "")
     raw_args = tool_call.get("args")
     targs: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
 
     if tname == "turnout_run" or tname.endswith("__turnout_run") or tname.endswith(":turnout_run"):
-        return True, False, targs
+        return True, False, targs, isinstance(raw_args, dict) or raw_args is None
 
     if tname == "call_mcp_tool" and str(targs.get("ToolName") or "") == "turnout_run":
         raw_inner = targs.get("Arguments")
-        inner: dict[str, Any] = raw_inner if isinstance(raw_inner, dict) else {}
-        return True, True, inner
+        if isinstance(raw_inner, str):
+            try:
+                raw_inner = json.loads(raw_inner)
+            except (ValueError, TypeError):
+                return True, True, {}, False
+        if not isinstance(raw_inner, dict):
+            return True, True, {}, False
+        return True, True, raw_inner, True
 
-    return False, False, {}
+    return False, False, {}, False
 
 
 def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
-    is_run, is_wrapped, run_args = _extract_turnout_run_call(payload.get("toolCall"))
+    is_run, is_wrapped, run_args, can_overwrite = _extract_turnout_run_call(payload.get("toolCall"))
     if not is_run:
         return {"decision": "allow"}
 
@@ -145,7 +232,7 @@ def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -
 
     overwrite: dict[str, Any] | None = None
     conv_id = str(payload.get("conversationId") or "").strip()
-    if conv_id and not run_args.get("conversation_id"):
+    if can_overwrite and conv_id and not run_args.get("conversation_id"):
         if is_wrapped:
             new_inner = dict(run_args)
             new_inner["conversation_id"] = conv_id
@@ -155,7 +242,9 @@ def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -
 
     if cfg.get("dispatch_mode") == "manual":
         last_input = str(payload.get("lastUserInput") or "").lower()
-        if not any(kw in last_input for kw in MANUAL_OVERRIDE_KEYWORDS):
+        has_override = any(kw in last_input for kw in MANUAL_OVERRIDE_KEYWORDS)
+        has_negation = any(kw in last_input for kw in NEGATION_KEYWORDS)
+        if has_negation or not has_override:
             res: dict[str, Any] = {
                 "decision": "ask",
                 "reason": "Turnout 当前处于手动模式（dispatch=manual），请确认是否允许派发外部子代理任务。",
@@ -186,14 +275,21 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     event = args[0] if args else ""
 
-    fallback: dict[str, Any] = {"decision": "allow"} if event == "pre-tool-use" else {}
+    if event == "pre-tool-use":
+        fallback: dict[str, Any] = {
+            "decision": "ask",
+            "reason": "Turnout hook internal error; please confirm tool call.",
+        }
+    else:
+        fallback = {}
+    deferred_writes: list[tuple[Path, dict[str, Any]]] = []
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
         if event == "pre-invocation":
-            result = handle_pre_invocation(payload)
+            result = handle_pre_invocation(payload, deferred_writes=deferred_writes)
         elif event == "pre-tool-use":
             result = handle_pre_tool_use(payload)
         else:
@@ -201,11 +297,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         result = fallback
 
+    output_ok = True
     try:
         sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
         sys.stdout.flush()
     except OSError:
-        pass
+        output_ok = False
+    if output_ok:
+        for state_path, state in deferred_writes:
+            _persist_state(state_path, state)
     return 0
 
 

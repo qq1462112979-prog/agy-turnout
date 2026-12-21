@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -195,6 +196,94 @@ class TestSnapshot(unittest.TestCase):
                 self.assertTrue((repo / "shared_dir").is_dir())
                 self.assertTrue((repo / "shared_dir" / "keep.txt").is_file())
                 self.assertTrue(repo.exists())
+            finally:
+                remove_worktree(repo, wt)
+
+    def test_undo_rejects_manifest_missing_post_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_nosha", repo, data_dir=data)
+            try:
+                (wt / "mod.txt").write_bytes(b"changed in worktree\n")
+                apply_worktree_changes("job_snap_nosha", repo_root, wt, commit, data_dir=data)
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"changed in worktree\n")
+
+                manifest_path = data / "snapshots" / "job_snap_nosha" / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                for entry in manifest["files"]:
+                    if entry["path"] == "mod.txt":
+                        entry.pop("post_sha256", None)
+                manifest_path.write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+
+                with self.assertRaises(TurnoutError) as ctx:
+                    undo_snapshot("job_snap_nosha", data_dir=data)
+                self.assertEqual(ctx.exception.code, "UNDO_CONFLICT")
+                # Workspace must stay untouched when a post_sha256 is missing.
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"changed in worktree\n")
+            finally:
+                remove_worktree(repo, wt)
+
+    def test_undo_missing_backup_does_not_delete_created_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_nobak", repo, data_dir=data)
+            try:
+                (wt / "mod.txt").write_bytes(b"new mod bytes\n")
+                (wt / "created_new.txt").write_bytes(b"brand new file\n")
+                apply_worktree_changes("job_snap_nobak", repo_root, wt, commit, data_dir=data)
+                self.assertEqual((repo / "created_new.txt").read_bytes(), b"brand new file\n")
+
+                manifest_path = data / "snapshots" / "job_snap_nobak" / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                backup_rel = next(
+                    entry["backup_relpath"] for entry in manifest["files"] if entry.get("backup_relpath")
+                )
+                (manifest_path.parent / backup_rel).unlink()
+
+                with self.assertRaises(TurnoutError) as ctx:
+                    undo_snapshot("job_snap_nobak", data_dir=data)
+                self.assertEqual(ctx.exception.code, "SNAPSHOT_MISSING")
+                # No created file deleted and no modified file overwritten on missing backup.
+                self.assertTrue((repo / "created_new.txt").exists())
+                self.assertEqual((repo / "created_new.txt").read_bytes(), b"brand new file\n")
+                self.assertEqual((repo / "mod.txt").read_bytes(), b"new mod bytes\n")
+            finally:
+                remove_worktree(repo, wt)
+
+    def test_apply_rejects_directory_target_with_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            wt, repo_root, commit = create_worktree("job_snap_dir_target", repo, data_dir=data)
+            try:
+                (wt / "dir_target").write_bytes(b"from worktree\n")
+                (repo / "dir_target").mkdir()
+
+                with self.assertRaises(TurnoutError) as ctx:
+                    apply_worktree_changes(
+                        "job_snap_dir_target", repo_root, wt, commit, force=True, data_dir=data
+                    )
+                self.assertEqual(ctx.exception.code, "APPLY_CONFLICT")
+                self.assertTrue((repo / "dir_target").is_dir())
             finally:
                 remove_worktree(repo, wt)
 

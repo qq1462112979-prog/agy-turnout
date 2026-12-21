@@ -297,6 +297,99 @@ class TestV12RoutingAndWatchdog(unittest.TestCase):
             self.assertEqual(res_ok["status"], "completed")
             self.assertEqual(res_ok["exit_code"], 0)
 
+    def test_dsh_status_step_end_counts_steps(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            work = Path(tmp) / "work"
+            work.mkdir()
+
+            script = (
+                "print('{\"type\":\"status\",\"phase\":\"step_start\"}', flush=True)\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_end\"}', flush=True)\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_start\"}', flush=True)\n"
+                "print('{\"type\":\"status\",\"phase\":\"turn_end\"}', flush=True)\n"
+            )
+            plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            with _recursion_depth_unset():
+                with mock.patch("server.jobs.build_command", return_value=plan):
+                    with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res = jobs.start_job(
+                            str(work),
+                            "emit dsh status steps",
+                            mode="ro",
+                            timeout_sec=10,
+                            wait_sec=8,
+                            data_dir=data,
+                        )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["steps_count"], 2)
+
+    def test_phase_aware_idle_timeout_relaxed_during_llm_step(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            work = Path(tmp) / "work"
+            work.mkdir()
+
+            script = (
+                "import time\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_start\"}', flush=True)\n"
+                "time.sleep(2.2)\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_end\"}', flush=True)\n"
+            )
+            plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            with _recursion_depth_unset():
+                with mock.patch("server.jobs.build_command", return_value=plan):
+                    with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                        res = jobs.start_job(
+                            str(work),
+                            "long llm step with short idle timeout",
+                            mode="ro",
+                            timeout_sec=10,
+                            idle_timeout_sec=1,
+                            wait_sec=8,
+                            data_dir=data,
+                        )
+            self.assertEqual(res["status"], "completed")
+            self.assertIsNone(res["timeout_reason"])
+            self.assertEqual(res["steps_count"], 1)
+
+    def test_discard_rejects_applied_job(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            now = time.time()
+            jobs.save_job(
+                {
+                    "job_id": "job_applied_guard",
+                    "status": "applied",
+                    "created_at": now,
+                    "finished_at": now,
+                    "log_path": str(config.logs_dir(data) / "job_applied_guard.log"),
+                    "worktree_path": None,
+                },
+                data_dir=data,
+            )
+            with self.assertRaises(TurnoutError) as ctx:
+                jobs.discard_job("job_applied_guard", data_dir=data)
+            self.assertEqual(ctx.exception.code, "INVALID_STATE")
+            self.assertIn("undo", ctx.exception.message)
+            stored = jobs.load_job("job_applied_guard", data_dir=data)
+            self.assertEqual(stored["status"], "applied")
+
     def test_timeout_partial_salvage_can_apply_but_never_auto_applies(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             base = Path(tmp)

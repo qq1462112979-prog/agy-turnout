@@ -14,8 +14,13 @@ from server.adapters.base import (
     OptionSpec,
     ParsedOutput,
     SecretSpec,
+    _safe_float,
+    _safe_int,
+    _truncate_tail,
 )
 from server.config import TurnoutError, redact_secrets
+
+_OPENCODE_BLOCKED_RO_FLAGS = frozenset(("--auto", "--agent"))
 
 
 class OpenCodeAdapter(BackendAdapter):
@@ -81,15 +86,26 @@ class OpenCodeAdapter(BackendAdapter):
         if model:
             argv.extend(["--model", model])
         agent = str(bcfg.get("agent", "")).strip()
+        if mode == "ro" and agent.lower() == "build":
+            agent = "plan"
         if agent:
             argv.extend(["--agent", agent])
         if bcfg.get("thinking") is True:
             argv.append("--thinking")
         if session_id:
             argv.extend(["--session", session_id])
+        if mode == "ro":
+            for arg in extra_args:
+                flag = str(arg).split("=", 1)[0].strip()
+                if flag in _OPENCODE_BLOCKED_RO_FLAGS:
+                    raise TurnoutError(
+                        "ADAPTER_ERROR",
+                        f"只读模式（mode='ro'）禁止在 extra_args 中传入参数：{arg}",
+                    )
         if mode == "rw":
             argv.append("--auto")
         argv.extend(extra_args)
+        argv.append("--")
         argv.append(prompt)
         return CommandPlan(
             backend=name,
@@ -166,14 +182,14 @@ class OpenCodeAdapter(BackendAdapter):
             tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else evt.get("tokens")
             if isinstance(tokens, dict):
                 saw_tokens = True
-                in_tok += int(tokens.get("input") or 0)
-                out_tok += int(tokens.get("output") or 0)
-                reason_tok += int(tokens.get("reasoning") or 0)
+                in_tok += _safe_int(tokens.get("input"))
+                out_tok += _safe_int(tokens.get("output"))
+                reason_tok += _safe_int(tokens.get("reasoning"))
                 cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-                cache_read += int(cache.get("read") or 0)
-                cache_write += int(cache.get("write") or 0)
-            if isinstance(part.get("cost"), (int, float)):
-                total_cost += float(part["cost"])
+                cache_read += _safe_int(cache.get("read"))
+                cache_write += _safe_int(cache.get("write"))
+            if "cost" in part and part.get("cost") is not None:
+                total_cost += _safe_float(part.get("cost"))
 
         usage = None
         if saw_tokens:
@@ -189,8 +205,6 @@ class OpenCodeAdapter(BackendAdapter):
 
         if texts:
             joined = "\n".join(t.strip() for t in texts if t.strip()).strip()
-            if len(joined) > tail_chars:
-                joined = "... [truncated]\n" + joined[-tail_chars:]
-            return ParsedOutput(summary=joined, session_id=session_id, usage=usage)
+            return ParsedOutput(summary=_truncate_tail(joined, tail_chars), session_id=session_id, usage=usage)
 
         return ParsedOutput(summary=raw_tail, session_id=session_id, usage=usage)

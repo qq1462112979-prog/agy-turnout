@@ -36,6 +36,75 @@ class TestSettingsAndParser(unittest.TestCase):
                 config.set_secret("PATH", "bad", data_dir=Path(tmp))
             self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
 
+    def test_vault_blacklist_blocks_forbidden_env_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            for bad in (
+                "GIT_SSH_COMMAND",
+                "AGY_TURNOUT_DATA_DIR",
+                "LD_PRELOAD",
+                "DYLD_INSERT_LIBRARIES",
+                "BASH_ENV",
+                "GIT_ASKPASS",
+                "PYTHONWARNINGS",
+                "SSLKEYLOGFILE",
+            ):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    config.add_secret_slot(bad, "evil-value", backend="opencode", data_dir=ddir)
+                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+            now = 1000.0
+            slots = [
+                {
+                    "id": f"sec_{idx:08x}",
+                    "backend": "opencode",
+                    "env_key": key,
+                    "label": "slot",
+                    "value": value,
+                    "active": True,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                for idx, (key, value) in enumerate(
+                    [
+                        ("GIT_SSH_COMMAND", "evil-ssh"),
+                        ("AGY_TURNOUT_DATA_DIR", "evil-dir"),
+                        ("SAFE_CUSTOM_KEY", "good-value"),
+                    ],
+                    start=1,
+                )
+            ]
+            (ddir / "secrets_vault.json").write_text(
+                json.dumps({"version": 1, "slots": slots}), encoding="utf-8"
+            )
+            loaded = config.load_secrets(ddir, backend="opencode")
+            self.assertEqual(loaded, {"SAFE_CUSTOM_KEY": "good-value"})
+            listed = config.list_secret_slots(backend="opencode", data_dir=ddir)
+            self.assertEqual([item["env_key"] for item in listed], ["SAFE_CUSTOM_KEY"])
+
+    def test_corrupt_vault_is_backed_up_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            (ddir / ".env").write_text("DEEPSEEK_API_KEY=sk-legacy-should-not-migrate\n", encoding="utf-8")
+            vault = ddir / "secrets_vault.json"
+            corrupt = '{"version": 1, "slots": ['
+            vault.write_text(corrupt, encoding="utf-8")
+            with self.assertRaises(config.TurnoutError) as ctx:
+                config.load_secrets(ddir)
+            self.assertEqual(ctx.exception.code, "CONFIG_INVALID")
+            self.assertEqual(vault.read_text(encoding="utf-8"), corrupt)
+            backup = ddir / "secrets_vault.json.corrupt"
+            self.assertTrue(backup.exists())
+            self.assertEqual(backup.read_text(encoding="utf-8"), corrupt)
+
+            malformed = json.dumps({"version": 1, "slots": "not-a-list"})
+            vault.write_text(malformed, encoding="utf-8")
+            with self.assertRaises(config.TurnoutError) as ctx2:
+                config.list_secret_slots(data_dir=ddir)
+            self.assertEqual(ctx2.exception.code, "CONFIG_INVALID")
+            self.assertEqual(vault.read_text(encoding="utf-8"), malformed)
+            self.assertEqual(backup.read_text(encoding="utf-8"), malformed)
+
     def test_save_backend_settings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)

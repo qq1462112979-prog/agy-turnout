@@ -1,6 +1,6 @@
 # agy-turnout 产品需求文档（PRD）
 
-> **状态**：v1.0 已发布（核心闭环与双后端端到端验证通过；ADR-05 已结案，仅余 `agy` CLI 严格校验待环境具备后补充）
+> **状态**：v1.4.1 已发布（核心闭环与双后端端到端验证通过；ADR-05 已结案，仅余 `agy` CLI 严格校验待环境具备后补充）
 > **目标平台**：Google Antigravity（Desktop App 与 CLI，插件规范 v1，兼容 MCP Apps / SEP-1865）
 > **运行环境**：Python 3.10+ 标准库（运行时零第三方依赖）
 > **首期聚焦后端**：`opencode`（OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）
@@ -107,6 +107,7 @@
 agy-turnout/
 ├── plugin.json                 # 原生插件清单
 ├── mcp_config.json             # MCP 注册（${PLUGIN_ROOT} / ${PLUGIN_DATA}）
+├── hooks.json                  # Antigravity 生命周期 Hook 声明（PreInvocation / PreToolUse）
 ├── rules/AGENTS.md             # 极短常驻规则（静态，约 101 tokens）
 ├── skills/turnout/SKILL.md     # 按需加载工作流指南（/turnout）
 ├── bin/
@@ -120,6 +121,7 @@ agy-turnout/
 │   ├── ctl.py                  # turnoutctl 实现（共享核心）
 │   ├── config.py               # config.json 读写与脱敏探测
 │   ├── secret_vault.py         # 本地独立多槽位密钥保险箱（${PLUGIN_DATA}）
+│   ├── hook_runner.py          # PreInvocation 状态注入与 PreToolUse manual 确认门禁
 │   ├── adapters/               # 可插拔适配器包（base / opencode / dsh / 注册表）
 │   ├── jobs.py                 # 异步子进程、进程树强杀、日志落盘与截断
 │   ├── worktree.py             # Git Worktree 创建、Diff 与清理

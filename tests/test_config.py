@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +55,57 @@ class TestConfig(unittest.TestCase):
         self.assertNotIn("sk-1234567890abcdef", out)
         self.assertNotIn("supersecretvalue", out)
         self.assertIn("[REDACTED]", out)
+
+    def test_secret_redaction_json_forms(self) -> None:
+        raw = '{"API_KEY": "my-secret-value", "api_token": "abc123456"}'
+        out = config.redact_secrets(raw)
+        self.assertNotIn("my-secret-value", out)
+        self.assertNotIn("abc123456", out)
+        self.assertIn('"API_KEY": "[REDACTED]"', out)
+        self.assertIn('"api_token": "[REDACTED]"', out)
+
+    def test_import_secret_vault_without_circular_import(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        proc = subprocess.run(
+            [sys.executable, "-c", "import server.secret_vault"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    def test_env_passthrough_blocks_forbidden_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ,
+            {
+                "LD_PRELOAD": "/tmp/evil.so",
+                "AGY_TURNOUT_DEPTH": "9",
+                "SAFE_PASSTHROUGH_KEY": "safe-value",
+            },
+            clear=False,
+        ):
+            bcfg = {
+                "type": "dsh",
+                "env_passthrough": [
+                    "LD_PRELOAD",
+                    "AGY_TURNOUT_DEPTH",
+                    "TURNOUT_DATA_DIR",
+                    "SAFE_PASSTHROUGH_KEY",
+                ],
+            }
+            child_env = config.build_child_env(bcfg, data_dir=Path(td), backend_name="dsh")
+            self.assertNotIn("LD_PRELOAD", child_env)
+            self.assertNotIn("TURNOUT_DATA_DIR", child_env)
+            self.assertEqual(child_env.get("AGY_TURNOUT_DEPTH"), "10")
+            self.assertEqual(child_env.get("SAFE_PASSTHROUGH_KEY"), "safe-value")
+            with self.assertRaises(config.TurnoutError) as ctx:
+                config.build_child_env(
+                    {"type": "dsh", "env_passthrough": "NOT_A_LIST"},
+                    data_dir=Path(td),
+                    backend_name="dsh",
+                )
+            self.assertEqual(ctx.exception.code, "CONFIG_INVALID")
 
     def test_job_id_validation_blocks_traversal(self) -> None:
         self.assertEqual(config.validate_job_id("job_123_abcd"), "job_123_abcd")

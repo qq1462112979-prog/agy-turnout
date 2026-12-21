@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import io
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -278,6 +279,94 @@ class TestV14Invocation(unittest.TestCase):
                 self.assertEqual(rc_cfg, 0)
                 loaded = config.load_config(data)[0]
                 self.assertEqual(loaded.get("limits", {}).get("worktree_base"), "head")
+
+    def test_v14_mcp_validation_and_batch_any_done(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            work = base / "work"
+            data.mkdir()
+            work.mkdir()
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                self._save_fake_job(data, "job_any_ok", status="completed")
+                self._save_fake_job(data, "job_any_run", status="running")
+                resp = turnout_mcp.handle_tool_call(
+                    "turnout_status",
+                    {"job_ids": ["job_any_ok", "job_any_run"], "wait_sec": 0},
+                )
+                self.assertFalse(resp["isError"])
+                sc = resp["structuredContent"]
+                self.assertTrue(sc["any_done"])
+                self.assertFalse(sc["all_done"])
+                self.assertFalse(sc["timed_out"])
+
+                with patch("server.turnout_mcp.set_secret") as mocked_set_secret:
+                    resp_secret = turnout_mcp.handle_tool_call(
+                        "turnout_ui_save_settings",
+                        {
+                            "secret_action": "invalid_action",
+                            "secret_key": "BAD_KEY",
+                            "secret_value": "secret-value",
+                        },
+                    )
+                self.assertTrue(resp_secret["isError"])
+                self.assertEqual(
+                    resp_secret["structuredContent"]["error"]["code"], "INVALID_ARGUMENT"
+                )
+                mocked_set_secret.assert_not_called()
+
+                with patch("server.turnout_mcp.start_job") as mocked_start:
+                    for bad_args in (
+                        {"cwd": str(work), "prompt": "x", "use_worktree": "false"},
+                        {"cwd": str(work), "prompt": "x", "timeout_sec": "abc"},
+                        {"cwd": str(work), "prompt": "x", "wait_sec": "abc"},
+                        {"cwd": str(work), "prompt": "x", "timeout_sec": 5},
+                        {"cwd": str(work), "prompt": "x", "wait_sec": 301},
+                    ):
+                        resp_bad = turnout_mcp.handle_tool_call("turnout_run", bad_args)
+                        self.assertTrue(resp_bad["isError"], bad_args)
+                        self.assertEqual(
+                            resp_bad["structuredContent"]["error"]["code"],
+                            "INVALID_ARGUMENT",
+                            bad_args,
+                        )
+                mocked_start.assert_not_called()
+
+                resp_bad_status = turnout_mcp.handle_tool_call(
+                    "turnout_status", {"job_id": "job_any_ok", "wait_sec": "abc"}
+                )
+                self.assertTrue(resp_bad_status["isError"])
+                self.assertEqual(
+                    resp_bad_status["structuredContent"]["error"]["code"], "INVALID_ARGUMENT"
+                )
+
+    def test_ctl_invalid_numeric_arguments(self) -> None:
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc_limit = ctl.main(["list", "--limit", "0"])
+        self.assertNotEqual(rc_limit, 0)
+        self.assertIn("INVALID_ARGUMENT", stderr_buf.getvalue())
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc_timeout = ctl.main(["await", "job_any", "--timeout", "0"])
+        self.assertNotEqual(rc_timeout, 0)
+        self.assertIn("INVALID_ARGUMENT", stderr_buf.getvalue())
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc_tail = ctl.main(["await", "job_any", "--tail", "-1"])
+        self.assertNotEqual(rc_tail, 0)
+        self.assertIn("INVALID_ARGUMENT", stderr_buf.getvalue())
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp)
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                stderr_buf = io.StringIO()
+                with patch.object(sys, "stdin", io.StringIO("\r\n")), contextlib.redirect_stderr(stderr_buf):
+                    rc_secret = ctl.main(["config", "set-secret", "EMPTY_KEY"])
+                self.assertNotEqual(rc_secret, 0)
+                self.assertIn("密钥值不能为空", stderr_buf.getvalue())
 
     def test_await_dynamic_timeout_and_orphan_recovery(self) -> None:
         import subprocess

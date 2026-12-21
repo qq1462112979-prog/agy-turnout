@@ -10,10 +10,46 @@ completely decoupled from any specific agent CLI.
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Best-effort int conversion that tolerates malformed usage payloads."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Best-effort finite float conversion that tolerates malformed payloads."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(result):
+        return default
+    return result
+
+
+def _truncate_tail(text: str, tail_chars: Any, default: int = 1500) -> str:
+    """Return the trailing ``tail_chars`` characters with a truncation marker."""
+    limit = _safe_int(tail_chars, default=default)
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return "... [truncated]\n" + text[-limit:]
 
 
 @dataclass(frozen=True)

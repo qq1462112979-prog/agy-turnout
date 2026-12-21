@@ -51,6 +51,19 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _require_range(
+    field: str, value: int | None, minimum: int, maximum: int | None = None
+) -> None:
+    if value is None:
+        return
+    if value < minimum or (maximum is not None and value > maximum):
+        bound = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise TurnoutError(
+            "INVALID_ARGUMENT",
+            f"{field} 必须在 {bound} 范围内（当前值：{value}）。",
+        )
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     jobs = list_jobs(limit=args.limit, conversation_id=getattr(args, "conversation", None))
     if args.json:
@@ -254,7 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_c_to = cfg_sub.add_parser("set-timeouts", help="设置静音超时、总时长上限与最大步数")
     p_c_to.add_argument("--idle", type=int, default=None, help="静音无输出超时秒数（0 或 15-600）")
     p_c_to.add_argument("--hard", type=int, default=None, help="单任务总时长上限秒数（30-1800）")
-    p_c_to.add_argument("--max-steps", type=int, default=None, help="单任务最大步数上限（0 表示不限，0-500）")
+    p_c_to.add_argument("--max-steps", type=int, default=None, help="单任务最大步数上限（0 表示不限，0-200）")
     p_c_to.add_argument("--preamble", choices=("on", "off"), default=None, help="开启或关闭无头工人前置声明")
     p_c_to.add_argument(
         "--worktree-base",
@@ -280,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cmd = args.command
         if cmd == "list":
+            _require_range("--limit", args.limit, 1)
             return _cmd_list(args)
         if cmd == "watch":
             return _cmd_watch(args)
@@ -310,6 +324,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(get_job_status(args.job_id))
             return 0
         if cmd == "await":
+            _require_range("--timeout", args.timeout, 1)
+            _require_range("--tail", args.tail, 0)
             return _cmd_await(args)
         if cmd == "models":
             _print_json(list_backend_models(args.backend))
@@ -336,7 +352,9 @@ def main(argv: list[str] | None = None) -> int:
                 if sys.stdin.isatty():
                     secret_val = getpass.getpass(f"请输入 {args.key}（输入不回显）：")
                 else:
-                    secret_val = sys.stdin.read().strip()
+                    secret_val = sys.stdin.read().rstrip("\r\n")
+                if not secret_val:
+                    raise TurnoutError("INVALID_ARGUMENT", "密钥值不能为空。")
                 res = set_secret(args.key, secret_val)
                 _print_json({"key": res["key"], "configured": res["configured"], "source": res["source"]})
                 return 0
@@ -352,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             if action == "set-timeouts":
+                _require_range("--idle", args.idle, 0, 600)
+                _require_range("--hard", args.hard, 30, 1800)
+                _require_range("--max-steps", args.max_steps, 0, 200)
                 lim: dict[str, Any] = {}
                 if args.idle is not None:
                     lim["idle_timeout_sec"] = args.idle
