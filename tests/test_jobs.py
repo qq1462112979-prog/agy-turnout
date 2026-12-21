@@ -538,6 +538,90 @@ class TestJobs(unittest.TestCase):
         self.assertIn("report_required: Explain this completed", warning_text)
         self.assertIn("CONFLICT", warning_text)
 
+    def test_llm_step_idle_timeout_message_reports_effective_idle_seconds(self) -> None:
+        import time
+
+        class _OffsetTime:
+            def __init__(self) -> None:
+                self.offset = 0.0
+
+            def monotonic(self) -> float:
+                return time.monotonic() + self.offset
+
+            def time(self) -> float:
+                return time.time()
+
+            def sleep(self, secs: float) -> None:
+                time.sleep(secs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            self._write_cfg(data)
+
+            script = (
+                "import time\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_start\"}', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", script],
+                resolved_command=sys.executable,
+            )
+            offset_time = _OffsetTime()
+            job_id = None
+            try:
+                with mock.patch("server.jobs.time", offset_time):
+                    with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                        with mock.patch("server.jobs.select_backend", return_value=("dsh", {"env_passthrough": []})):
+                            res = jobs.start_job(
+                                str(work),
+                                "llm silent timeout",
+                                mode="ro",
+                                timeout_sec=300,
+                                idle_timeout_sec=1,
+                                wait_sec=0,
+                                data_dir=data,
+                            )
+                    job_id = res["job_id"]
+                    self.assertEqual(res["status"], "running")
+
+                    deadline = time.monotonic() + 8.0
+                    log_path = Path(res["log_path"])
+                    while time.monotonic() < deadline:
+                        if log_path.exists() and "step_start" in log_path.read_text(encoding="utf-8"):
+                            break
+                        time.sleep(0.05)
+                    else:
+                        self.fail("未观察到 step_start 流事件")
+                    time.sleep(0.25)
+                    # Jump fake monotonic clock past relaxed LLM-step idle threshold (150s)
+                    # but below the hard timeout (300s).
+                    offset_time.offset = 160.0
+
+                    final = None
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        final = jobs.load_job(job_id, data_dir=data)
+                        if final.get("status") in jobs.TERMINAL_STATUSES:
+                            break
+                        time.sleep(0.05)
+                    assert final is not None
+                    self.assertEqual(final["status"], "timed_out")
+                    self.assertEqual(final["timeout_reason"], "idle")
+                    message = final["error"]["message"]
+                    self.assertIn("150s", message)
+                    self.assertNotIn("连续 1s", message)
+            finally:
+                if job_id:
+                    current = jobs.load_job(job_id, data_dir=data)
+                    if current.get("status") == "running":
+                        jobs.stop_job(job_id, data_dir=data)
+
 
 if __name__ == "__main__":
     unittest.main()

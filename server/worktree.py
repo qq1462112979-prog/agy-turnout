@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from server.config import TurnoutError, worktrees_dir
+from server.config import TurnoutError, get_data_dir, validate_job_id, worktrees_dir
 
 
 def _run_git(
@@ -154,6 +154,21 @@ def _create_ephemeral_base_commit(
             pass
 
 
+def _assert_no_symlink_components(path: Path, label: str) -> None:
+    """Reject any path with a symbolic link component (including the path itself)."""
+    chain: list[Path] = []
+    current = path
+    while True:
+        chain.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for comp in reversed(chain):
+        if comp.is_symlink():
+            raise TurnoutError("WORKTREE_ERROR", f"{label} 路径段不得为符号链接：{comp}")
+
+
 def create_worktree(
     job_id: str,
     cwd: Path,
@@ -162,16 +177,23 @@ def create_worktree(
     max_file_bytes: int = 10485760,
 ) -> tuple[Path, Path, str]:
     """Create a detached Git Worktree at current HEAD. Returns (worktree_path, repo_root, base_commit)."""
+    validate_job_id(job_id)
     repo_root = detect_repo_root(cwd)
+    wt_root = worktrees_dir(data_dir)
+    _assert_no_symlink_components(wt_root, "Worktree 根目录")
+    raw_wt_path = wt_root / job_id
+    _assert_no_symlink_components(raw_wt_path, "Worktree")
     if worktree_base == "workspace":
         base_commit, is_ephemeral = _create_ephemeral_base_commit(
             repo_root, job_id, data_dir=data_dir, max_file_bytes=max_file_bytes
         )
     else:
         base_commit, is_ephemeral = get_head_commit(repo_root), False
-    wt_root = worktrees_dir(data_dir)
     wt_root.mkdir(parents=True, exist_ok=True)
-    wt_path = (wt_root / job_id).resolve()
+    wt_root_resolved = wt_root.resolve()
+    wt_path = raw_wt_path.resolve()
+    if wt_path == wt_root_resolved or not wt_path.is_relative_to(wt_root_resolved):
+        raise TurnoutError("WORKTREE_ERROR", f"Worktree 路径越界：{wt_path}")
     if wt_path.exists():
         raise TurnoutError("WORKTREE_ERROR", f"Worktree 目录已存在：{wt_path}")
     if is_ephemeral:
@@ -336,11 +358,16 @@ def _handle_remove_readonly(func: Any, path: str, exc_info: Any) -> None:
     func(path)
 
 
-def _is_safe_removal_target(repo_resolved: Path, target_resolved: Path) -> bool:
+def _is_safe_removal_target(repo_resolved: Path, target_resolved: Path, allowed_root: Path) -> bool:
+    # Target must live strictly inside the managed worktrees root.
+    if target_resolved == allowed_root or not target_resolved.is_relative_to(allowed_root):
+        return False
+    # Refuse deleting the repository root, any ancestor of it, or anything inside it.
     if target_resolved == repo_resolved:
         return False
-    # Refuse deleting any ancestor of the repository root.
     if target_resolved in repo_resolved.parents:
+        return False
+    if target_resolved.is_relative_to(repo_resolved):
         return False
     # Refuse deleting a filesystem anchor such as "/" or "C:\\".
     if target_resolved == Path(target_resolved.anchor):
@@ -348,13 +375,17 @@ def _is_safe_removal_target(repo_resolved: Path, target_resolved: Path) -> bool:
     return True
 
 
-def remove_worktree(repo_root: Path, worktree_path: Path) -> None:
+def remove_worktree(repo_root: Path, worktree_path: Path, data_dir: Path | None = None) -> None:
+    ddir = data_dir or get_data_dir()
+    if worktree_path.is_symlink():
+        raise TurnoutError("WORKTREE_ERROR", f"拒绝删除符号链接指向的 Worktree 路径：{worktree_path}")
     try:
         repo_resolved = repo_root.resolve()
+        allowed_root = worktrees_dir(ddir).resolve()
         target_resolved = worktree_path.resolve()
     except OSError as exc:
         raise TurnoutError("WORKTREE_ERROR", f"无法解析 Worktree 路径：{exc}") from exc
-    if not _is_safe_removal_target(repo_resolved, target_resolved):
+    if not _is_safe_removal_target(repo_resolved, target_resolved, allowed_root):
         raise TurnoutError("WORKTREE_ERROR", f"拒绝删除不安全的 Worktree 路径：{worktree_path}")
     if repo_root.exists():
         proc = _run_git(repo_root, ["worktree", "remove", "--force", str(worktree_path)], check=False)

@@ -575,5 +575,153 @@ class TestV14Invocation(unittest.TestCase):
             self.assertEqual(persisted_stopped["status"], "stopped")
 
 
+    def test_mcp_force_strict_bool_and_tail_bounds(self) -> None:
+        with patch("server.turnout_mcp.apply_job", return_value={"applied": True}) as m_apply:
+            for raw, expected in (
+                ("false", False),
+                ("0", False),
+                (False, False),
+                ("true", True),
+                ("1", True),
+                (True, True),
+            ):
+                resp = turnout_mcp.handle_tool_call(
+                    "turnout_ui_apply", {"job_id": "job_f", "force": raw}
+                )
+                self.assertFalse(resp["isError"], raw)
+                self.assertIs(m_apply.call_args.kwargs.get("force"), expected, raw)
+            self.assertEqual(m_apply.call_count, 6)
+            for bad in ("yes", "on", "", 2, [], {}):
+                resp_bad = turnout_mcp.handle_tool_call(
+                    "turnout_ui_apply", {"job_id": "job_f", "force": bad}
+                )
+                self.assertTrue(resp_bad["isError"], bad)
+                self.assertEqual(
+                    resp_bad["structuredContent"]["error"]["code"], "INVALID_ARGUMENT"
+                )
+            self.assertEqual(m_apply.call_count, 6)
+
+        with patch("server.turnout_mcp.undo_job", return_value={"reverted": True}) as m_undo:
+            resp_undo = turnout_mcp.handle_tool_call(
+                "turnout_ui_undo", {"job_id": "job_u", "force": "false"}
+            )
+            self.assertFalse(resp_undo["isError"])
+            self.assertIs(m_undo.call_args.kwargs.get("force"), False)
+            resp_undo_bad = turnout_mcp.handle_tool_call(
+                "turnout_ui_undo", {"job_id": "job_u", "force": "maybe"}
+            )
+            self.assertTrue(resp_undo_bad["isError"])
+            self.assertEqual(
+                resp_undo_bad["structuredContent"]["error"]["code"], "INVALID_ARGUMENT"
+            )
+            self.assertEqual(m_undo.call_count, 1)
+
+        with patch(
+            "server.turnout_mcp.tail_log_chunk", return_value={"chunk": "", "eof": True}
+        ) as m_tail:
+            for bad_args in (
+                {"offset": -1},
+                {"offset": "0"},
+                {"offset": True},
+                {"offset": 1.5},
+                {"limit_bytes": 0},
+                {"limit_bytes": 1048577},
+                {"limit_bytes": "abc"},
+                {"limit_bytes": True},
+            ):
+                resp_tail = turnout_mcp.handle_tool_call(
+                    "turnout_ui_tail", {"job_id": "job_tail", **bad_args}
+                )
+                self.assertTrue(resp_tail["isError"], bad_args)
+                self.assertEqual(
+                    resp_tail["structuredContent"]["error"]["code"],
+                    "INVALID_ARGUMENT",
+                    bad_args,
+                )
+            m_tail.assert_not_called()
+
+            resp_tail_ok = turnout_mcp.handle_tool_call(
+                "turnout_ui_tail",
+                {"job_id": "job_tail", "offset": 0, "limit_bytes": 1048576},
+            )
+            self.assertFalse(resp_tail_ok["isError"])
+            m_tail.assert_called_once_with(job_id="job_tail", offset=0, limit_bytes=1048576)
+
+    def test_mcp_run_strict_prompt_cwd_files_task_and_session(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            dummy_job = {
+                "job_id": "job_strict_ok",
+                "status": "completed",
+                "backend": "dsh",
+                "mode": "ro",
+                "changed_files": [],
+                "exit_code": 0,
+                "duration_ms": 1,
+                "auto_applied": False,
+            }
+            with patch("server.turnout_mcp.start_job", return_value=dummy_job) as m_start:
+                bad_calls = [
+                    {"cwd": str(work), "prompt": None},
+                    {"cwd": str(work), "prompt": 123},
+                    {"cwd": str(work), "prompt": "   "},
+                    {"cwd": str(work)},
+                    {"cwd": None, "prompt": "ok"},
+                    {"cwd": 123, "prompt": "ok"},
+                    {"cwd": "  ", "prompt": "ok"},
+                    {"cwd": str(work), "prompt": "ok", "files": "a.py"},
+                    {"cwd": str(work), "prompt": "ok", "files": [1, "b.py"]},
+                    {"cwd": str(work), "prompt": "ok", "files": {"a.py": 1}},
+                    {"cwd": str(work), "prompt": "ok", "task_type": "deploy"},
+                    {"cwd": str(work), "prompt": "ok", "task_type": ""},
+                    {"cwd": str(work), "prompt": "ok", "task_type": 1},
+                    {"cwd": str(work), "prompt": "ok", "session_id": ""},
+                    {"cwd": str(work), "prompt": "ok", "session_id": 123},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "bad id"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a;b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a&b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a|b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a$b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a%b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a^b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a<b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a>b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a'b"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": 'a"b'},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a\nb"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a\tb"},
+                    {"cwd": str(work), "prompt": "ok", "session_id": "a\x00b"},
+                ]
+                for bad in bad_calls:
+                    resp_bad = turnout_mcp.handle_tool_call("turnout_run", bad)
+                    self.assertTrue(resp_bad["isError"], bad)
+                    self.assertEqual(
+                        resp_bad["structuredContent"]["error"]["code"],
+                        "INVALID_ARGUMENT",
+                        bad,
+                    )
+                m_start.assert_not_called()
+
+                resp_ok = turnout_mcp.handle_tool_call(
+                    "turnout_run",
+                    {
+                        "cwd": str(work),
+                        "prompt": "ok",
+                        "files": ["a.py", "b.py"],
+                        "task_type": "review",
+                        "session_id": "ses-valid_123",
+                    },
+                )
+                self.assertFalse(resp_ok["isError"])
+                m_start.assert_called_once()
+                kwargs = m_start.call_args.kwargs
+                self.assertEqual(kwargs.get("cwd"), str(work))
+                self.assertEqual(kwargs.get("prompt"), "ok")
+                self.assertEqual(kwargs.get("files"), ["a.py", "b.py"])
+                self.assertEqual(kwargs.get("task_type"), "review")
+                self.assertEqual(kwargs.get("session_id"), "ses-valid_123")
+
+
 if __name__ == "__main__":
     unittest.main()

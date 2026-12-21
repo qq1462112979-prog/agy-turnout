@@ -54,7 +54,17 @@ from server.jobs import (  # noqa: E402
 
 APP_URI = "ui://agy-turnout/panel.html"
 APP_MIME = "text/html;profile=mcp-app"
-SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset(
+    {
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+    }
+)
+LATEST_PROTOCOL_VERSION = "2025-11-25"
+SUPPORTED_PROTOCOL_VERSION = LATEST_PROTOCOL_VERSION
+_INTERNAL_ERROR_MESSAGE = "Internal error"
 
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 MONITOR_TOOL_META = {
@@ -135,8 +145,13 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "job_id": {"type": "string"},
-                "offset": {"type": "integer", "default": 0},
-                "limit_bytes": {"type": "integer", "default": 65536},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1048576,
+                    "default": 65536,
+                },
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -369,14 +384,55 @@ def _err_result(err: TurnoutError) -> dict[str, Any]:
     }
 
 
-def _parse_bool(value: Any, field: str, default: bool | None = None) -> bool:
+def _parse_bool(
+    value: Any,
+    field: str,
+    default: bool | None = None,
+    *,
+    allow_strings: bool = True,
+) -> bool:
     if value is None:
         if default is None:
             raise TurnoutError("INVALID_ARGUMENT", f"{field} 必须为布尔值。")
         return default
     if isinstance(value, bool):
         return value
+    if allow_strings and isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "1"):
+            return True
+        if normalized in ("false", "0"):
+            return False
     raise TurnoutError("INVALID_ARGUMENT", f"{field} 必须为布尔值。")
+
+
+def _require_non_empty_str(params: dict[str, Any], field: str) -> str:
+    value = params.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise TurnoutError("INVALID_ARGUMENT", f"{field} 必须为非空字符串。")
+    return value
+
+
+_SESSION_ID_FORBIDDEN_CHARS = frozenset("'\"&|;<>^%$")
+
+
+def _validate_session_id(params: dict[str, Any]) -> str | None:
+    value = params.get("session_id")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise TurnoutError("INVALID_ARGUMENT", "session_id 必须为非空字符串。")
+    for ch in value:
+        if (
+            ch.isspace()
+            or ord(ch) < 32
+            or ord(ch) == 127
+            or ch in _SESSION_ID_FORBIDDEN_CHARS
+        ):
+            raise TurnoutError(
+                "INVALID_ARGUMENT", "session_id 包含非法字符（空白、控制符或引号/命令元字符）。"
+            )
+    return value
 
 
 def _parse_int(
@@ -499,7 +555,12 @@ def _ui_state(job_id: str | None = None, active_conversation_id: str | None = No
 def handle_tool_call(
     name: str, args: dict[str, Any] | None, meta: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    params = args or {}
+    if args is None:
+        params: dict[str, Any] = {}
+    elif isinstance(args, dict):
+        params = args
+    else:
+        return _err_result(TurnoutError("INVALID_ARGUMENT", "arguments 必须为对象。"))
     meta_conv = _extract_meta_conversation_id(meta)
     try:
         if name == "turnout_list":
@@ -507,7 +568,14 @@ def handle_tool_call(
             return _ok_result(_compact_list_text(res), res)
 
         if name == "turnout_run":
-            use_worktree = _parse_bool(params.get("use_worktree"), "use_worktree", default=True)
+            cwd = _require_non_empty_str(params, "cwd")
+            prompt = _require_non_empty_str(params, "prompt")
+            use_worktree = _parse_bool(
+                params.get("use_worktree"),
+                "use_worktree",
+                default=True,
+                allow_strings=False,
+            )
             timeout_sec = _parse_int(
                 params.get("timeout_sec"),
                 "timeout_sec",
@@ -521,19 +589,29 @@ def handle_tool_call(
                 minimum=0,
                 maximum=300,
             )
+            session_id = _validate_session_id(params)
+            files = params.get("files")
+            if files is not None:
+                if not isinstance(files, list) or any(not isinstance(f, str) for f in files):
+                    raise TurnoutError("INVALID_ARGUMENT", "files 必须为字符串数组。")
+            task_type = params.get("task_type")
+            if task_type is not None and task_type not in ("edit", "explore", "review", "test"):
+                raise TurnoutError(
+                    "INVALID_ARGUMENT", "task_type 必须为 edit/explore/review/test 之一。"
+                )
             res = start_job(
-                cwd=str(params.get("cwd", "")),
-                prompt=str(params.get("prompt", "")),
+                cwd=cwd,
+                prompt=prompt,
                 backend=str(params.get("backend", "auto")),
                 tier=str(params.get("tier", "cheap")),
                 mode=str(params.get("mode", "ro")),
                 use_worktree=use_worktree,
-                session_id=params.get("session_id"),
+                session_id=session_id,
                 conversation_id=params.get("conversation_id") or meta_conv,
                 timeout_sec=timeout_sec,
                 wait_sec=int(wait_sec),
-                task_type=params.get("task_type"),
-                files=params.get("files"),
+                task_type=task_type,
+                files=files,
                 context=params.get("context"),
                 verify=params.get("verify"),
             )
@@ -591,10 +669,18 @@ def handle_tool_call(
             return _ok_result("ok", state)
 
         if name == "turnout_ui_tail":
+            offset = _parse_int(params.get("offset"), "offset", default=0, minimum=0)
+            limit_bytes = _parse_int(
+                params.get("limit_bytes"),
+                "limit_bytes",
+                default=65536,
+                minimum=1,
+                maximum=1048576,
+            )
             res = tail_log_chunk(
                 job_id=str(params.get("job_id", "")),
-                offset=int(params.get("offset", 0)),
-                limit_bytes=int(params.get("limit_bytes", 65536)),
+                offset=int(offset),
+                limit_bytes=int(limit_bytes),
             )
             return _ok_result("ok", res)
 
@@ -607,11 +693,17 @@ def handle_tool_call(
             return _ok_result("stopped", res)
 
         if name == "turnout_ui_apply":
-            res = apply_job(str(params.get("job_id", "")), force=bool(params.get("force", False)))
+            force = _parse_bool(
+                params.get("force"), "force", default=False, allow_strings=True
+            )
+            res = apply_job(str(params.get("job_id", "")), force=force)
             return _ok_result("applied", res)
 
         if name == "turnout_ui_undo":
-            res = undo_job(str(params.get("job_id", "")), force=bool(params.get("force", False)))
+            force = _parse_bool(
+                params.get("force"), "force", default=False, allow_strings=True
+            )
+            res = undo_job(str(params.get("job_id", "")), force=force)
             return _ok_result("reverted", res)
 
         if name == "turnout_ui_discard":
@@ -688,8 +780,8 @@ def handle_tool_call(
         raise TurnoutError("INVALID_ARGUMENT", f"未知工具：{name}")
     except TurnoutError as exc:
         return _err_result(exc)
-    except Exception as exc:
-        return _err_result(TurnoutError("INTERNAL_ERROR", f"内部异常：{exc}"))
+    except Exception:
+        return _err_result(TurnoutError("INTERNAL_ERROR", "内部错误，请查看服务端日志。"))
 
 
 def _read_panel_html() -> str:
@@ -699,16 +791,52 @@ def _read_panel_html() -> str:
     return html_path.read_text(encoding="utf-8")
 
 
+def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _safe_handle_request(req: Any) -> dict[str, Any] | None:
+    try:
+        return handle_request(req)
+    except Exception:
+        req_id = req.get("id") if isinstance(req, dict) else None
+        return _jsonrpc_error(req_id, -32603, _INTERNAL_ERROR_MESSAGE)
+
+
 def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(req, dict):
+        return _jsonrpc_error(None, -32600, "Invalid Request")
     method = req.get("method")
     req_id = req.get("id")
-    params = req.get("params") or {}
 
     if method == "notifications/initialized" or req_id is None:
         return None
 
+    raw_params = req.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _jsonrpc_error(req_id, -32602, "Invalid params")
+
+    if not isinstance(method, str) or not method:
+        return _jsonrpc_error(req_id, -32600, "Invalid Request")
+
     if method == "initialize":
-        proto = params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSION
+        if "protocolVersion" in params:
+            requested = params.get("protocolVersion")
+            if not isinstance(requested, str):
+                return _jsonrpc_error(
+                    req_id, -32602, "Invalid params: protocolVersion must be a string"
+                )
+            proto = (
+                requested
+                if requested in SUPPORTED_PROTOCOL_VERSIONS
+                else LATEST_PROTOCOL_VERSION
+            )
+        else:
+            proto = LATEST_PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -729,14 +857,22 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
 
     if method == "tools/call":
-        tname = str(params.get("name", ""))
+        tname = params.get("name")
+        if not isinstance(tname, str) or not tname.strip():
+            return _jsonrpc_error(req_id, -32602, "Invalid params: name must be a string")
         targs = params.get("arguments")
+        if targs is None:
+            targs = {}
+        elif not isinstance(targs, dict):
+            return _jsonrpc_error(
+                req_id, -32602, "Invalid params: arguments must be an object"
+            )
         meta = (
             params.get("_meta")
             if isinstance(params.get("_meta"), dict)
             else (req.get("_meta") if isinstance(req.get("_meta"), dict) else None)
         )
-        result = handle_tool_call(tname, targs if isinstance(targs, dict) else {}, meta=meta)
+        result = handle_tool_call(tname, targs, meta=meta)
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     if method == "resources/list":
@@ -796,15 +932,7 @@ _ASYNC_TOOL_NAMES = frozenset({"turnout_run", "turnout_ui_models"})
 
 
 def _process_tools_call(msg: dict[str, Any]) -> None:
-    req_id = msg.get("id")
-    try:
-        resp = handle_request(msg)
-    except Exception as exc:
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32603, "message": f"Internal error: {exc}"},
-        }
+    resp = _safe_handle_request(msg)
     if resp is not None:
         _write_json_line(resp)
 
@@ -819,14 +947,11 @@ def serve_stdio() -> int:
             try:
                 msg = json.loads(stripped)
             except json.JSONDecodeError as exc:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                }
+                resp = _jsonrpc_error(None, -32700, f"Parse error: {exc}")
                 _write_json_line(resp)
                 continue
             if not isinstance(msg, dict):
+                _write_json_line(_jsonrpc_error(None, -32600, "Invalid Request"))
                 continue
             if msg.get("method") == "tools/call" and msg.get("id") is not None:
                 params = msg.get("params")
@@ -842,7 +967,7 @@ def serve_stdio() -> int:
                 if async_call:
                     executor.submit(_process_tools_call, msg)
                     continue
-            resp = handle_request(msg)
+            resp = _safe_handle_request(msg)
             if resp is not None:
                 _write_json_line(resp)
     finally:

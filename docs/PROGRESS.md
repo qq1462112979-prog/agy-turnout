@@ -4,12 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.2 稳定化与降本收口完成：① 宿主实盘验证 `PreToolUse` 原生硬门禁生效（单次超 150 行与并发双文件读取文件锁串行均实测 `deny`）；② 已提交 v1.4.2 基线 `b735c4f`；③ 根治跨进程 `turnoutctl await` 在 `_monitor` 执行 `auto_apply` 超过 15s 时误判 `ORPHANED_JOB` 的竞态（存活 `monitor_pid` 宽限提至 120s + 收尾心跳 + `_monitor` 终态回收误写的 `ORPHANED_JOB`）；④ 清除 `config.py`/`turnout_mcp.py`/`ctl.py` 残留的 `default="opencode"` 兜底；⑤ 在 `SKILL.md` 固化 L1/L2/L3 异常分级与 5–12 步甜点粒度，并将根 `AGENTS.md` 瘦身约 46% 降低子代理冷启动固定税；139/139 全量单测通过。
+- **当前阶段**：v1.4.2 全仓审查 Wave A 安全与核心边界修复完成（166/166 单测全过）：① 根治 P0 Windows Node `.cmd` shim（如 `dsh.cmd`）回落 `cmd.exe` 命令注入（`resolve_executable_argv` 解包原生 `.exe` 或 `[node.exe, entry.js]`，拒绝无法解包的 `.cmd`/`.bat`/`.ps1`，`session_id`/`profile` 严格白名单校验）；② 加固 `opencode` `ro` 模式（强制 `--agent plan`、禁自定义 agent、拦 `--worktree`/`-w`）与 `worktree` 删除强校验（严格限定 `${PLUGIN_DATA}/worktrees/` 内且禁 symlink 越界）；③ 补全 `secret_vault` Git/信任链高危环境变量黑名单；④ 加固 `hook_runner` 单端行读拦截、持锁写合并、可信 `conversation_id` 覆写与否定语境收紧；⑤ 加固 `turnout_mcp` 畸形 JSON-RPC 防崩、版本协商、`force` 严格布尔解析与参数校验；⑥ 修复 `dsh` `turn_end` 重复计步、`opencode` `step_finish(tool-calls)` 相位保持及看门狗 `effective_idle` 超时文案。
 - **下一步动作**：
-  1. 审计并提交本轮 P0-2 / P3-7 / P1-4 / P2-5 改动（含按需将 `plugin.json` 升版至 `1.4.2`），重启 Antigravity 加载新版 `server/jobs.py`（120s 存活监控宽限）。
-  2. 按需打标签发布 GitHub Release，或推进 P2-6（`opencode serve/--attach` 调研）/ 新适配器扩展。
+  1. 推进全仓审查 **Wave B**（统一跨进程文件锁、快照回滚/撤销事务与 `pre_sha256` 校验、`jobs.py` 外部 `stop`/孤儿回收/僵尸态收敛）。
+  2. 推进 **Wave C**（前端 `api.ts` 24 并发限流与禁 iframe Mock、`App.tsx` 日志竞态、`SettingsDrawer` 清除后端硬编码与密钥草稿清理、全仓版本号/CI/文档校准），全量提交后发版 v1.4.2。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：完成 P2-5 PoC 后是否将 `plugin.json` 升版至 `1.4.2` 并发布 Release。
+- **待用户决策**：确认是否按计划提交 Wave A 基线并继续推进 Wave B。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -35,7 +35,7 @@
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
 | :--- | :--- | :--- |
 | Windows `python3` | `WindowsApps\python3.exe` 为微软商店占位符，执行无输出失败 | 本机与 `mcp_config.json` 默认使用 `python`（3.14.7）；POSIX `bin/turnoutctl` 自动优先 `python3` |
-| Windows npm shim | `opencode` 在 PATH 中指向 `.ps1`/`.cmd`，经 `cmd.exe` 传 prompt 有转义注入隐患 | `resolve_executable()` 自动将 `.cmd` 解包为原生 `opencode.exe`，严格 `shell=False` |
+| Windows npm shim | `opencode`/`dsh` 在 PATH 中指向 `.ps1`/`.cmd`，Node shim 经 `cmd.exe` 执行未校验参数（如 `session_id`）存在命令注入风险 | `resolve_executable_argv()` 解包为原生 `.exe` 或 `[node.exe, entry.js]`，拒绝无法解包的 `.cmd`/`.bat`/`.ps1`；`session_id`/`profile` 走 `validate_cli_token` 白名单校验，严格 `shell=False` |
 | Windows `os.replace` 竞态 | 轮询读取 `job_*.json` 时偶发 `PermissionError [WinError 32]` | `atomic_write_text()` 内置短暂退避重试，且 `jobs.py` 读写加 `_JOB_IO_LOCK` |
 | `stop_job()` 时序 | `terminate_process_tree()` 返回时 `_monitor` 线程尚未写回 `stopped` | `stop_job()` 等待 `_MONITOR_THREADS[job_id].join()` 并显式关闭 `proc.stdout` |
 | 后端范围（v1.0） | 初期做 5 类适配器易成半成品；`dsh` 未入 `PATH` | v1.0 聚焦 `opencode` + `dsh`（均已完成可插拔适配器与真实无头端到端验证） |
@@ -71,6 +71,7 @@
 | 跨 Worktree `session_id` 路径强绑定 | `opencode`（`Location not found`）与 `dsh`（`recorded in wt1, not wt2`）均将会话硬绑定至创建时的 `cwd`；跨 Worktree 或 `ro → rw` 传 `session_id` 在 1.5–1.9s 内直接报错 | `session_id` 仅允许同后端、同 `cwd`（如连续 `ro → ro` 追问且 `steps <= 12`）复用，严禁跨 `ro → rw` 或跨 Worktree 传递 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-21`：完成全仓审查 Wave A 安全与核心边界修复（166/166 单测全过）：根治 Windows Node `.cmd` shim（`dsh.cmd`）命令注入 P0，加固 `opencode` `ro`/Worktree 删除路径/`secret_vault` 环境变量黑名单/`hook_runner` 单端读与锁合并/`turnout_mcp` 畸形请求与 `force` 布尔解析，并修复 `dsh` `turn_end` 计步与看门狗相位/文案缺陷。
 - `2026-12-21`：完成 v1.4.2 稳定化与降本收口（139/139 单测全过）：实盘验证 `PreToolUse` 原生硬门禁（超行与并发文件锁均实时 `deny`）；提交基线 `b735c4f`；根治 `auto_apply > 15s` 误判 `ORPHANED_JOB` 竞态（120s 存活监控宽限 + 终态回收）；清除核心层 `default="opencode"` 兜底；落地 L1/L2/L3 异常分级与 5–12 步甜点规范，瘦身 `AGENTS.md` 约 46%。
 - `2026-12-21`：落地 v1.4.2（基线 `b735c4f`，136/136 单测 + 935.4 KB 面板）：`PreToolUse` 原生硬门禁、`StreamSignal` / `parse_log_events` 适配层全解耦、实时计时器/TPS、完整提示词折叠预览、结构化「执行过程」时间线与异常任务必报闭环。
 - `2026-12-21`：完成全仓 Review（5 路并发只读自举）与 v1.4.1 安全稳定性全面硬化（109/109 单测 + 921.8 KB 面板）：相位感知看门狗、`stdin` 防死锁、孤儿自愈 CAS、`WaitForSingleObject` 判活、CRLF `git hash-object` 假冲突根治。

@@ -228,6 +228,125 @@ class TestConfig(unittest.TestCase):
                 f"server/{py_file.name} shadows Python stdlib module '{stem}' when running scripts inside server/",
             )
 
+    def _patch_windows_env(self):
+        import types
+
+        return mock.patch.object(config, "os", types.SimpleNamespace(name="nt", sep=os.sep))
+
+    def test_resolve_executable_argv_unwraps_cmd_to_native_exe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            native = root / "node_modules" / "fake-cli" / "native.exe"
+            native.parent.mkdir(parents=True)
+            native.write_text("", encoding="utf-8")
+            shim = root / "fake-cli.cmd"
+            shim.write_text(
+                '@echo off\r\n"%~dp0\\node_modules\\fake-cli\\native.exe" %*\r\n',
+                encoding="utf-8",
+            )
+            with self._patch_windows_env(), mock.patch.object(config.shutil, "which", return_value=str(shim)):
+                argv, reason = config.resolve_executable_argv("fake-cli")
+                self.assertIsNone(reason)
+                self.assertEqual(argv, [str(native.resolve())])
+                legacy_exe, legacy_reason = config.resolve_executable("fake-cli")
+                self.assertIsNone(legacy_reason)
+                self.assertEqual(legacy_exe, str(native.resolve()))
+
+    def test_resolve_executable_argv_unwraps_npm_node_cmd_shim(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            node_exe = root / "node.exe"
+            node_exe.write_text("", encoding="utf-8")
+            entry_js = root / "node_modules" / "fake-cli" / "bin" / "cli.js"
+            entry_js.parent.mkdir(parents=True)
+            entry_js.write_text("", encoding="utf-8")
+            shim = root / "fake-cli.cmd"
+            shim.write_text(
+                '@ECHO off\r\nSET "_prog=node"\r\n"%_prog%" "%~dp0\\node_modules\\fake-cli\\bin\\cli.js" %*\r\n',
+                encoding="utf-8",
+            )
+            with self._patch_windows_env(), mock.patch.object(config.shutil, "which", return_value=str(shim)):
+                argv, reason = config.resolve_executable_argv("fake-cli")
+            self.assertIsNone(reason)
+            self.assertEqual(argv, [str(node_exe.resolve()), str(entry_js.resolve())])
+
+            # Fallback to shutil.which("node") when no sibling node.exe exists
+            node_exe.unlink()
+            external_node = root / "bin" / "node.exe"
+            external_node.parent.mkdir(parents=True)
+            external_node.write_text("", encoding="utf-8")
+
+            def fake_which(name: str) -> str | None:
+                if name == "node":
+                    return str(external_node)
+                return str(shim)
+
+            with self._patch_windows_env(), mock.patch.object(config.shutil, "which", side_effect=fake_which):
+                argv2, reason2 = config.resolve_executable_argv("fake-cli")
+            self.assertIsNone(reason2)
+            self.assertEqual(argv2, [str(external_node.resolve()), str(entry_js.resolve())])
+
+    def test_windows_unwrappable_script_wrappers_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cmd_shim = root / "fake-cli.cmd"
+            cmd_shim.write_text("@echo off\r\necho hello\r\n", encoding="utf-8")
+            ps1_shim = root / "other-cli.ps1"
+            ps1_shim.write_text("Write-Host 'hello'\r\n", encoding="utf-8")
+            with self._patch_windows_env(), mock.patch.object(config.shutil, "which", return_value=str(cmd_shim)):
+                argv, reason = config.resolve_executable_argv("fake-cli")
+                self.assertIsNone(argv)
+                self.assertIsNotNone(reason)
+                self.assertIn("拒绝执行无法安全解包的 Windows 脚本包装器", reason)
+                self.assertEqual(config.resolve_executable("fake-cli"), (None, reason))
+            with self._patch_windows_env(), mock.patch.object(config.shutil, "which", return_value=str(ps1_shim)):
+                argv2, reason2 = config.resolve_executable_argv("other-cli")
+            self.assertIsNone(argv2)
+            self.assertIsNotNone(reason2)
+            self.assertIn("拒绝执行无法安全解包的 Windows 脚本包装器", reason2)
+
+    def test_validate_cli_token_blocks_injection_payloads(self) -> None:
+        from server.adapters.base import normalize_exe_prefix, validate_cli_token
+
+        self.assertEqual(validate_cli_token("session_123", "session_id"), "session_123")
+        self.assertEqual(validate_cli_token("headless", "profile"), "headless")
+        self.assertEqual(validate_cli_token("model:deepseek/v4@2026-01", "model"), "model:deepseek/v4@2026-01")
+        bad_values = [
+            'x" & echo pwn & rem ',
+            "x' & echo pwn",
+            " -flag",
+            "-flag",
+            "--profile",
+            "has space",
+            "a&b",
+            "a|b",
+            "a;b",
+            "a>b",
+            "a<b",
+            "a^b",
+            "a%b",
+            "a$b",
+            "a`b",
+            "a(b)",
+            "../etc",
+            "a..b",
+            "",
+            "line\nbreak",
+            "tab\tchar",
+            "A" * 129,
+        ]
+        for bad in bad_values:
+            with self.assertRaises(config.TurnoutError, msg=f"payload should be rejected: {bad!r}") as ctx:
+                validate_cli_token(bad, "session_id")
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+        self.assertEqual(normalize_exe_prefix("C:/bin/cli.exe"), ["C:/bin/cli.exe"])
+        self.assertEqual(normalize_exe_prefix(["C:/bin/node.exe", "entry.js"]), ["C:/bin/node.exe", "entry.js"])
+        for empty in ("", "   ", []):
+            with self.assertRaises(config.TurnoutError) as ctx:
+                normalize_exe_prefix(empty)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

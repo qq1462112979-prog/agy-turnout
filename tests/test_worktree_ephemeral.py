@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from server.config import TurnoutError
+from server.config import TurnoutError, worktrees_dir
 from server.snapshot import apply_worktree_changes, sha256_file, undo_snapshot
 from server.worktree import (
     create_worktree,
@@ -66,7 +66,7 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertEqual(repo_root, repo.resolve())
                 self.assertEqual((wt / "mod.txt").read_bytes(), b"head mod\r\n")
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
             # No temp index leftovers
             wt_root = data / "worktrees"
@@ -123,7 +123,7 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertTrue((repo / "wave1_new.txt").exists())
                 self.assertFalse((repo / "del.txt").exists())
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_apply_and_undo_on_top_of_uncommitted_wave1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,7 +156,7 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertFalse((repo / "del.txt").exists())
                 self.assertFalse((repo / "wave2_new.txt").exists())
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_concurrent_main_modification_triggers_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,7 +186,7 @@ class TestWorktreeEphemeral(unittest.TestCase):
                     apply_worktree_changes("job_wave2_conflict", repo_root, wt, commit, data_dir=data)
                 self.assertEqual(ctx2.exception.code, "APPLY_CONFLICT")
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_head_base_preserves_legacy_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,7 +209,7 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertFalse((wt / "wave1_new.txt").exists())
                 self.assertEqual(get_changed_files(wt), [])
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_oversized_untracked_file_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -232,7 +232,7 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertFalse((wt / "big.bin").exists())
                 self.assertEqual(get_changed_files(wt), [])
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_is_file_dirty_in_repo_git_failure_is_not_fail_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -279,7 +279,7 @@ class TestWorktreeEphemeral(unittest.TestCase):
                     1024 + len("\n... [diff truncated]\n"),
                 )
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_generate_diff_does_not_follow_untracked_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -303,19 +303,116 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertIn("symlink omitted", diff["diff"])
                 self.assertNotIn("SECRET_SYMLINK_TARGET_CONTENT", diff["diff"])
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_remove_worktree_refuses_repo_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             repo = base / "repo"
+            data = base / "data"
             repo.mkdir()
+            data.mkdir()
             self._init_repo(repo)
 
             with self.assertRaises(TurnoutError) as ctx:
-                remove_worktree(repo, repo)
+                remove_worktree(repo, repo, data_dir=data)
             self.assertEqual(ctx.exception.code, "WORKTREE_ERROR")
             self.assertTrue((repo / "mod.txt").exists())
+
+    def test_remove_worktree_refuses_repo_src_and_external_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            src = repo / "src"
+            outside = base / "outside"
+            repo.mkdir()
+            data.mkdir()
+            src.mkdir()
+            outside.mkdir()
+            (src / "app.py").write_text("keep\n", encoding="utf-8")
+            (outside / "keep.txt").write_text("keep\n", encoding="utf-8")
+            self._init_repo(repo)
+            # Even if an attacker points worktree_path at an external dir or repo/src,
+            # removal must be rejected and not delete anything.
+            for target in (src, outside, data, worktrees_dir(data)):
+                with self.assertRaises(TurnoutError) as ctx:
+                    remove_worktree(repo, target, data_dir=data)
+                self.assertEqual(ctx.exception.code, "WORKTREE_ERROR")
+            self.assertTrue((src / "app.py").exists())
+            self.assertTrue((outside / "keep.txt").exists())
+            self.assertTrue((repo / "mod.txt").exists())
+
+    def test_create_worktree_rejects_invalid_job_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+
+            for bad_id in ("../escape", "job_ok/../../escape", "bad id", "job_name\\..\\x", ""):
+                with self.assertRaises(TurnoutError):
+                    create_worktree(bad_id, repo, data_dir=data)
+            self.assertFalse((data / "worktrees").exists() and any((data / "worktrees").glob("job_*")))
+
+    def test_create_worktree_rejects_symlinked_root_or_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            outside = base / "outside"
+            repo.mkdir()
+            data.mkdir()
+            outside.mkdir()
+            self._init_repo(repo)
+
+            nested_link = data / "worktrees" / "job_link_escape"
+            nested_link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                nested_link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("当前环境不支持创建目录符号链接")
+            try:
+                with self.assertRaises(TurnoutError) as ctx:
+                    create_worktree("job_link_escape", repo, data_dir=data)
+                self.assertEqual(ctx.exception.code, "WORKTREE_ERROR")
+                self.assertEqual(list(outside.iterdir()), [])
+            finally:
+                if nested_link.is_symlink():
+                    nested_link.unlink()
+
+            # Symlinked worktrees root must also be rejected.
+            data2 = base / "data2"
+            data2.mkdir()
+            (data2 / "worktrees").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(TurnoutError) as ctx2:
+                create_worktree("job_link_root", repo, data_dir=data2)
+            self.assertEqual(ctx2.exception.code, "WORKTREE_ERROR")
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_remove_worktree_refuses_symlinked_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            outside = base / "outside"
+            repo.mkdir()
+            data.mkdir()
+            outside.mkdir()
+            self._init_repo(repo)
+            (outside / "keep.txt").write_text("keep\n", encoding="utf-8")
+            (data / "worktrees").mkdir(parents=True, exist_ok=True)
+            link = data / "worktrees" / "job_symlink_target"
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("当前环境不支持创建目录符号链接")
+            with self.assertRaises(TurnoutError) as ctx:
+                remove_worktree(repo, link, data_dir=data)
+            self.assertEqual(ctx.exception.code, "WORKTREE_ERROR")
+            self.assertTrue((outside / "keep.txt").exists())
 
 
 if __name__ == "__main__":

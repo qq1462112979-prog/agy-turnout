@@ -12,10 +12,42 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from server.config import TurnoutError
+
+_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+
+
+def normalize_exe_prefix(exe: str | Sequence[str]) -> list[str]:
+    """Normalize an executable path or argv prefix into a non-empty list of tokens."""
+    if isinstance(exe, str):
+        raw_items: list[str] = [exe]
+    elif isinstance(exe, Sequence):
+        raw_items = [str(item) for item in exe]
+    else:
+        raw_items = []
+    cleaned = [item for item in (raw.strip() for raw in raw_items) if item]
+    if not cleaned:
+        raise TurnoutError("ADAPTER_ERROR", "可执行文件路径或参数前缀不能为空。")
+    return cleaned
+
+
+def validate_cli_token(value: str, field_name: str) -> str:
+    """Validate identifiers passed to child CLI args to block option/command injection."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or ".." in value
+        or not _CLI_TOKEN_RE.fullmatch(value)
+    ):
+        raise TurnoutError("INVALID_ARGUMENT", f"非法的 {field_name} 值：{value!r}")
+    return value
 
 
 def _safe_int(value: Any, default: int = 0) -> int:

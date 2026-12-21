@@ -178,12 +178,13 @@ class TestAdapters(unittest.TestCase):
             )
 
             def build_command(self, name, bcfg, exe, prompt, model, mode, extra_args, session_id=None, data_dir=None, job_id=None):
+                exe_prefix = list(exe) if isinstance(exe, (list, tuple)) else [exe]
                 return adapters.CommandPlan(
                     backend=name,
                     backend_type=self.adapter_type,
                     model=model,
-                    argv=[exe, "exec", prompt],
-                    resolved_command=exe,
+                    argv=[*exe_prefix, "exec", prompt],
+                    resolved_command=exe_prefix[0],
                 )
 
         adapters.register_adapter(DummyCodexAdapter())
@@ -212,12 +213,14 @@ class TestAdapters(unittest.TestCase):
             adapter.inspect_stream_line('{"type": "status", "phase": "step_start"}'),
             adapters.StreamSignal(is_step_end=False, in_llm_step=True),
         )
-        for phase in ("step_end", "turn_end"):
-            with self.subTest(phase=phase):
-                self.assertEqual(
-                    adapter.inspect_stream_line(f'{{"type": "status", "phase": "{phase}"}}'),
-                    adapters.StreamSignal(is_step_end=True, in_llm_step=False),
-                )
+        self.assertEqual(
+            adapter.inspect_stream_line('{"type": "status", "phase": "step_end"}'),
+            adapters.StreamSignal(is_step_end=True, in_llm_step=False),
+        )
+        self.assertEqual(
+            adapter.inspect_stream_line('{"type": "status", "phase": "turn_end"}'),
+            adapters.StreamSignal(is_step_end=False, in_llm_step=False),
+        )
         for event_type in ("tool_call", "text", "final"):
             with self.subTest(event_type=event_type):
                 self.assertEqual(
@@ -719,14 +722,17 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(sig.event_kind, "step")
         self.assertIsNone(sig.event_detail)
 
-        for phase in ("step_end", "turn_end"):
-            with self.subTest(phase=phase):
-                sig = adapter.inspect_stream_line(f'{{"type": "status", "phase": "{phase}"}}')
-                self.assertEqual((sig.is_step_end, sig.in_llm_step), (True, False))
-                self.assertEqual(sig, adapters.StreamSignal(is_step_end=True, in_llm_step=False))
-                self.assertEqual(sig.activity, "步骤完成")
-                self.assertEqual(sig.event_kind, "step")
-                self.assertIsNone(sig.event_detail)
+        sig = adapter.inspect_stream_line('{"type": "status", "phase": "step_end"}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (True, False))
+        self.assertEqual(sig, adapters.StreamSignal(is_step_end=True, in_llm_step=False))
+        self.assertEqual(sig.activity, "步骤完成")
+        self.assertEqual(sig.event_kind, "step")
+        self.assertIsNone(sig.event_detail)
+
+        sig = adapter.inspect_stream_line('{"type": "status", "phase": "turn_end"}')
+        self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
+        self.assertEqual(sig, adapters.StreamSignal(is_step_end=False, in_llm_step=False))
+        self.assertIsNone(sig.activity)
 
         sig = adapter.inspect_stream_line('{"type": "thinking", "text": "plan steps"}')
         self.assertEqual((sig.is_step_end, sig.in_llm_step), (False, False))
@@ -996,6 +1002,156 @@ class TestAdapters(unittest.TestCase):
                 self.assertLessEqual(len(_truncate_tail(text, limit)), limit)
         self.assertEqual(_truncate_tail(text, 0), "")
         self.assertLessEqual(len(_truncate_tail(text, None)), 1500)
+
+
+    def test_node_shim_prefix_passthrough(self) -> None:
+        node_prefix = ["C:/node/node.exe", "C:/npm/node_modules/opencode/bin.js"]
+        for btype, bcfg in (
+            ("opencode", {"enabled": True, "type": "opencode", "command": "opencode"}),
+            ("dsh", {"enabled": True, "type": "dsh", "command": "dsh", "profile": "headless"}),
+        ):
+            with self.subTest(btype=btype):
+                with mock.patch("server.adapters.resolve_executable_argv", return_value=(node_prefix, None)):
+                    plan = adapters.build_command(btype, bcfg, prompt="inspect", mode="ro")
+                self.assertEqual(plan.argv[:2], node_prefix)
+                self.assertEqual(plan.resolved_command, node_prefix[0])
+
+        from server.adapters.opencode import OpenCodeAdapter
+
+        proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch("server.adapters.opencode.subprocess.run", return_value=proc) as run:
+            res = OpenCodeAdapter().list_models("opencode", {}, exe=node_prefix, env={})
+        self.assertEqual(run.call_args.args[0][:3], [*node_prefix, "models"])
+        self.assertEqual(res["models"], [])
+
+    def test_dsh_rejects_malicious_profile_and_session_id(self) -> None:
+        from server.adapters.dsh import DshAdapter
+
+        adapter = DshAdapter()
+        for profile in ("headless; rm -rf /", "--profile=evil", "bad profile", "../etc"):
+            with self.subTest(profile=profile):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    adapter.build_command(
+                        name="dsh",
+                        bcfg={"profile": profile},
+                        exe="Z:/dsh.cmd",
+                        prompt="inspect",
+                        model="",
+                        mode="rw",
+                        extra_args=[],
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+        for session_id in ("--session-id=evil", "abc; whoami", "$(id)", "a b", "../escape"):
+            with self.subTest(session_id=session_id):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    adapter.build_command(
+                        name="dsh",
+                        bcfg={"profile": "headless"},
+                        exe="Z:/dsh.cmd",
+                        prompt="inspect",
+                        model="",
+                        mode="rw",
+                        extra_args=[],
+                        session_id=session_id,
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    def test_dsh_turn_end_does_not_double_count_steps(self) -> None:
+        import json
+
+        from server.adapters.dsh import DshAdapter
+
+        adapter = DshAdapter()
+        sig = adapter.inspect_stream_line('{"type": "status", "phase": "turn_end"}')
+        self.assertFalse(sig.is_step_end)
+        self.assertIs(sig.in_llm_step, False)
+
+        raw = "\n".join(
+            [
+                json.dumps({"type": "status", "phase": "step_start"}),
+                json.dumps({"type": "status", "phase": "step_end", "reason": "stop"}),
+                json.dumps({"type": "status", "phase": "turn_end"}),
+            ]
+        )
+        events = adapter.parse_log_events(raw, limit=200)
+        completed = [e for e in events if e["title"].endswith("完成")]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0]["title"], "步骤 1 完成")
+        self.assertEqual(len(events), 2)
+
+    def test_opencode_ro_forces_plan_agent_and_blocks_worktree(self) -> None:
+        from server.adapters.opencode import OpenCodeAdapter
+
+        adapter = OpenCodeAdapter()
+        for agent in ("", "build", "PLAN", "plan"):
+            with self.subTest(agent=agent):
+                plan = adapter.build_command(
+                    name="opencode",
+                    bcfg={"standalone": True, "agent": agent},
+                    exe="C:/bin/opencode.exe",
+                    prompt="inspect",
+                    model="",
+                    mode="ro",
+                    extra_args=[],
+                )
+                self.assertIn("--agent", plan.argv)
+                self.assertEqual(plan.argv[plan.argv.index("--agent") + 1], "plan")
+        for agent in ("custom", "reviewer", "build2"):
+            with self.subTest(agent=agent):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    adapter.build_command(
+                        name="opencode",
+                        bcfg={"standalone": True, "agent": agent},
+                        exe="C:/bin/opencode.exe",
+                        prompt="inspect",
+                        model="",
+                        mode="ro",
+                        extra_args=[],
+                    )
+                self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+        for flag in ("--worktree", "-w", "--worktree=foo", "-w=foo"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    adapter.build_command(
+                        name="opencode",
+                        bcfg={"standalone": True, "agent": "plan"},
+                        exe="C:/bin/opencode.exe",
+                        prompt="inspect",
+                        model="",
+                        mode="ro",
+                        extra_args=[flag],
+                    )
+                self.assertEqual(ctx.exception.code, "ADAPTER_ERROR")
+        with self.assertRaises(config.TurnoutError) as ctx:
+            adapter.build_command(
+                name="opencode",
+                bcfg={"standalone": True, "agent": "plan"},
+                exe="C:/bin/opencode.exe",
+                prompt="inspect",
+                model="",
+                mode="ro",
+                extra_args=[],
+                session_id="--evil",
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    def test_opencode_step_finish_tool_calls_keeps_in_llm_step(self) -> None:
+        from server.adapters.opencode import OpenCodeAdapter
+
+        adapter = OpenCodeAdapter()
+        sig = adapter.inspect_stream_line('{"type": "step_finish", "part": {"reason": "tool-calls"}}')
+        self.assertTrue(sig.is_step_end)
+        self.assertIs(sig.in_llm_step, True)
+        self.assertEqual(sig.activity, "步骤完成")
+        self.assertEqual(sig.event_kind, "step")
+
+        sig = adapter.inspect_stream_line('{"type": "step_finish", "part": {"reason": "stop"}}')
+        self.assertTrue(sig.is_step_end)
+        self.assertIs(sig.in_llm_step, False)
+
+        sig = adapter.inspect_stream_line('{"type": "step_finish"}')
+        self.assertTrue(sig.is_step_end)
+        self.assertIs(sig.in_llm_step, False)
 
 
 if __name__ == "__main__":

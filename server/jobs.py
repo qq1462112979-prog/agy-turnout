@@ -781,6 +781,7 @@ def start_job(
         start_mono = time.monotonic()
         timed_out = False
         timeout_reason: str | None = None
+        triggered_idle_sec = idle_timeout_sec
         exit_code: int | None = None
         current: dict[str, Any] | None = None
         try:
@@ -804,6 +805,7 @@ def start_job(
                     if (now_mono - last_activity_mono[0]) >= effective_idle:
                         timed_out = True
                         timeout_reason = "idle"
+                        triggered_idle_sec = effective_idle
                         terminate_process_tree(proc)
                         exit_code = proc.poll()
                         break
@@ -853,7 +855,7 @@ def start_job(
             elif timed_out:
                 current["status"] = "timed_out"
                 if timeout_reason == "idle":
-                    current["error"] = {"code": "TIMEOUT", "message": f"子代理连续 {idle_timeout_sec}s 无任何输出（疑似卡死），已自动终止回收。"}
+                    current["error"] = {"code": "TIMEOUT", "message": f"子代理连续 {triggered_idle_sec}s 无任何输出（疑似卡死），已自动终止回收。"}
                 elif timeout_reason == "max_steps":
                     current["error"] = {"code": "TIMEOUT", "message": f"子代理执行步数达到上限 {max_steps} 步（疑似陷入循环），已自动终止回收。"}
                 else:
@@ -1331,7 +1333,8 @@ def undo_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> 
 
 
 def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
-    job = load_job(job_id, data_dir)
+    ddir = data_dir or get_data_dir()
+    job = load_job(job_id, ddir)
     if job["status"] == "running":
         raise TurnoutError("INVALID_STATE", "运行中的任务请先执行 stop。")
     if job["status"] == "applied":
@@ -1339,10 +1342,10 @@ def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     wt = job.get("worktree_path")
     rr = job.get("repo_root")
     if wt:
-        remove_worktree(Path(rr) if rr else Path(wt).parent, Path(wt))
+        remove_worktree(Path(rr) if rr else Path(wt).parent, Path(wt), data_dir=ddir)
     job["status"] = "discarded"
     job["worktree_path"] = None
-    save_job(job, data_dir)
+    save_job(job, ddir)
     return {"job_id": job_id, "status": "discarded"}
 
 

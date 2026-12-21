@@ -74,7 +74,7 @@ class TestV11Features(unittest.TestCase):
                     candidates.append(child)
         for wt in candidates:
             if wt.exists():
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data_dir)
 
     def test_apply_policy_and_routing_config_validation(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

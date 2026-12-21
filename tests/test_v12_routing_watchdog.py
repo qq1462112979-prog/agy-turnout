@@ -53,7 +53,7 @@ class TestV12RoutingAndWatchdog(unittest.TestCase):
                     candidates.append(child)
         for wt in candidates:
             if wt.exists():
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data_dir)
 
     def test_structured_routing_and_legacy_migration(self) -> None:
         self.assertEqual(
@@ -308,6 +308,7 @@ class TestV12RoutingAndWatchdog(unittest.TestCase):
                 "print('{\"type\":\"status\",\"phase\":\"step_start\"}', flush=True)\n"
                 "print('{\"type\":\"status\",\"phase\":\"step_end\"}', flush=True)\n"
                 "print('{\"type\":\"status\",\"phase\":\"step_start\"}', flush=True)\n"
+                "print('{\"type\":\"status\",\"phase\":\"step_end\"}', flush=True)\n"
                 "print('{\"type\":\"status\",\"phase\":\"turn_end\"}', flush=True)\n"
             )
             plan = adapters.CommandPlan(

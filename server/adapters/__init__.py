@@ -22,7 +22,8 @@ from server.adapters.base import (
     StreamSignal,
     _parse_plain_log_events,
 )
-from server.config import TurnoutError, resolve_executable
+from server import config as _config
+from server.config import TurnoutError, resolve_executable, resolve_executable_argv
 
 _DANGEROUS_RO_FLAGS = frozenset(
     {
@@ -104,6 +105,16 @@ def get_adapter_ui_schemas() -> dict[str, dict[str, Any]]:
 
 def get_default_backends_config() -> dict[str, dict[str, Any]]:
     return {key: adapter.default_config() for key, adapter in _REGISTRY.items()}
+
+
+def _resolve_cmd_argv(cmd: str) -> tuple[list[str] | None, str | None]:
+    """Resolve a backend command to an argv prefix, honoring patched legacy resolver."""
+    if resolve_executable is not _config.resolve_executable:
+        exe, reason = resolve_executable(cmd)
+        if not exe:
+            return None, reason
+        return [exe], None
+    return resolve_executable_argv(cmd)
 
 
 def _norm_route_entry(raw: Any, slot: str) -> dict[str, str]:
@@ -200,7 +211,7 @@ def resolve_route(
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"未找到后端配置：{requested}")
         if not bcfg.get("enabled", False):
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端未启用：{requested}")
-        exe, reason = resolve_executable(str(bcfg.get("command", "")))
+        exe, reason = _resolve_cmd_argv(str(bcfg.get("command", "")))
         if not exe:
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {requested} 不可用：{reason}")
         if active_entry["backend"] == requested and active_entry["model"]:
@@ -218,7 +229,10 @@ def resolve_route(
             return False, "未配置"
         if not bcfg.get("enabled", False):
             return False, "未启用"
-        exe, _reason = resolve_executable(str(bcfg.get("command", "")))
+        btype = str(bcfg.get("type", name)).strip().lower()
+        if get_adapter(btype) is None:
+            return False, "适配器未注册"
+        exe, _reason = _resolve_cmd_argv(str(bcfg.get("command", "")))
         if not exe:
             return False, "CLI 不可用"
         return True, ""
@@ -319,8 +333,8 @@ def build_command(
 
     btype = str(bcfg.get("type", name)).strip().lower()
     raw_cmd = str(bcfg.get("command", "")).strip()
-    exe, reason = resolve_executable(raw_cmd)
-    if not exe:
+    argv_prefix, reason = _resolve_cmd_argv(raw_cmd)
+    if not argv_prefix:
         raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {name} 不可用：{reason}")
 
     adapter = get_adapter(btype)
@@ -333,7 +347,7 @@ def build_command(
     return adapter.build_command(
         name=name,
         bcfg=bcfg,
-        exe=exe,
+        exe=argv_prefix,
         prompt=prompt,
         model=model,
         mode=mode,
@@ -353,7 +367,7 @@ def list_models_for_backend(
     adapter = get_adapter(btype)
     if adapter is None:
         return {"backend": name, "models": [], "source": "none"}
-    exe, _ = resolve_executable(str(bcfg.get("command", "")))
+    exe, _ = _resolve_cmd_argv(str(bcfg.get("command", "")))
     return adapter.list_models(name=name, bcfg=bcfg, exe=exe, env=env)
 
 

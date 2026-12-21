@@ -18,6 +18,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,8 @@ from server.adapters.base import (
     _safe_float,
     _safe_int,
     _truncate_tail,
+    normalize_exe_prefix,
+    validate_cli_token,
 )
 from server.config import TurnoutError, atomic_write_text, get_data_dir
 
@@ -221,11 +224,13 @@ def _probe_deepseek_api_models(env: dict[str, str], timeout: float = 5.0) -> lis
     return out
 
 
-def _probe_dsh_dump_config_models(exe: str, profile: str, env: dict[str, str]) -> list[str]:
+def _probe_dsh_dump_config_models(
+    exe: str | Sequence[str], profile: str, env: dict[str, str]
+) -> list[str]:
     """Live-probe composed DSH profile config via `dsh --profile <p> --dump-config`."""
     try:
         proc = subprocess.run(
-            [exe, "--profile", profile, "--dump-config"],
+            [*normalize_exe_prefix(exe), "--profile", profile, "--dump-config"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -268,9 +273,9 @@ def _probe_dsh_dump_config_models(exe: str, profile: str, env: dict[str, str]) -
     return models
 
 
-def _probe_dsh_installed_bundle_models(exe: str) -> list[str]:
+def _probe_dsh_installed_bundle_models(exe: str | Sequence[str]) -> list[str]:
     """Inspect installed `@deepseek-ai/dsh-llm-deepseek` DEFAULT_MODELS beside the DSH binary."""
-    exe_path = Path(exe).resolve()
+    exe_path = Path(normalize_exe_prefix(exe)[-1]).resolve()
     candidates = [
         exe_path.parent
         / "node_modules"
@@ -399,7 +404,7 @@ class DshAdapter(BackendAdapter):
         self,
         name: str,
         bcfg: dict[str, Any],
-        exe: str,
+        exe: str | Sequence[str],
         prompt: str,
         model: str,
         mode: str,
@@ -412,11 +417,15 @@ class DshAdapter(BackendAdapter):
         # Launcher flags (`--profile`, `--patch`) MUST precede app flags (`--json`, `--permission-mode`, ...),
         # otherwise dsh forwards `--patch` into the headless app which rejects it as unknown option.
         profile = str(bcfg.get("profile", "headless")).strip() or "headless"
+        profile = validate_cli_token(profile, "profile")
         if mode == "ro" and profile != "headless":
             raise TurnoutError(
                 "ADAPTER_ERROR",
                 f"只读模式（mode='ro'）仅允许 headless profile，禁止使用 profile：{profile}",
             )
+        if session_id:
+            session_id = validate_cli_token(session_id, "session_id")
+        exe_prefix = normalize_exe_prefix(exe)
         for arg in extra_args:
             flag = str(arg).split("=", 1)[0].strip()
             if flag in _DSH_BLOCKED_EXTRA_FLAGS:
@@ -424,7 +433,7 @@ class DshAdapter(BackendAdapter):
                     "ADAPTER_ERROR",
                     f"extra_args 禁止传入受控参数：{arg}",
                 )
-        argv = [exe, "--profile", profile]
+        argv = [*exe_prefix, "--profile", profile]
         cleanup_files: list[str] = []
 
         if model:
@@ -460,7 +469,7 @@ class DshAdapter(BackendAdapter):
             backend_type=self.adapter_type,
             model=model,
             argv=argv,
-            resolved_command=exe,
+            resolved_command=exe_prefix[0],
             stdin_text=prompt,
             cleanup_files=tuple(cleanup_files),
         )
@@ -469,7 +478,7 @@ class DshAdapter(BackendAdapter):
         self,
         name: str,
         bcfg: dict[str, Any],
-        exe: str | None,
+        exe: str | Sequence[str] | None,
         env: dict[str, str],
     ) -> dict[str, Any]:
         profile = str(bcfg.get("profile", "headless")).strip() or "headless"
@@ -493,8 +502,9 @@ class DshAdapter(BackendAdapter):
 
         # 2. Live local DSH composed config (`--dump-config`) + installed package catalog
         if exe:
-            _add(_probe_dsh_dump_config_models(exe, profile, env), "cli")
-            _add(_probe_dsh_installed_bundle_models(exe), "bundle")
+            exe_prefix = normalize_exe_prefix(exe)
+            _add(_probe_dsh_dump_config_models(exe_prefix, profile, env), "cli")
+            _add(_probe_dsh_installed_bundle_models(exe_prefix), "bundle")
 
         return {
             "backend": name,
@@ -516,13 +526,15 @@ class DshAdapter(BackendAdapter):
                     activity="正在推理思考…",
                     event_kind="step",
                 )
-            if phase in ("step_end", "turn_end"):
+            if phase == "step_end":
                 return StreamSignal(
                     is_step_end=True,
                     in_llm_step=False,
                     activity="步骤完成",
                     event_kind="step",
                 )
+            if phase == "turn_end":
+                return StreamSignal(is_step_end=False, in_llm_step=False)
             return StreamSignal()
         if ev_type == "thinking":
             text = _compact_text(_extract_text(obj), 200)
@@ -619,7 +631,7 @@ class DshAdapter(BackendAdapter):
                 if phase == "step_start":
                     step_num += 1
                     _add("step", f"步骤 {step_num} · 开始推理", "", step=step_num, timestamp_ms=ts)
-                elif phase in ("step_end", "turn_end"):
+                elif phase == "step_end":
                     if step_num == 0:
                         step_num = 1
                     reason_val = obj.get("reason")

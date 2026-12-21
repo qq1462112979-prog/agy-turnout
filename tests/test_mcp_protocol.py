@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -5,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from server import turnout_mcp
 
@@ -79,6 +82,148 @@ class TestMcpProtocol(unittest.TestCase):
             report = json.loads(ctl_proc.stdout)
             self.assertEqual(report["dispatch_mode"], "manual")
             self.assertEqual(report["view_mode"], "monitor")
+
+    def test_malformed_params_and_non_dict_top_level(self) -> None:
+        for method in ("initialize", "tools/call", "resources/read"):
+            resp = turnout_mcp.handle_request(
+                {"jsonrpc": "2.0", "id": 21, "method": method, "params": ["bad"]}
+            )
+            self.assertIsNotNone(resp)
+            self.assertEqual(resp["error"]["code"], -32602, method)
+
+        resp_args = turnout_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "turnout_list", "arguments": "not-an-object"},
+            }
+        )
+        self.assertEqual(resp_args["error"]["code"], -32602)
+
+        resp_name = turnout_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {"name": 123, "arguments": {}},
+            }
+        )
+        self.assertEqual(resp_name["error"]["code"], -32602)
+
+        resp_bad_args_direct = turnout_mcp.handle_tool_call("turnout_list", ["bad"])  # type: ignore[arg-type]
+        self.assertTrue(resp_bad_args_direct["isError"])
+        self.assertEqual(
+            resp_bad_args_direct["structuredContent"]["error"]["code"], "INVALID_ARGUMENT"
+        )
+
+        for bad_msg in (["not", "an", "object"], "bare-string", 42, None):
+            resp = turnout_mcp.handle_request(bad_msg)  # type: ignore[arg-type]
+            self.assertIsNotNone(resp)
+            self.assertEqual(resp["error"]["code"], -32600)
+
+    def test_initialize_protocol_version_negotiation(self) -> None:
+        for version in sorted(turnout_mcp.SUPPORTED_PROTOCOL_VERSIONS):
+            resp = turnout_mcp.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "initialize",
+                    "params": {"protocolVersion": version},
+                }
+            )
+            self.assertEqual(resp["result"]["protocolVersion"], version)
+
+        unknown = turnout_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "initialize",
+                "params": {"protocolVersion": "1999-01-01"},
+            }
+        )
+        self.assertEqual(unknown["result"]["protocolVersion"], turnout_mcp.LATEST_PROTOCOL_VERSION)
+
+        missing = turnout_mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 32, "method": "initialize"}
+        )
+        self.assertEqual(missing["result"]["protocolVersion"], turnout_mcp.LATEST_PROTOCOL_VERSION)
+
+        for bad_version in (123, None, {}, ["2024-11-05"]):
+            resp = turnout_mcp.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 33,
+                    "method": "initialize",
+                    "params": {"protocolVersion": bad_version},
+                }
+            )
+            self.assertEqual(resp["error"]["code"], -32602, bad_version)
+
+    def test_stdio_survives_malformed_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "AGY_TURNOUT_DATA_DIR": tmp}
+            lines = [
+                json.dumps([1, 2]),
+                json.dumps({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": []}),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {"name": "turnout_list", "arguments": "bad"},
+                    }
+                ),
+                json.dumps({"jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": []}),
+                json.dumps({"jsonrpc": "2.0", "id": 13, "method": "ping"}),
+            ]
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "server" / "turnout_mcp.py")],
+                input="\n".join(lines) + "\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                shell=False,
+                check=True,
+            )
+            resps = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(resps), 5)
+            self.assertEqual(resps[0]["error"]["code"], -32600)
+            for idx in (1, 2, 3):
+                self.assertEqual(resps[idx]["error"]["code"], -32602, idx)
+            self.assertEqual(resps[4]["id"], 13)
+            self.assertEqual(resps[4]["result"], {})
+
+    def test_unexpected_exceptions_return_redacted_internal_error(self) -> None:
+        buf = io.StringIO()
+        with patch.object(
+            turnout_mcp, "handle_request", side_effect=RuntimeError("secret-traceback-detail")
+        ):
+            with contextlib.redirect_stdout(buf):
+                turnout_mcp._process_tools_call({"jsonrpc": "2.0", "id": 9, "method": "tools/call"})
+        resp = json.loads(buf.getvalue().strip())
+        self.assertEqual(resp["id"], 9)
+        self.assertEqual(resp["error"]["code"], -32603)
+        self.assertNotIn("secret", resp["error"]["message"])
+        self.assertNotIn("Traceback", resp["error"]["message"])
+
+        buf = io.StringIO()
+        with patch.object(
+            turnout_mcp, "handle_request", side_effect=RuntimeError("secret-sync-detail")
+        ):
+            with patch.object(
+                sys,
+                "stdin",
+                io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 14, "method": "ping"}) + "\n"),
+            ):
+                with contextlib.redirect_stdout(buf):
+                    rc = turnout_mcp.serve_stdio()
+        self.assertEqual(rc, 0)
+        resp_sync = json.loads(buf.getvalue().strip())
+        self.assertEqual(resp_sync["id"], 14)
+        self.assertEqual(resp_sync["error"]["code"], -32603)
+        self.assertNotIn("secret", resp_sync["error"]["message"])
 
     def test_plugin_manifest_structure(self) -> None:
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))

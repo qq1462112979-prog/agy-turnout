@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,12 @@ from server.adapters.base import (
     _safe_float,
     _safe_int,
     _truncate_tail,
+    normalize_exe_prefix,
+    validate_cli_token,
 )
 from server.config import TurnoutError, redact_secrets
 
-_OPENCODE_BLOCKED_RO_FLAGS = frozenset(("--auto", "--agent"))
+_OPENCODE_BLOCKED_RO_FLAGS = frozenset(("--auto", "--agent", "--worktree", "-w"))
 _TOOL_INPUT_KEYS = ("filePath", "path", "pattern", "command", "description")
 
 
@@ -172,7 +175,7 @@ class OpenCodeAdapter(BackendAdapter):
         self,
         name: str,
         bcfg: dict[str, Any],
-        exe: str,
+        exe: str | Sequence[str],
         prompt: str,
         model: str,
         mode: str,
@@ -182,19 +185,29 @@ class OpenCodeAdapter(BackendAdapter):
         job_id: str | None = None,
     ) -> CommandPlan:
         # Verified against `opencode v2.6.6 run --help`
-        argv = [exe, "run", "--format", "json", "--archived"]
+        exe_prefix = normalize_exe_prefix(exe)
+        argv = [*exe_prefix, "run", "--format", "json", "--archived"]
         if bcfg.get("standalone", True):
             argv.append("--standalone")
         if model:
             argv.extend(["--model", model])
         agent = str(bcfg.get("agent", "")).strip()
-        if mode == "ro" and agent.lower() == "build":
-            agent = "plan"
+        if mode == "ro":
+            if not agent or agent.lower() == "build":
+                agent = "plan"
+            elif agent.lower() != "plan":
+                raise TurnoutError(
+                    "ADAPTER_ERROR",
+                    f"只读模式（mode='ro'）仅允许 plan agent，禁止使用自定义 agent：{agent}",
+                )
+            else:
+                agent = "plan"
         if agent:
             argv.extend(["--agent", agent])
         if bcfg.get("thinking") is True:
             argv.append("--thinking")
         if session_id:
+            session_id = validate_cli_token(session_id, "session_id")
             argv.extend(["--session", session_id])
         if mode == "ro":
             for arg in extra_args:
@@ -214,21 +227,22 @@ class OpenCodeAdapter(BackendAdapter):
             backend_type=self.adapter_type,
             model=model,
             argv=argv,
-            resolved_command=exe,
+            resolved_command=exe_prefix[0],
         )
 
     def list_models(
         self,
         name: str,
         bcfg: dict[str, Any],
-        exe: str | None,
+        exe: str | Sequence[str] | None,
         env: dict[str, str],
     ) -> dict[str, Any]:
         if not exe:
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {name} 不可用：未找到可执行文件。")
+        exe_prefix = normalize_exe_prefix(exe)
         try:
             proc = subprocess.run(
-                [exe, "models"],
+                [*exe_prefix, "models"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -259,7 +273,16 @@ class OpenCodeAdapter(BackendAdapter):
                 activity="正在推理思考…",
                 event_kind="step",
             )
-        if ev_type in ("step_finish", "step_end", "turn_end"):
+        if ev_type == "step_finish":
+            reason_val = part.get("reason") if part.get("reason") is not None else obj.get("reason")
+            reason = str(reason_val or "").strip()
+            return StreamSignal(
+                is_step_end=True,
+                in_llm_step=True if reason == "tool-calls" else False,
+                activity="步骤完成",
+                event_kind="step",
+            )
+        if ev_type in ("step_end", "turn_end"):
             return StreamSignal(
                 is_step_end=True,
                 in_llm_step=False,

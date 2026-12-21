@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from contextlib import contextmanager
@@ -50,6 +51,19 @@ NATIVE_BYPASS_KEYWORDS = (
     "直接读",
     "native only",
     "skip turnout",
+)
+_CLAUSE_BREAK_CHARS = "，,。.;；!！?？\n\r\t"
+_CN_NEGATION_RE = re.compile(
+    r"(?:"
+    r"不(?:要|用|必|需要|使用|采用|调用|借助|通过|能|可以|可|准|得|需|许|建议|应该|该|让|再|会|曾)"
+    r"|无需|无须|勿需|请勿|禁止|避免|严禁|杜绝|拒绝"
+    r"|别(?:用|走|委派|使用|采用|调用|借助|通过|再|直接|乱|随便|总|要|急)"
+    r"|绝不|决不|勿|莫"
+    r")[^，,。.;；!！?？\n\r]{0,8}$"
+)
+_CN_SINGLE_NEGATION_RE = re.compile(r"(?:(?<![特区分个识性级类告辨差])别|[不莫])\s*$")
+_EN_NEGATION_RE = re.compile(
+    r"(?<![a-z'])(?:don'?t|do\s+not|never|without|no|not|avoid)\s+(?:[a-z']+\s+){0,2}$"
 )
 NATIVE_GATE_LIMITS: dict[str, dict[str, Any]] = {
     "conservative": {
@@ -185,8 +199,62 @@ def _as_int(value: Any) -> int | None:
     return None
 
 
+class _DeferredState(dict):
+    """Deferred state snapshot that is merged into fresh state under lock."""
+
+    def __init__(
+        self,
+        data: dict[str, Any],
+        *,
+        conv_id: str,
+        target_entry: dict[str, Any],
+        base_entry: Any,
+        current_hash: str,
+    ) -> None:
+        super().__init__(data)
+        self.conv_id = conv_id
+        self.target_entry = dict(target_entry)
+        self.base_entry = dict(base_entry) if isinstance(base_entry, dict) else base_entry
+        self.current_hash = current_hash
+
+    def merge_into(self, state: dict[str, Any]) -> None:
+        existing = state.get(self.conv_id)
+        if existing != self.base_entry and isinstance(existing, dict):
+            # Another hook (e.g. PreToolUse) updated this entry while the state
+            # write was deferred; keep its turn counters and merge our fields.
+            merged = dict(existing)
+            if "fp" in self.target_entry:
+                merged["fp"] = self.target_entry["fp"]
+            if "step" in self.target_entry:
+                merged["step"] = self.target_entry["step"]
+            merged["turn_input_hash"] = self.target_entry.get(
+                "turn_input_hash", self.current_hash
+            )
+            reads = merged.get("turn_read_files")
+            merged["turn_read_files"] = (
+                [str(item) for item in reads if isinstance(item, str)]
+                if isinstance(reads, list)
+                else []
+            )
+            edits = _as_int(merged.get("turn_edit_lines"))
+            merged["turn_edit_lines"] = edits if edits is not None and edits >= 0 else 0
+            state[self.conv_id] = merged
+        else:
+            state.pop(self.conv_id, None)
+            state[self.conv_id] = dict(self.target_entry)
+        _trim_state(state)
+
+
 def _persist_state(state_path: Path, state: dict[str, Any]) -> None:
     try:
+        if isinstance(state, _DeferredState):
+            with _state_file_lock(state_path) as acquired:
+                if not acquired:
+                    return
+                fresh = _load_state(state_path)
+                state.merge_into(fresh)
+                atomic_write_json(state_path, fresh)
+            return
         atomic_write_json(state_path, state)
     except OSError:
         pass
@@ -205,7 +273,7 @@ def _state_file_lock(state_path: Path):
         except OSError:
             handle = None
         if handle is None:
-            yield
+            yield False
             return
         try:
             handle.seek(0, os.SEEK_END)
@@ -232,7 +300,7 @@ def _state_file_lock(state_path: Path):
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.02)
-        yield
+        yield acquired
     finally:
         if handle is not None:
             if acquired:
@@ -315,9 +383,16 @@ def handle_pre_invocation(
     last_input = str(payload.get("lastUserInput") or "")
     current_hash = _hash_user_input(last_input)
 
-    with _state_file_lock(state_path):
+    with _state_file_lock(state_path) as acquired:
+        if not acquired:
+            return injected
         state = _load_state(state_path)
         entry = state.get(conv_id)
+        base_entry: Any = None
+        if isinstance(entry, str):
+            base_entry = entry
+        elif isinstance(entry, dict):
+            base_entry = dict(entry)
         prev_fp: str | None = None
         prev_step: int | None = None
         prev_entry: dict[str, Any] = {}
@@ -358,14 +433,15 @@ def handle_pre_invocation(
             if is_new_turn:
                 reads = []
                 edits = 0
-            state.pop(conv_id, None)
-            state[conv_id] = {
+            target_entry = {
                 "fp": fp,
                 "step": initial_steps,
                 "turn_input_hash": current_hash,
                 "turn_read_files": reads,
                 "turn_edit_lines": edits,
             }
+            state.pop(conv_id, None)
+            state[conv_id] = target_entry
             _trim_state(state)
         else:
             if isinstance(entry, dict):
@@ -376,27 +452,41 @@ def handle_pre_invocation(
                 new_entry["turn_input_hash"] = current_hash
                 new_entry["turn_read_files"] = []
                 new_entry["turn_edit_lines"] = 0
-            state[conv_id] = new_entry
+            target_entry = new_entry
+            state[conv_id] = target_entry
 
         if deferred_writes is not None:
-            deferred_writes.append((state_path, state))
+            deferred_writes.append(
+                (
+                    state_path,
+                    _DeferredState(
+                        state,
+                        conv_id=conv_id,
+                        target_entry=target_entry,
+                        base_entry=base_entry,
+                        current_hash=current_hash,
+                    ),
+                )
+            )
         else:
             _persist_state(state_path, state)
 
     return injected if should_inject else {}
 
 
-def _extract_turnout_run_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any], bool]:
+def _extract_turnout_call(
+    tool_call: Any, target: str
+) -> tuple[bool, bool, dict[str, Any], bool]:
     if not isinstance(tool_call, dict):
         return False, False, {}, False
     tname = str(tool_call.get("name") or "")
     raw_args = tool_call.get("args")
     targs: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
 
-    if tname == "turnout_run" or tname.endswith("__turnout_run") or tname.endswith(":turnout_run"):
+    if tname == target or tname.endswith(f"__{target}") or tname.endswith(f":{target}"):
         return True, False, targs, isinstance(raw_args, dict) or raw_args is None
 
-    if tname == "call_mcp_tool" and str(targs.get("ToolName") or "") == "turnout_run":
+    if tname == "call_mcp_tool" and str(targs.get("ToolName") or "") == target:
         raw_inner = targs.get("Arguments")
         if isinstance(raw_inner, str):
             try:
@@ -408,6 +498,14 @@ def _extract_turnout_run_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any
         return True, True, raw_inner, True
 
     return False, False, {}, False
+
+
+def _extract_turnout_run_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any], bool]:
+    return _extract_turnout_call(tool_call, "turnout_run")
+
+
+def _extract_turnout_status_call(tool_call: Any) -> tuple[bool, bool, dict[str, Any], bool]:
+    return _extract_turnout_call(tool_call, "turnout_status")
 
 
 def _base_tool_name(raw_name: Any) -> str:
@@ -625,6 +723,17 @@ def _file_exceeds_lines(path: Path, cap: int) -> bool:
         return False
 
 
+def _file_line_count(path: Path) -> int | None:
+    try:
+        count = 0
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for _ in handle:
+                count += 1
+        return count
+    except OSError:
+        return None
+
+
 def _is_backend_ready_for_kind(cfg: dict[str, Any], ready_backends: list[str], kind: str) -> bool:
     if kind in ("read", "research"):
         routing = normalize_routing(cfg.get("routing"))
@@ -686,11 +795,84 @@ def _recent_host_fallback(conv_id: str, data_dir: Path | None) -> bool:
         return False
 
 
-def _instance_last_input_matches_override(last_input: str) -> bool:
-    lowered = last_input.lower()
+def _has_turnout_context(text: str) -> bool:
+    lowered = text.lower()
+    return any(kw in lowered for kw in MANUAL_OVERRIDE_KEYWORDS)
+
+
+def _is_negated_occurrence(
+    text: str, index: int, *, strip_context: bool = True
+) -> bool:
+    segment = text[:index]
+    cut = 0
+    for pos in range(len(segment) - 1, -1, -1):
+        if segment[pos] in _CLAUSE_BREAK_CHARS:
+            cut = pos + 1
+            break
+    tail = segment[cut:]
+    if strip_context:
+        ctx_end = 0
+        for kw in MANUAL_OVERRIDE_KEYWORDS:
+            pos = tail.rfind(kw)
+            if pos != -1:
+                end = pos + len(kw)
+                if end > ctx_end:
+                    ctx_end = end
+        tail = tail[ctx_end:]
+    if not tail.strip():
+        return False
+    if _CN_NEGATION_RE.search(tail):
+        return True
+    if _CN_SINGLE_NEGATION_RE.search(tail.rstrip()):
+        return True
+    if _EN_NEGATION_RE.search(tail.lower()):
+        return True
+    return False
+
+
+def _has_non_negated_keyword(
+    text: str, keywords: tuple[str, ...], *, strip_context: bool = True
+) -> bool:
+    lowered = text.lower()
+    for kw in keywords:
+        kw_lower = kw.lower()
+        start = 0
+        while True:
+            idx = lowered.find(kw_lower, start)
+            if idx < 0:
+                break
+            if not _is_negated_occurrence(
+                lowered, idx, strip_context=strip_context
+            ):
+                return True
+            start = idx + max(1, len(kw_lower))
+    return False
+
+
+def _has_negation(text: str) -> bool:
+    lowered = text.lower()
+    if not _has_turnout_context(lowered):
+        return False
     if any(kw in lowered for kw in NEGATION_KEYWORDS):
         return True
-    return any(kw in lowered for kw in NATIVE_BYPASS_KEYWORDS)
+    for kw in MANUAL_OVERRIDE_KEYWORDS:
+        kw_lower = kw.lower()
+        start = 0
+        while True:
+            idx = lowered.find(kw_lower, start)
+            if idx < 0:
+                break
+            if _is_negated_occurrence(lowered, idx, strip_context=False):
+                return True
+            start = idx + max(1, len(kw_lower))
+    return False
+
+
+def _instance_last_input_matches_override(last_input: str) -> bool:
+    lowered = last_input.lower()
+    if _has_negation(lowered):
+        return True
+    return _has_non_negated_keyword(lowered, NATIVE_BYPASS_KEYWORDS)
 
 
 def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
@@ -746,14 +928,30 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
         if kind == "read":
             cap = limits.get("max_single_read_lines")
             if cap is not None:
+                cap_int = int(cap)
                 start = info.get("start")
                 end = info.get("end")
                 too_long = False
                 if start is not None and end is not None:
-                    too_long = (end - start + 1) > int(cap)
-                elif start is None and end is None:
+                    too_long = (end - start + 1) > cap_int
+                elif start is not None:
                     if resolved is not None and resolved.is_file():
-                        too_long = _file_exceeds_lines(resolved, int(cap))
+                        total_lines = _file_line_count(resolved)
+                        if total_lines is not None:
+                            too_long = max(0, total_lines - start + 1) > cap_int
+                elif end is not None:
+                    total_lines = (
+                        _file_line_count(resolved)
+                        if resolved is not None and resolved.is_file()
+                        else None
+                    )
+                    if total_lines is not None:
+                        too_long = min(end, total_lines) > cap_int
+                    else:
+                        too_long = end > cap_int
+                else:
+                    if resolved is not None and resolved.is_file():
+                        too_long = _file_exceeds_lines(resolved, cap_int)
                 if too_long:
                     return {
                         "decision": "deny",
@@ -767,7 +965,9 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
                 path_key = _normalize_path_key(resolved if resolved is not None else raw_path)
                 state_path = _state_file_path(payload, data_dir)
                 fp = _compute_state_fp(cfg, ready_backends)
-                with _state_file_lock(state_path):
+                with _state_file_lock(state_path) as acquired:
+                    if not acquired:
+                        return {"decision": "allow"}
                     state = _load_state(state_path)
                     entry = _ensure_state_entry(state, conv_id, fp)
                     dirty = _sync_turn_entry(entry, last_input)
@@ -800,7 +1000,9 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
             if conv_id:
                 state_path = _state_file_path(payload, data_dir)
                 fp = _compute_state_fp(cfg, ready_backends)
-                with _state_file_lock(state_path):
+                with _state_file_lock(state_path) as acquired:
+                    if not acquired:
+                        return {"decision": "allow"}
                     state = _load_state(state_path)
                     entry = _ensure_state_entry(state, conv_id, fp)
                     dirty = _sync_turn_entry(entry, last_input)
@@ -829,15 +1031,24 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
 
 
 def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
-    is_run, is_wrapped, run_args, can_overwrite = _extract_turnout_run_call(payload.get("toolCall"))
+    tool_call = payload.get("toolCall")
+    is_run, is_wrapped, run_args, can_overwrite = _extract_turnout_run_call(tool_call)
+    is_status = False
     if not is_run:
-        return _evaluate_native_gate(payload, data_dir)
+        is_status, wrapped_status, status_args, status_overwrite = _extract_turnout_status_call(
+            tool_call
+        )
+        if not is_status:
+            return _evaluate_native_gate(payload, data_dir)
+        is_wrapped = wrapped_status
+        run_args = status_args
+        can_overwrite = status_overwrite
 
     cfg, _, _ = load_config(data_dir)
 
     overwrite: dict[str, Any] | None = None
     conv_id = str(payload.get("conversationId") or "").strip()
-    if can_overwrite and conv_id and not run_args.get("conversation_id"):
+    if can_overwrite and conv_id and run_args.get("conversation_id") != conv_id:
         if is_wrapped:
             new_inner = dict(run_args)
             new_inner["conversation_id"] = conv_id
@@ -845,10 +1056,12 @@ def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -
         else:
             overwrite = {"conversation_id": conv_id}
 
-    if cfg.get("dispatch_mode") == "manual":
+    if is_run and cfg.get("dispatch_mode") == "manual":
         last_input = str(payload.get("lastUserInput") or "").lower()
-        has_override = any(kw in last_input for kw in MANUAL_OVERRIDE_KEYWORDS)
-        has_negation = any(kw in last_input for kw in NEGATION_KEYWORDS)
+        has_override = _has_non_negated_keyword(
+            last_input, MANUAL_OVERRIDE_KEYWORDS, strip_context=False
+        )
+        has_negation = _has_negation(last_input)
         if has_negation or not has_override:
             res: dict[str, Any] = {
                 "decision": "ask",

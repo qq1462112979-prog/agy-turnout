@@ -1,9 +1,11 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from server import config, jobs
+from server import config, jobs, secret_vault
 
 
 class TestSettingsAndParser(unittest.TestCase):
@@ -81,6 +83,160 @@ class TestSettingsAndParser(unittest.TestCase):
             self.assertEqual(loaded, {"SAFE_CUSTOM_KEY": "good-value"})
             listed = config.list_secret_slots(backend="opencode", data_dir=ddir)
             self.assertEqual([item["env_key"] for item in listed], ["SAFE_CUSTOM_KEY"])
+
+    def test_vault_blocks_git_and_toolchain_execution_env_vars(self) -> None:
+        dangerous_keys = (
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH",
+            "GIT_PROXY_COMMAND",
+            "GIT_PAGER",
+            "PAGER",
+            "EDITOR",
+            "VISUAL",
+            "SSH_ASKPASS",
+            "SSL_CERT_DIR",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "GIT_EDITOR",
+            "GIT_SEQUENCE_EDITOR",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "git_config_key_1",
+            "git_ssh",
+            "editor",
+            "curl_ca_bundle",
+            "ssl_cert_dir",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            for bad in dangerous_keys:
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    config.add_secret_slot(bad, "evil-value", backend="opencode", data_dir=ddir)
+                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+                self.assertIn("禁止", ctx.exception.message)
+                with self.assertRaises(config.TurnoutError) as ctx_set:
+                    config.set_secret(bad, "evil-value", data_dir=ddir)
+                self.assertEqual(ctx_set.exception.code, "INVALID_ARGUMENT")
+                with self.assertRaises(config.TurnoutError) as ctx_validate:
+                    secret_vault.validate_env_key(bad)
+                self.assertEqual(ctx_validate.exception.code, "INVALID_ARGUMENT")
+
+            now = 1000.0
+            slots = [
+                {
+                    "id": f"sec_{idx:08x}",
+                    "backend": "opencode",
+                    "env_key": key,
+                    "label": "slot",
+                    "value": value,
+                    "active": True,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                for idx, (key, value) in enumerate(
+                    [
+                        ("GIT_CONFIG_KEY_0", "evil-key-0"),
+                        ("GIT_CONFIG_VALUE_0", "evil-val-0"),
+                        ("GIT_SSH", "evil-ssh"),
+                        ("editor", "evil-editor"),
+                        ("CURL_CA_BUNDLE", "evil-ca"),
+                        ("SSL_CERT_DIR", "evil-ca-dir"),
+                        ("OPENAI_API_KEY", "sk-openai-safe"),
+                        ("DEEPSEEK_API_KEY", "sk-deepseek-safe"),
+                    ],
+                    start=1,
+                )
+            ]
+            (ddir / "secrets_vault.json").write_text(
+                json.dumps({"version": 1, "slots": slots}), encoding="utf-8"
+            )
+            loaded = config.load_secrets(ddir, backend="opencode")
+            self.assertEqual(
+                loaded,
+                {
+                    "OPENAI_API_KEY": "sk-openai-safe",
+                    "DEEPSEEK_API_KEY": "sk-deepseek-safe",
+                },
+            )
+            listed = config.list_secret_slots(backend="opencode", data_dir=ddir)
+            self.assertEqual(
+                sorted(item["env_key"] for item in listed),
+                ["DEEPSEEK_API_KEY", "OPENAI_API_KEY"],
+            )
+
+    def test_build_child_env_filters_dangerous_passthrough_and_keeps_api_keys(self) -> None:
+        hostile_env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.sshCommand",
+            "GIT_CONFIG_VALUE_0": "evil",
+            "GIT_CONFIG_PARAMETERS": "'core.pager=evil'",
+            "GIT_EXTERNAL_DIFF": "evil-diff",
+            "GIT_SSH": "evil-ssh",
+            "GIT_PROXY_COMMAND": "evil-proxy",
+            "GIT_PAGER": "evil-git-pager",
+            "GIT_EDITOR": "evil-git-editor",
+            "GIT_SEQUENCE_EDITOR": "evil-seq-editor",
+            "GIT_EXEC_PATH": "evil-exec-path",
+            "GIT_TEMPLATE_DIR": "evil-template-dir",
+            "GIT_SSL_CAINFO": "evil-cainfo",
+            "PAGER": "evil-pager",
+            "EDITOR": "evil-editor",
+            "VISUAL": "evil-visual",
+            "SSH_ASKPASS": "evil-askpass",
+            "SSL_CERT_DIR": "evil-cert-dir",
+            "CURL_CA_BUNDLE": "evil-curl-ca",
+            "REQUESTS_CA_BUNDLE": "evil-requests-ca",
+            "OPENAI_API_KEY": "sk-openai-safe",
+            "DEEPSEEK_API_KEY": "sk-deepseek-safe",
+        }
+        passthrough = list(hostile_env.keys()) + ["git_config_key_2", "editor"]
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            config.set_secret("OPENAI_API_KEY", "sk-openai-vault", data_dir=ddir, backend="opencode")
+            config.set_secret("DEEPSEEK_API_KEY", "sk-deepseek-vault", data_dir=ddir, backend="opencode")
+            bcfg = {
+                "enabled": True,
+                "type": "opencode",
+                "command": "opencode",
+                "env_passthrough": passthrough,
+            }
+            with mock.patch.dict(os.environ, hostile_env, clear=False):
+                child_env = config.build_child_env(bcfg, data_dir=ddir)
+
+            for bad in (
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_EXTERNAL_DIFF",
+                "GIT_SSH",
+                "GIT_PROXY_COMMAND",
+                "GIT_PAGER",
+                "GIT_EDITOR",
+                "GIT_SEQUENCE_EDITOR",
+                "GIT_EXEC_PATH",
+                "GIT_TEMPLATE_DIR",
+                "GIT_SSL_CAINFO",
+                "PAGER",
+                "EDITOR",
+                "VISUAL",
+                "SSH_ASKPASS",
+                "SSL_CERT_DIR",
+                "CURL_CA_BUNDLE",
+                "REQUESTS_CA_BUNDLE",
+                "GIT_CONFIG_KEY_2",
+            ):
+                self.assertNotIn(bad, child_env)
+                self.assertNotIn(bad.lower(), child_env)
+
+            self.assertEqual(child_env["OPENAI_API_KEY"], "sk-openai-vault")
+            self.assertEqual(child_env["DEEPSEEK_API_KEY"], "sk-deepseek-vault")
+            self.assertEqual(child_env["DEEPSEEK_API_KEY"], config.load_secrets(ddir)["DEEPSEEK_API_KEY"])
 
     def test_corrupt_vault_is_backed_up_not_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

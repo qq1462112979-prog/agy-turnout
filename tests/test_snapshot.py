@@ -62,7 +62,7 @@ class TestSnapshot(unittest.TestCase):
                 self.assertFalse((repo / "nested").exists())  # empty parent dir cleaned
                 self.assertEqual((repo / "other.txt").read_bytes(), b"user dirty edit\n")
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_apply_conflict_and_undo_conflict_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,7 +95,7 @@ class TestSnapshot(unittest.TestCase):
                 undo_snapshot("job_snap_2", force=True, data_dir=data)
                 self.assertEqual((repo / "mod.txt").read_bytes(), b"manual main edit\n")
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_snapshot_size_limit_blocks_huge_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,7 +113,7 @@ class TestSnapshot(unittest.TestCase):
                     apply_worktree_changes("job_snap_3", repo_root, wt, commit, max_file_bytes=1024, data_dir=data)
                 self.assertEqual(ctx.exception.code, "SNAPSHOT_LIMIT_EXCEEDED")
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_reapply_after_undo_roundtrip(self) -> None:
         from server.jobs import apply_job, list_jobs, save_job, undo_job
@@ -162,7 +162,7 @@ class TestSnapshot(unittest.TestCase):
                 self.assertEqual(listed2[0]["status"], "applied")
                 self.assertTrue(listed2[0]["can_undo"])
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_undo_cleans_empty_parent_dirs_safely(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -197,7 +197,7 @@ class TestSnapshot(unittest.TestCase):
                 self.assertTrue((repo / "shared_dir" / "keep.txt").is_file())
                 self.assertTrue(repo.exists())
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_undo_rejects_manifest_missing_post_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,7 +229,7 @@ class TestSnapshot(unittest.TestCase):
                 # Workspace must stay untouched when a post_sha256 is missing.
                 self.assertEqual((repo / "mod.txt").read_bytes(), b"changed in worktree\n")
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_undo_missing_backup_does_not_delete_created_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -262,7 +262,7 @@ class TestSnapshot(unittest.TestCase):
                 self.assertEqual((repo / "created_new.txt").read_bytes(), b"brand new file\n")
                 self.assertEqual((repo / "mod.txt").read_bytes(), b"new mod bytes\n")
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
     def test_apply_rejects_directory_target_with_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,7 +285,7 @@ class TestSnapshot(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "APPLY_CONFLICT")
                 self.assertTrue((repo / "dir_target").is_dir())
             finally:
-                remove_worktree(repo, wt)
+                remove_worktree(repo, wt, data_dir=data)
 
 
 if __name__ == "__main__":

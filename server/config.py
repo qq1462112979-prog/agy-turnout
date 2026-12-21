@@ -110,7 +110,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-_CMD_EXE_RE = re.compile(r'"%(?:dp0|~dp0)%\\([^"]+\.exe)"', re.IGNORECASE)
+_CMD_EXE_RE = re.compile(r'"%(?:dp0|~dp0)%?\\([^"]+\.exe)"', re.IGNORECASE)
+_NPM_NODE_SHIM_RE = re.compile(r'"%(?:dp0|~dp0)%?\\([^"]+\.(?:js|cjs|mjs))"', re.IGNORECASE)
+_SCRIPT_WRAPPER_SUFFIXES = (".cmd", ".bat", ".ps1")
+_WRAPPER_SOURCE_SUFFIXES = (".cmd", ".bat")
 
 
 class TurnoutError(Exception):
@@ -373,28 +376,71 @@ def set_modes(
     }
 
 
-def resolve_executable(command: str) -> tuple[str | None, str | None]:
-    """Resolve a CLI command cleanly, unwrapping Windows npm .cmd shims to native .exe."""
+def _wrapper_source_candidates(resolved: Path) -> list[Path]:
+    candidates: list[Path] = []
+    if resolved.suffix.lower() in _WRAPPER_SOURCE_SUFFIXES:
+        candidates.append(resolved)
+    for suffix in _WRAPPER_SOURCE_SUFFIXES:
+        sibling = resolved.with_suffix(suffix)
+        if sibling not in candidates:
+            candidates.append(sibling)
+    return candidates
+
+
+def _find_native_node(wrapper_dir: Path) -> Path | None:
+    local_node = wrapper_dir / "node.exe"
+    if local_node.exists():
+        return local_node
+    found = shutil.which("node")
+    if not found:
+        return None
+    node_path = Path(found)
+    if node_path.suffix.lower() in _SCRIPT_WRAPPER_SUFFIXES:
+        return None
+    if not node_path.exists():
+        return None
+    return node_path
+
+
+def resolve_executable_argv(command: str) -> tuple[list[str] | None, str | None]:
+    """Resolve a CLI command to a native argv prefix, safely unwrapping Windows shims."""
     if not command or not command.strip():
         return None, "命令未配置"
     found = shutil.which(command)
     if not found:
         return None, f"未在 PATH 中找到命令：{command}"
     resolved = Path(found)
-    if os.name == "nt" and resolved.suffix.lower() in (".cmd", ".ps1"):
-        cmd_candidate = resolved.with_suffix(".cmd")
-        if cmd_candidate.exists():
+    if os.name == "nt" and resolved.suffix.lower() in _SCRIPT_WRAPPER_SUFFIXES:
+        for source in _wrapper_source_candidates(resolved):
+            if not source.exists():
+                continue
             try:
-                content = cmd_candidate.read_text(encoding="utf-8", errors="ignore")
-                match = _CMD_EXE_RE.search(content)
-                if match:
-                    rel_exe = match.group(1).replace("\\", os.sep)
-                    native = (cmd_candidate.parent / rel_exe).resolve()
-                    if native.exists():
-                        return str(native), None
+                content = source.read_text(encoding="utf-8", errors="ignore")
             except OSError:
-                pass
-    return str(resolved), None
+                continue
+            exe_match = _CMD_EXE_RE.search(content)
+            if exe_match:
+                rel_exe = exe_match.group(1).replace("\\", os.sep)
+                native_exe = (source.parent / rel_exe).resolve()
+                if native_exe.exists():
+                    return [str(native_exe)], None
+            node_match = _NPM_NODE_SHIM_RE.search(content)
+            if node_match:
+                rel_js = node_match.group(1).replace("\\", os.sep)
+                entry_js = (source.parent / rel_js).resolve()
+                node_exe = _find_native_node(source.parent)
+                if entry_js.exists() and node_exe is not None:
+                    return [str(node_exe.resolve()), str(entry_js)], None
+        return None, f"拒绝执行无法安全解包的 Windows 脚本包装器：{resolved}"
+    return [str(resolved)], None
+
+
+def resolve_executable(command: str) -> tuple[str | None, str | None]:
+    """Resolve a CLI command cleanly, unwrapping Windows npm .cmd shims to native .exe."""
+    argv, reason = resolve_executable_argv(command)
+    if argv is None:
+        return None, reason
+    return argv[0], None
 
 
 def save_backend_settings(

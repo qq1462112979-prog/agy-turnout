@@ -49,9 +49,27 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "BASH_ENV",
         "ENV",
         "GIT_SSH_COMMAND",
+        "GIT_SSH",
         "GIT_ASKPASS",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PROXY_COMMAND",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_SSL_CAINFO",
+        "PAGER",
+        "EDITOR",
+        "VISUAL",
+        "SSH_ASKPASS",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
         "SSLKEYLOGFILE",
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -68,7 +86,15 @@ FORBIDDEN_ENV_KEYS = frozenset(
         "LC_ALL",
     }
 )
-FORBIDDEN_ENV_PREFIXES = ("AGY_TURNOUT_", "TURNOUT_", "LD_", "DYLD_")
+FORBIDDEN_ENV_PREFIXES = (
+    "AGY_TURNOUT_",
+    "TURNOUT_",
+    "LD_",
+    "DYLD_",
+    "GIT_CONFIG_",
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
+)
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _BACKEND_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -144,6 +170,11 @@ def validate_secret_key(key: str, *, allow_custom: bool = True) -> str:
                 f"不支持的凭据键名：{key}（目前支持：{', '.join(sorted(allowed))}）",
             )
     return clean
+
+
+def validate_env_key(key: str, *, allow_custom: bool = True) -> str:
+    """Validate a credential/vault environment variable key against the OS-env denylist."""
+    return validate_secret_key(key, allow_custom=allow_custom)
 
 
 def _normalize_backend_scope(backend: str | None, env_key: str) -> str:
