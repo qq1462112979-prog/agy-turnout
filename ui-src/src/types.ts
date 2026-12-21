@@ -36,7 +36,7 @@ export interface BackendModels {
 
 export interface BackendSummary {
   name: string;
-  type: 'opencode' | 'dsh' | string;
+  type: string;
   enabled: boolean;
   available: boolean;
   resolved_command: string | null;

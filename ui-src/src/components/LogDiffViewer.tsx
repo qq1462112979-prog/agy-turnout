@@ -43,6 +43,9 @@ export interface LogDiffViewerProps {
   logEvents?: LogEvent[];
 }
 
+const RAW_LOG_VISIBLE_LINES = 400;
+const TIMELINE_PAGE_SIZE = 100;
+
 const EVENT_KIND_META: Record<string, { label: string; textCls: string }> = {
   step: { label: '步骤', textCls: 'text-status-info' },
   tool: { label: '工具', textCls: 'text-accent-fg' },
@@ -55,30 +58,58 @@ const EVENT_KIND_META: Record<string, { label: string; textCls: string }> = {
 function summarizeEventTokens(
   tokens: { input?: number; output?: number; reasoning?: number } | null | undefined,
 ): string {
-  if (!tokens) return '';
+  if (!tokens || typeof tokens !== 'object') return '';
   const parts: string[] = [];
-  if (tokens.input !== undefined && tokens.input !== null) parts.push(`↑${formatTokens(tokens.input)}`);
-  if (tokens.output !== undefined && tokens.output !== null) parts.push(`↓${formatTokens(tokens.output)}`);
-  if (tokens.reasoning !== undefined && tokens.reasoning !== null) {
+  if (typeof tokens.input === 'number' && Number.isFinite(tokens.input)) {
+    parts.push(`↑${formatTokens(tokens.input)}`);
+  }
+  if (typeof tokens.output === 'number' && Number.isFinite(tokens.output)) {
+    parts.push(`↓${formatTokens(tokens.output)}`);
+  }
+  if (typeof tokens.reasoning === 'number' && Number.isFinite(tokens.reasoning)) {
     parts.push(`思考 ${formatTokens(tokens.reasoning)}`);
   }
   return parts.join(' · ');
 }
 
+function sliceRecentLogLines(text: string, maxLines: number): { content: string; hidden: boolean } {
+  if (!text || maxLines <= 0) return { content: text || '', hidden: false };
+  let breaks = 0;
+  let scan = text.length;
+  while (scan > 0) {
+    const prev = text.lastIndexOf('\n', scan - 1);
+    if (prev < 0) return { content: text, hidden: false };
+    breaks += 1;
+    if (breaks >= maxLines) {
+      return { content: text.slice(prev + 1), hidden: true };
+    }
+    scan = prev;
+  }
+  return { content: text, hidden: false };
+}
+
+function isEventObject(value: unknown): value is LogEvent {
+  return Boolean(value && typeof value === 'object');
+}
+
 function ActivityEventRow({ event, embedded }: { event: LogEvent; embedded: boolean }) {
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
-  const meta = EVENT_KIND_META[event.kind] ?? { label: event.kind || '状态', textCls: 'text-ink-muted' };
+  const kind = typeof event?.kind === 'string' && event.kind ? event.kind : 'status';
+  const title = typeof event?.title === 'string' ? event.title : '';
+  const detail = typeof event?.detail === 'string' ? event.detail : '';
+  const step = typeof event?.step === 'number' && Number.isFinite(event.step) ? event.step : null;
+  const meta = EVENT_KIND_META[kind] ?? { label: kind || '状态', textCls: 'text-ink-muted' };
   const surface = embedded ? 'bg-surface-1' : 'bg-surface-2';
-  const isError = event.kind === 'error';
-  const isThinking = event.kind === 'thinking';
-  const isTool = event.kind === 'tool';
-  const hasStep = event.step !== null && event.step !== undefined;
-  const pillLabel = event.kind === 'step' && hasStep ? `第 ${event.step} 步` : meta.label;
+  const isError = kind === 'error';
+  const isThinking = kind === 'thinking';
+  const isTool = kind === 'tool';
+  const hasStep = step !== null;
+  const pillLabel = kind === 'step' && hasStep ? `第 ${step} 步` : meta.label;
   const pillCls = `shrink-0 rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap optical-tabular ${meta.textCls}`;
-  const tokensSummary = summarizeEventTokens(event.tokens);
+  const tokensSummary = summarizeEventTokens(event?.tokens && typeof event.tokens === 'object' ? event.tokens : null);
 
   if (isThinking) {
-    const content = event.detail || event.title;
+    const content = detail || title;
     const isLong = content.length > 160;
     const shown = isLong && !thinkingExpanded ? `${content.slice(0, 160)}…` : content;
     return (
@@ -110,22 +141,22 @@ function ActivityEventRow({ event, embedded }: { event: LogEvent; embedded: bool
     >
       <span className={pillCls}>{pillLabel}</span>
       <div className="min-w-0 flex-1">
-        {event.title ? (
+        {title ? (
           <div
             className={`text-[11px] font-medium leading-snug whitespace-pre-wrap break-words ${
               isError ? 'text-status-danger' : 'text-ink-primary'
             }`}
           >
-            {event.title}
+            {title}
           </div>
         ) : null}
-        {event.detail ? (
+        {detail ? (
           <div
             className={`pt-0.5 text-[11px] leading-relaxed whitespace-pre-wrap break-words ${
               isTool ? 'font-mono text-ink-secondary' : isError ? 'text-status-danger' : 'text-ink-secondary'
             }`}
           >
-            {event.detail}
+            {detail}
           </div>
         ) : null}
         {tokensSummary ? (
@@ -210,20 +241,49 @@ export function LogDiffViewer({
   const [expandedCode, setExpandedCode] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string>('__all__');
   const [showRawLogs, setShowRawLogs] = useState(false);
+  const [showAllRawLogs, setShowAllRawLogs] = useState(false);
+  const [timelineLimit, setTimelineLimit] = useState(TIMELINE_PAGE_SIZE);
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [promptMode, setPromptMode] = useState<'business' | 'assembled'>('business');
   const fileRailRef = useRef<HTMLDivElement | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
+
+  const clearCopyResetTimer = () => {
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
+    clearCopyResetTimer();
+    setCopied(false);
     setSelectedFile('__all__');
     setShowRawLogs(false);
+    setShowAllRawLogs(false);
+    setTimelineLimit(TIMELINE_PAGE_SIZE);
     setPromptExpanded(false);
     setPromptMode('business');
   }, [job?.job_id]);
 
+  useEffect(
+    () => () => {
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   const parsedDiff = useMemo(
     () => parseUnifiedDiff(diffData?.diff ?? '', diffData?.changed_files ?? job?.changed_files),
     [diffData?.diff, diffData?.changed_files, job?.changed_files],
+  );
+
+  const rawLogTail = useMemo(
+    () => sliceRecentLogLines(logText || '', RAW_LOG_VISIBLE_LINES),
+    [logText],
   );
 
   const visibleDiffFiles = useMemo<ParsedFileDiff[]>(() => {
@@ -231,6 +291,23 @@ export function LogDiffViewer({
     const hit = parsedDiff.files.find((f) => f.path === selectedFile);
     return hit ? [hit] : parsedDiff.files;
   }, [parsedDiff.files, selectedFile]);
+
+  const hasFileRail = activeTab === 'diff' && parsedDiff.files.length > 0;
+
+  useEffect(() => {
+    if (!hasFileRail) return;
+    const el = fileRailRef.current;
+    if (!el) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        event.preventDefault();
+        el.scrollLeft += event.deltaY;
+      }
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [hasFileRail, job?.job_id]);
 
   const handleCopy = async () => {
     const payload =
@@ -244,9 +321,13 @@ export function LogDiffViewer({
     if (!payload) return;
     const ok = await copyTextSafe(payload);
     if (ok) {
+      clearCopyResetTimer();
       setCopied(true);
       onToast('success', '已复制到剪贴板');
-      window.setTimeout(() => setCopied(false), 1600);
+      copyResetTimerRef.current = window.setTimeout(() => {
+        copyResetTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } else {
       onToast('warning', '当前沙盒限制剪贴板写入', '请手动选中文本复制');
     }
@@ -255,15 +336,6 @@ export function LogDiffViewer({
   const handleJumpToFile = (filePath: string) => {
     setSelectedFile(filePath);
     onTabChange('diff');
-  };
-
-  const handleFileRailWheel = (event: React.WheelEvent<HTMLDivElement>) => {
-    const el = fileRailRef.current;
-    if (!el || el.scrollWidth <= el.clientWidth) return;
-    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-      event.preventDefault();
-      el.scrollLeft += event.deltaY;
-    }
   };
 
   if (!job) {
@@ -288,28 +360,37 @@ export function LogDiffViewer({
   const isActiveJob = job.status === 'running' || job.status === 'queued';
   const hasPromptBlock = Boolean(job.prompt || job.assembled_prompt || job.prompt_preview);
   const hasAssembledPrompt = Boolean(job.prompt && job.assembled_prompt);
-  const previewPrompt = job.prompt || job.prompt_preview || job.assembled_prompt || '';
   const activePromptText =
     promptMode === 'assembled' && job.assembled_prompt
       ? job.assembled_prompt
       : job.prompt || job.assembled_prompt || job.prompt_preview || '';
+  const previewPrompt = activePromptText;
   const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
   const showUsageGrid = Boolean(usage) || (job.duration_ms !== null && job.duration_ms !== undefined);
-  const recentActivities = (job.recent_activities ?? []).slice(-8).reverse();
+  const recentActivities = (job.recent_activities ?? [])
+    .filter((act) => Boolean(act && typeof act === 'object'))
+    .slice(-8)
+    .reverse();
   const timelineEvents: LogEvent[] =
     logEvents && logEvents.length > 0
-      ? logEvents
+      ? logEvents.filter(isEventObject)
       : isActiveJob && job.recent_activities && job.recent_activities.length > 0
-        ? job.recent_activities.map((act, idx) => ({
-            index: idx,
-            kind: act.kind || 'status',
-            title: act.title,
-            detail: act.detail,
-            step: act.step ?? null,
-            timestamp_ms: act.ts ?? null,
-            tokens: null,
-          }))
+        ? job.recent_activities
+            .filter((act) => Boolean(act && typeof act === 'object'))
+            .map((act, idx) => ({
+              index: idx,
+              kind: typeof act.kind === 'string' ? act.kind : 'status',
+              title: typeof act.title === 'string' ? act.title : '',
+              detail: typeof act.detail === 'string' ? act.detail : '',
+              step: typeof act.step === 'number' ? act.step : null,
+              timestamp_ms: typeof act.ts === 'number' ? act.ts : null,
+              tokens: null,
+            }))
         : [];
+  const visibleTimelineEvents =
+    timelineEvents.length > timelineLimit ? timelineEvents.slice(-timelineLimit) : timelineEvents;
+  const hiddenTimelineCount = timelineEvents.length - visibleTimelineEvents.length;
+  const timelineSliceOffset = hiddenTimelineCount;
 
   const handleCopyPrompt = async () => {
     if (!activePromptText) return;
@@ -678,10 +759,13 @@ export function LogDiffViewer({
                             {act.step !== null && act.step !== undefined ? `#${act.step}` : '活动'}
                           </span>
                           <div className="min-w-0 flex-1">
-                            <div className="text-ink-secondary truncate" title={act.title}>
-                              {act.title}
+                            <div
+                              className="text-ink-secondary truncate"
+                              title={typeof act.title === 'string' ? act.title : undefined}
+                            >
+                              {typeof act.title === 'string' ? act.title : ''}
                             </div>
-                            {act.detail ? (
+                            {typeof act.detail === 'string' && act.detail ? (
                               <div className="text-[10px] font-mono text-ink-subtle truncate" title={act.detail}>
                                 {act.detail}
                               </div>
@@ -842,7 +926,27 @@ export function LogDiffViewer({
               viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 font-mono text-[11px] text-ink-secondary leading-relaxed`}
             >
               {logText ? (
-                <pre className="whitespace-pre-wrap break-all m-0">{logText}</pre>
+                <>
+                  {rawLogTail.hidden ? (
+                    <div className="pb-2 flex flex-wrap items-center justify-between gap-2 font-sans text-[10px] text-ink-muted">
+                      <span>
+                        {showAllRawLogs
+                          ? '已显示全部原始日志'
+                          : `仅显示最近 ${RAW_LOG_VISIBLE_LINES} 行原始日志`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllRawLogs((prev) => !prev)}
+                        className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] whitespace-nowrap cursor-pointer"
+                      >
+                        {showAllRawLogs ? `仅看最近 ${RAW_LOG_VISIBLE_LINES} 行` : '显示全部原始日志'}
+                      </button>
+                    </div>
+                  ) : null}
+                  <pre className="whitespace-pre-wrap break-all m-0">
+                    {showAllRawLogs ? logText : rawLogTail.content}
+                  </pre>
+                </>
               ) : (
                 <div className="text-ink-muted py-6 text-center">
                   {logLoading ? '正在加载日志流…' : '暂无日志输出'}
@@ -857,9 +961,27 @@ export function LogDiffViewer({
             >
               {timelineEvents.length > 0 ? (
                 <div className="space-y-1.5 pb-1">
-                  {timelineEvents.map((ev, idx) => (
-                    <ActivityEventRow key={`${ev.index}-${idx}`} event={ev} embedded={embedded} />
-                  ))}
+                  {hiddenTimelineCount > 0 ? (
+                    <div className="flex justify-center pb-1">
+                      <button
+                        type="button"
+                        onClick={() => setTimelineLimit((prev) => prev + TIMELINE_PAGE_SIZE)}
+                        className="optical-btn-ghost rounded-full px-2.5 py-1 text-[10px] whitespace-nowrap cursor-pointer"
+                      >
+                        显示更早的 {Math.min(TIMELINE_PAGE_SIZE, hiddenTimelineCount)} 条（剩余 {hiddenTimelineCount} 条更早）
+                      </button>
+                    </div>
+                  ) : null}
+                  {visibleTimelineEvents.map((ev, idx) => {
+                    const absoluteIdx = timelineSliceOffset + idx;
+                    return (
+                      <ActivityEventRow
+                        key={`${ev.index ?? absoluteIdx}-${absoluteIdx}`}
+                        event={ev}
+                        embedded={embedded}
+                      />
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="text-ink-muted py-6 text-center font-sans text-xs">
@@ -875,7 +997,6 @@ export function LogDiffViewer({
             {parsedDiff.files.length > 0 ? (
               <div
                 ref={fileRailRef}
-                onWheel={handleFileRailWheel}
                 className="optical-scroll-viewport flex items-center gap-1.5 px-3 overflow-x-auto"
                 aria-label="按文件筛选 Diff"
               >
@@ -930,7 +1051,7 @@ export function LogDiffViewer({
                 </div>
               ) : visibleDiffFiles.length > 0 ? (
                 <div className="space-y-3 pb-2">
-                  {diffData?.truncated ? (
+                  {diffData?.truncated || parsedDiff.truncated ? (
                     <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 text-[11px] text-status-warning font-sans`}>
                       差异内容较长，已截断展示。
                     </div>

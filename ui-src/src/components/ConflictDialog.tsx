@@ -1,5 +1,14 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useOpticalContext } from '../optical/react/OpticalProvider';
+
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  'a[href]',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
 
 export interface ConflictDialogState {
   action: 'apply' | 'undo';
@@ -23,6 +32,9 @@ export function ConflictDialog({
 }: ConflictDialogProps) {
   const optical = useOpticalContext();
   const isOpen = dialog !== null;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     optical?.setOverlayOpen(isOpen, 'optical-viewport');
@@ -33,8 +45,46 @@ export function ConflictDialog({
 
   useEffect(() => {
     if (!isOpen) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelRef.current?.focus();
+    return () => {
+      const previous = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (previous && previous.isConnected) previous.focus();
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onCancel();
+      if (e.key === 'Escape') {
+        if (!busy) onCancel();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const root = dialogRef.current;
+      if (!root) return;
+      const focusables = Array.from(
+        root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter((el) => el.tabIndex !== -1);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!first || !last) return;
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !root.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !root.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -57,8 +107,10 @@ export function ConflictDialog({
         aria-modal="true"
         aria-hidden={!isOpen}
         aria-labelledby="conflict-dialog-title"
+        aria-describedby={dialog ? 'conflict-dialog-description' : undefined}
       >
         <div
+          ref={dialogRef}
           className="optical-dialog optical-liquid-glass optical-dialog-frosted optical-prism prism-hover w-full max-w-md rounded-opt-lg"
           data-open={isOpen ? 'true' : 'false'}
         >
@@ -81,7 +133,12 @@ export function ConflictDialog({
                         : '撤销快照存在工作区冲突'}
                     </h2>
                   </div>
-                  <p className="text-xs leading-relaxed text-ink-secondary">{dialog.message}</p>
+                  <p
+                    id="conflict-dialog-description"
+                    className="text-xs leading-relaxed text-ink-secondary"
+                  >
+                    {dialog.message}
+                  </p>
                 </div>
 
                 {dialog.conflicts.length > 0 ? (
@@ -105,6 +162,7 @@ export function ConflictDialog({
 
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
+                    ref={cancelRef}
                     type="button"
                     disabled={busy}
                     onClick={onCancel}

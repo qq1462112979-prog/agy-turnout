@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.4.1 已落地 —— 完成调用架构全面升级：零轮询事件唤醒（`turnoutctl await` 配合原生后台任务自动唤醒主控 + `wait_sec` 上限 300s + 批量 `turnout_status`）、Antigravity 生命周期 `hooks.json`（`PreInvocation` 动态状态去重注入 + `PreToolUse` 手动模式确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的隐式工作区 Worktree 基底（多波次自动继承主工作区未提交改动且保留 SHA-256 冲突保护与无损撤回）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级（109/109 单元测试与 921.8 KB 单文件离线面板构建全通过）。
+> **当前状态**：v1.4.2 已落地 —— 完成调用架构全面升级：零轮询事件唤醒（`turnoutctl await` 配合原生后台任务自动唤醒主控 + `wait_sec` 上限 300s + 批量 `turnout_status`）、Antigravity 生命周期 `hooks.json`（`PreInvocation` 动态状态去重注入 + `PreToolUse` 手动模式确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的隐式工作区 Worktree 基底（多波次自动继承主工作区未提交改动且保留 SHA-256 冲突保护与无损撤回）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级（199 个单元测试与 953.0 KB 单文件离线面板构建全通过）。
 
 ### 面板预览
 
@@ -14,7 +14,7 @@
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
 - **双模式零 Token 控制面**：通过 MCP App 交互面板（`ui://agy-turnout/panel.html`）或本地命令行 `turnoutctl` 执行停止、实时日志查看、Diff 预览、合入、撤回、丢弃与模式切换，全程不触发主控模型轮次。
 - **隔离执行与可选自动合入**：写任务默认在独立 Git Worktree 副本内执行；支持「审阅合入」与「自动合入」两种后门策略——合入主工作区前一律拍摄文件级 SHA-256 原子快照，随时可一键无损撤回，遇到人工改动冲突时自动回退为待审阅状态并告警。
-- **统一任务路由表、双时钟看门狗与作用域隔离**：支持 `opencode`（OpenCode Go）与 `dsh`（DeepSeek Harness，含 `danger-full-access` 预设适配 Windows Worktree）双后端；连接层与任务路由表彻底解耦，目标不可用自动降级并告警；内置静音超时（90s）+ 总时长上限（300s）双时钟看门狗与部分改动审阅抢救；任务按 `conversation_id` / `repo_root` 隔离，面板支持「当前对话 / 当前项目 / 全部」一键切换与联动 Token 统计；内置可关闭的 80-token 无头工人前置声明防仓库规则误伤，MCP 服务端支持并发非阻塞派发 `turnout_run`。
+- **统一任务路由表、双时钟看门狗与作用域隔离**：支持 `opencode`（OpenCode Go）与 `dsh`（DeepSeek Harness，含 `danger-full-access` 预设适配 Windows Worktree）双后端；连接层与任务路由表彻底解耦，目标不可用自动降级并告警；内置静音超时（90s）+ 总时长上限（300s）双时钟看门狗与部分改动审阅抢救；任务按 `conversation_id` / `repo_root` 隔离，面板支持「当前对话 / 当前项目 / 全部」一键切换与联动 Token 统计；内置可关闭的 80-token 无头工人前置声明防仓库规则误伤；MCP 服务端以线程池并发派发 `turnout_run`、`turnout_ui_models` 及 `wait_sec>0` 的 `turnout_status`（其余工具线性执行），配置/任务/快照写入由跨进程文件锁保护。
 
 ## 2. 运行环境与前置配置
 - **目标平台**：Google Antigravity（Desktop App 与 CLI；插件规范 v1，兼容 MCP Apps / SEP-1865）
@@ -59,11 +59,11 @@ agy plugin list --json
 
 ### 零 Token 本地控制 CLI
 ```bash
-turnoutctl list [-c <conv_id>]           # 列出最近任务与状态（可按对话 ID 过滤）
+turnoutctl list [-c <conv_id>] [--limit <n>] [--json] # 列出最近任务与状态（可按对话 ID 过滤）
 turnoutctl status <job_id>               # 查看单任务状态 JSON
-turnoutctl await <job_id...> [--any] [--timeout <sec>] # 零 Token 阻塞等待并汇总结果（配合后台任务自动唤醒）
-turnoutctl watch <job_id>                # 实时跟踪日志（Ctrl+C 不杀任务）
-turnoutctl diff <job_id>                 # 查看 Worktree 改动差异
+turnoutctl await <job_id...> [--any] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待并汇总结果（退出码 0/1/124）
+turnoutctl watch <job_id>                # 实时跟踪日志（Ctrl+C 不杀任务；退出码 0/1）
+turnoutctl diff <job_id> [--json]        # 查看 Worktree 改动差异
 turnoutctl stop <job_id>                 # 停止运行中的任务进程组
 turnoutctl apply <job_id> [--force]      # 冲突检查 + 拍快照 + 合入主工作区
 turnoutctl undo <job_id> [--force]       # 校验 SHA-256 后无损撤回
@@ -71,8 +71,15 @@ turnoutctl discard <job_id>              # 丢弃临时 Worktree 副本
 turnoutctl mode <auto|manual>            # 切换派活模式
 turnoutctl apply-policy <review|auto_apply> # 切换写任务合入策略（审阅/自动合入）
 turnoutctl view <minimal|monitor>        # 切换显示模式
+turnoutctl models [backend]              # 列出指定后端可用模型
+turnoutctl config show                   # 查看当前配置与密钥就绪状态（不显示明文）
+turnoutctl config set-model <backend> <cheap|strong> <model_id> # 设置后端默认模型
+turnoutctl config enable <backend> <true|false> # 启用或禁用指定后端
+turnoutctl config set-mode <backend> <key> <value> # 设置后端运行模式项
 turnoutctl config set-routing <cheap|strong|ro> <backend|auto|follow_cheap> [model] # 绑定任务路由后端与模型
 turnoutctl config set-timeouts [--idle <sec>] [--hard <sec>] [--max-steps <n>] [--preamble on|off] [--worktree-base workspace|head] # 配置超时、前置声明与 Worktree 基底
+turnoutctl config set-secret <KEY>       # 交互式写入本地 ${PLUGIN_DATA}/.env（不回显）
+turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
 turnoutctl doctor                        # 环境自检
 ```
@@ -92,7 +99,7 @@ agy-turnout/
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   └── ...                    # config / secret_vault / hook_runner / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 13 组 unittest 自动化测试（109 用例）
+├── tests/                     # 14 组 unittest 自动化测试（199 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md
@@ -100,9 +107,10 @@ agy-turnout/
 ```
 
 ## 5. 开源扩展：如何接入新的 Agent 适配器
-核心调度、快照回滚与 Optical Lens 配置页均通过 `server/adapters/` 注册表与具体 Agent 解耦。社区开发者接入新 CLI（如 Codex、Claude Code、Aider）仅需 2 步，**无需修改任何核心服务或前端代码**：
-1. 在 `server/adapters/<agent>.py` 继承 `BackendAdapter`，声明 `adapter_type`、`secret_keys`、`option_specs`，并实现 `build_command()`、`list_models()`、`parse_output()`。
-2. 在 `server/adapters/__init__.py` 调用 `register_adapter(YourAdapter())` 完成注册，设置面板与密钥保险箱会自动根据声明式 Schema 渲染对应选项。完整骨架代码、UI 控件映射与安全清单见 `docs/API_SPEC.md` 第 9 节。
+核心调度、快照回滚与 Optical Lens 配置页均通过 `server/adapters/` 注册表与具体 Agent 解耦。社区开发者接入新 CLI（如 Codex、Claude Code、Aider）仅需 3 步，**无需修改任何核心服务或前端代码**：
+1. 在 `server/adapters/<agent>.py` 继承 `BackendAdapter`，声明 `adapter_type`、`secret_keys`、`option_specs`，并实现 `build_command()`、`list_models()`、`parse_output()`（流事件/相位可选实现 `inspect_stream_line()` 与 `parse_log_events()`）。
+2. 在 `server/adapters/__init__.py` 调用 `register_adapter(YourAdapter())` 完成注册，设置面板与密钥保险箱会自动根据声明式 Schema 渲染对应选项。
+3. 在 `tests/test_adapters.py` 添加命令构造、`ro` 防写、模型列表与输出解析单元测试。完整骨架代码、UI 控件映射与安全清单见 `docs/API_SPEC.md` 第 9 节。
 
 ## 6. 常见问题与注意事项
 > 仅记录面向使用者的注意事项；开发期底层踩坑与待验证决策统一记录在 `docs/PROGRESS.md`。

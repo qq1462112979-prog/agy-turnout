@@ -15,7 +15,12 @@ export interface ParsedDiffBundle {
   totalAdded: number;
   totalDeleted: number;
   byPath: Record<string, ParsedFileDiff>;
+  /** True when the raw diff exceeded the safe parse bound and was truncated. */
+  truncated?: boolean;
 }
+
+const MAX_DIFF_CHARS = 1_000_000;
+const MAX_DIFF_LINES = 5000;
 
 function splitPath(filePath: string): { basename: string; dir: string } {
   const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -43,17 +48,53 @@ function normalizeGitPath(raw: string): string {
 export function parseUnifiedDiff(rawDiff: string, fallbackFiles?: string[]): ParsedDiffBundle {
   const files: ParsedFileDiff[] = [];
   const byPath: Record<string, ParsedFileDiff> = {};
-  const text = (rawDiff || '').replace(/\r\n/g, '\n').trimEnd();
+  const normalized = (rawDiff || '').replace(/\r\n/g, '\n').trimEnd();
+  let truncated = false;
+  let text = normalized;
+
+  if (text.length > MAX_DIFF_CHARS) {
+    truncated = true;
+    const lastBreak = text.lastIndexOf('\n', MAX_DIFF_CHARS);
+    text = text.slice(0, lastBreak > 0 ? lastBreak : MAX_DIFF_CHARS);
+  }
 
   if (text) {
-    const lines = text.split('\n');
+    const allLines = text.split('\n');
+    let lines = allLines;
+    if (allLines.length > MAX_DIFF_LINES) {
+      truncated = true;
+      lines = allLines.slice(0, MAX_DIFF_LINES);
+    }
     let current: ParsedFileDiff | null = null;
+    let oldRemaining = 0;
+    let newRemaining = 0;
+
+    const resetHunk = () => {
+      oldRemaining = 0;
+      newRemaining = 0;
+    };
 
     const flush = () => {
       if (!current) return;
       files.push(current);
       byPath[current.path] = current;
       current = null;
+      resetHunk();
+    };
+
+    const ensureCurrent = () => {
+      if (current) return;
+      const fallbackPath = fallbackFiles?.[0] || 'diff';
+      const { basename, dir } = splitPath(fallbackPath);
+      current = {
+        path: fallbackPath,
+        basename,
+        dir,
+        kind: 'modified',
+        added: 0,
+        deleted: 0,
+        lines: [],
+      };
     };
 
     for (const line of lines) {
@@ -75,7 +116,30 @@ export function parseUnifiedDiff(rawDiff: string, fallbackFiles?: string[]): Par
         continue;
       }
 
-      if (!current && (line.startsWith('--- ') || line.startsWith('+++ '))) {
+      const hunkActive = oldRemaining > 0 || newRemaining > 0;
+
+      if (!hunkActive && line.startsWith('--- ')) {
+        const afterGitHeader = Boolean(current && current.lines[0]?.startsWith('diff --git '));
+        if (!afterGitHeader) {
+          const path = normalizeGitPath(line.slice(4));
+          flush();
+          if (path && path !== '/dev/null') {
+            const { basename, dir } = splitPath(path);
+            current = {
+              path,
+              basename,
+              dir,
+              kind: 'modified',
+              added: 0,
+              deleted: 0,
+              lines: [line],
+            };
+            continue;
+          }
+        }
+      }
+
+      if (!hunkActive && !current && (line.startsWith('--- ') || line.startsWith('+++ '))) {
         const path = normalizeGitPath(line.slice(4));
         if (path && path !== '/dev/null') {
           const { basename, dir } = splitPath(path);
@@ -92,21 +156,40 @@ export function parseUnifiedDiff(rawDiff: string, fallbackFiles?: string[]): Par
         }
       }
 
-      if (!current) {
-        const fallbackPath = fallbackFiles?.[0] || 'diff';
-        const { basename, dir } = splitPath(fallbackPath);
-        current = {
-          path: fallbackPath,
-          basename,
-          dir,
-          kind: 'modified',
-          added: 0,
-          deleted: 0,
-          lines: [],
-        };
+      ensureCurrent();
+      if (!current) continue;
+      current.lines.push(line);
+
+      if (line.startsWith('@@')) {
+        const hunkMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+        if (hunkMatch) {
+          oldRemaining = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+          newRemaining = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
+        } else {
+          resetHunk();
+        }
+        continue;
       }
 
-      current.lines.push(line);
+      if (hunkActive) {
+        // Hunk body: '+++ ' / '--- ' here are added/removed content lines, not file headers.
+        if (line.startsWith('+')) {
+          current.added += 1;
+          if (newRemaining > 0) newRemaining -= 1;
+        } else if (line.startsWith('-')) {
+          current.deleted += 1;
+          if (oldRemaining > 0) oldRemaining -= 1;
+        } else if (line.startsWith(' ')) {
+          if (oldRemaining > 0) oldRemaining -= 1;
+          if (newRemaining > 0) newRemaining -= 1;
+        } else if (line.startsWith('\\')) {
+          // "\ No newline at end of file" consumes no hunk line.
+        } else if (line === '') {
+          if (oldRemaining > 0) oldRemaining -= 1;
+          if (newRemaining > 0) newRemaining -= 1;
+        }
+        continue;
+      }
 
       if (line.startsWith('new file mode ') || line === '--- /dev/null') {
         current.kind = 'added';
@@ -137,5 +220,5 @@ export function parseUnifiedDiff(rawDiff: string, fallbackFiles?: string[]): Par
     totalDeleted += f.deleted;
   }
 
-  return { files, totalAdded, totalDeleted, byPath };
+  return { files, totalAdded, totalDeleted, byPath, truncated };
 }

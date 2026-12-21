@@ -151,6 +151,7 @@ export function App() {
   const [state, setState] = useState<UiStateResponse | null>(null);
   const [standalonePreview, setStandalonePreview] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [hostError, setHostError] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
   const [inlineJobId, setInlineJobId] = useState<string | null>(null);
@@ -191,12 +192,19 @@ export function App() {
   const userTouchedScopeRef = useRef(false);
   const knownJobIdsRef = useRef<Set<string>>(new Set());
   const boundConvIdRef = useRef<string | null>(null);
+  const selectedConvIdRef = useRef<string | null>(null);
   const logsByJobRef = useRef(logsByJob);
   const serverOffsetMsRef = useRef(0);
+  const stateSeqRef = useRef(0);
+  const logQueuesRef = useRef<Record<string, Promise<void>>>({});
+  const logSeqRef = useRef(0);
+  const logAppliedSeqRef = useRef<Record<string, number>>({});
+  const activeLogJobIdRef = useRef<string | null>(null);
 
   selectedIdRef.current = selectedJobId;
   inlineJobIdRef.current = inlineJobId;
   boundConvIdRef.current = boundConvId;
+  selectedConvIdRef.current = selectedConvId;
   logsByJobRef.current = logsByJob;
 
   useEffect(() => {
@@ -224,19 +232,24 @@ export function App() {
 
   const refreshState = useCallback(
     async (overrideJobId?: string | null, silent = false) => {
+      const seq = ++stateSeqRef.current;
       if (!silent) setLoading((prev) => prev);
       try {
         const targetId = overrideJobId !== undefined ? overrideJobId : selectedIdRef.current;
-        const next = await turnoutApi.getState(targetId ?? undefined, boundConvIdRef.current);
+        const convId = selectedConvIdRef.current || boundConvIdRef.current;
+        const next = await turnoutApi.getState(targetId ?? undefined, convId);
+        if (seq !== stateSeqRef.current) return;
+        setHostError(null);
+        const nextJobs = Array.isArray(next.jobs) ? next.jobs : [];
         const prevKnown = knownJobIdsRef.current;
         const freshRunning =
           prevKnown.size > 0
-            ? next.jobs.find(
+            ? nextJobs.find(
                 (j) =>
                   (j.status === 'running' || j.status === 'queued') && !prevKnown.has(j.job_id),
               )
             : undefined;
-        knownJobIdsRef.current = new Set(next.jobs.map((j) => j.job_id));
+        knownJobIdsRef.current = new Set(nextJobs.map((j) => j.job_id));
 
         const lockedInlineId = userForcedFullPanelRef.current ? null : inlineJobIdRef.current;
         if (!lockedInlineId && surfaceModeRef.current === 'unknown') {
@@ -249,7 +262,7 @@ export function App() {
         ) {
           serverOffsetMsRef.current = next.server_now * 1000 - Date.now();
         }
-        setState(next);
+        setState({ ...next, jobs: nextJobs });
         const activeCidRaw = next.active_conversation_id;
         if (activeCidRaw && activeCidRaw.trim() && !boundConvIdRef.current) {
           const activeCid = activeCidRaw.trim();
@@ -265,17 +278,20 @@ export function App() {
         } else if (!targetId && next.selected?.job_id) {
           setSelectedJobId(next.selected.job_id);
           setExpandedJobId((prev) => prev ?? next.selected?.job_id ?? null);
-        } else if (targetId && !next.jobs.some((j) => j.job_id === targetId)) {
-          const fallbackId = next.jobs[0]?.job_id ?? null;
+        } else if (targetId && !nextJobs.some((j) => j.job_id === targetId)) {
+          const fallbackId = nextJobs[0]?.job_id ?? null;
           setSelectedJobId(fallbackId);
           setExpandedJobId(fallbackId);
         }
       } catch (err) {
+        if (seq !== stateSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setHostError(msg);
         if (!silent) {
-          pushToast('error', '刷新状态失败', err instanceof Error ? err.message : String(err));
+          pushToast('error', '刷新状态失败', msg);
         }
       } finally {
-        setLoading(false);
+        if (seq === stateSeqRef.current) setLoading(false);
       }
     },
     [pushToast],
@@ -294,22 +310,25 @@ export function App() {
   }, []);
 
   // Connect MCP Apps bridge & sync host theme
-  useEffect(() => {
-    let active = true;
-    const applySurface = (surface: HostSurface) => {
-      if (surface === 'panel') {
-        surfaceModeRef.current = 'panel';
-        inlineJobIdRef.current = null;
-        setInlineJobId(null);
-      } else if (
-        surface === 'inline' &&
-        !userForcedFullPanelRef.current &&
-        surfaceModeRef.current === 'unknown'
-      ) {
-        surfaceModeRef.current = 'inline';
-      }
-    };
-    void (async () => {
+  const applySurface = useCallback((surface: HostSurface) => {
+    if (surface === 'panel') {
+      surfaceModeRef.current = 'panel';
+      inlineJobIdRef.current = null;
+      setInlineJobId(null);
+    } else if (
+      surface === 'inline' &&
+      !userForcedFullPanelRef.current &&
+      surfaceModeRef.current === 'unknown'
+    ) {
+      surfaceModeRef.current = 'inline';
+    }
+  }, []);
+
+  const bootstrapHost = useCallback(
+    async (isStillActive?: () => boolean) => {
+      setLoading(true);
+      setHostError(null);
+      try {
       const info = await turnoutApi.connect({
         onHostTheme: (theme) => {
           if (!userTouchedThemeRef.current) {
@@ -323,7 +342,9 @@ export function App() {
           if (typeof args.conversation_id === 'string' && args.conversation_id.trim()) {
             const cid = args.conversation_id.trim();
             boundConvIdRef.current = cid;
+            selectedConvIdRef.current = cid;
             setBoundConvId(cid);
+            setSelectedConvId(cid);
             if (!userTouchedScopeRef.current) setJobScope('conversation');
           }
           if (typeof args.cwd === 'string' && args.cwd.trim()) {
@@ -334,9 +355,10 @@ export function App() {
           const hasJobId = typeof args.job_id === 'string' && Boolean(args.job_id.trim());
           const hasPrompt = typeof args.prompt === 'string' && Boolean(args.prompt.trim());
           if (!hasJobId && !hasPrompt) {
-            surfaceModeRef.current = 'panel';
-            inlineJobIdRef.current = null;
-            setInlineJobId(null);
+            if (surfaceModeRef.current === 'panel') {
+              inlineJobIdRef.current = null;
+              setInlineJobId(null);
+            }
           }
           if (hasJobId) {
             const jid = (args.job_id as string).trim();
@@ -357,6 +379,7 @@ export function App() {
             null;
           if (cid) {
             boundConvIdRef.current = cid;
+            selectedConvIdRef.current = cid;
             setBoundConvId(cid);
             setSelectedConvId(cid);
             if (!userTouchedScopeRef.current) setJobScope('conversation');
@@ -370,9 +393,10 @@ export function App() {
           }
           applySurface(surface);
           if (Array.isArray(structured.jobs)) {
-            surfaceModeRef.current = 'panel';
-            inlineJobIdRef.current = null;
-            setInlineJobId(null);
+            if (surfaceModeRef.current === 'panel') {
+              inlineJobIdRef.current = null;
+              setInlineJobId(null);
+            }
             void refreshState(undefined, true);
             return;
           }
@@ -390,7 +414,7 @@ export function App() {
           void refreshState(undefined, true);
         },
       });
-      if (!active) return;
+      if (isStillActive && !isStillActive()) return;
       if (info.standalone || info.surface === 'panel') {
         surfaceModeRef.current = 'panel';
         inlineJobIdRef.current = null;
@@ -404,11 +428,27 @@ export function App() {
       }
       setStandalonePreview(info.standalone);
       await refreshState(undefined, false);
-    })();
+      } catch (err) {
+        if (isStillActive && !isStillActive()) return;
+        setHostError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      }
+    },
+    [applySurface, refreshState, updateConfig],
+  );
+
+  useEffect(() => {
+    let active = true;
+    void bootstrapHost(() => active);
     return () => {
       active = false;
     };
-  }, [refreshState, updateConfig]);
+  }, [bootstrapHost]);
+
+  const handleRetryConnect = useCallback(() => {
+    setHostError(null);
+    void bootstrapHost();
+  }, [bootstrapHost]);
 
   const conversationOptions = useMemo<ConversationSummary[]>(() => {
     if (state?.conversations && state.conversations.length > 0) {
@@ -436,7 +476,7 @@ export function App() {
   const effectiveRepoRoot =
     boundRepoRoot ||
     (state?.selected?.repo_root ?? state?.selected?.cwd) ||
-    (state?.jobs[0]?.repo_root ?? state?.jobs[0]?.cwd) ||
+    ((state?.jobs ?? [])[0]?.repo_root ?? (state?.jobs ?? [])[0]?.cwd) ||
     null;
 
   const scopedJobs = useMemo(() => {
@@ -471,7 +511,7 @@ export function App() {
       if (state.selected && state.selected.job_id === selectedJobId) {
         return state.selected;
       }
-      return state.jobs.find((j) => j.job_id === selectedJobId) ?? state.selected;
+      return (state.jobs ?? []).find((j) => j.job_id === selectedJobId) ?? state.selected;
     }
     if (!inlineJobId) {
       if (state.selected && scopedJobs.some((j) => j.job_id === state.selected?.job_id)) {
@@ -479,11 +519,26 @@ export function App() {
       }
       return scopedJobs[0] ?? null;
     }
-    return state.selected ?? state.jobs[0] ?? null;
+    return state.selected ?? (state.jobs ?? [])[0] ?? null;
+  }, [state, selectedJobId, scopedJobs, inlineJobId]);
+
+  activeLogJobIdRef.current = inlineJobId ?? selectedJob?.job_id ?? selectedJobId;
+
+  useEffect(() => {
+    if (!state || !selectedJobId) return;
+    const allJobs = state.jobs ?? [];
+    const inAll = allJobs.some((j) => j.job_id === selectedJobId);
+    const inScope = scopedJobs.some((j) => j.job_id === selectedJobId);
+    if (inAll && !inScope && !inlineJobId) {
+      setSelectedJobId(null);
+      setExpandedJobId((prev) =>
+        prev && !scopedJobs.some((j) => j.job_id === prev) ? null : prev,
+      );
+    }
   }, [state, selectedJobId, scopedJobs, inlineJobId]);
 
   const hasRunningJobs = useMemo(
-    () => Boolean(state?.jobs.some((j) => j.status === 'running' || j.status === 'queued')),
+    () => Boolean((state?.jobs ?? []).some((j) => j.status === 'running' || j.status === 'queued')),
     [state],
   );
 
@@ -492,7 +547,7 @@ export function App() {
     if (state.selected && (state.selected.status === 'running' || state.selected.status === 'queued')) {
       return true;
     }
-    return state.jobs.some((j) => j.status === 'running' || j.status === 'queued');
+    return (state.jobs ?? []).some((j) => j.status === 'running' || j.status === 'queued');
   }, [state]);
 
   // Shared 1s elapsed clock: only ticks while visible AND at least one job is running/queued.
@@ -552,26 +607,39 @@ export function App() {
 
   const loadLogs = useCallback(
     async (jobId: string, reset: boolean) => {
-      setLogLoadingId(jobId);
-      try {
-        const currentOffset = reset ? 0 : (logsByJobRef.current[jobId]?.offset ?? 0);
-        const res = await turnoutApi.tailLog(jobId, currentOffset);
-        setLogsByJob((prev) => {
-          const existing = prev[jobId]?.text ?? '';
-          return {
-            ...prev,
-            [jobId]: {
-              text: reset ? (res.chunk || '') : existing + (res.chunk || ''),
+      const seq = ++logSeqRef.current;
+      const prevQueue = logQueuesRef.current[jobId] ?? Promise.resolve();
+      const task = prevQueue
+        .catch(() => undefined)
+        .then(async () => {
+          // Active job_id guard: skip work queued for a job that is no longer active.
+          if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
+          setLogLoadingId(jobId);
+          try {
+            const currentOffset = reset ? 0 : (logsByJobRef.current[jobId]?.offset ?? 0);
+            const res = await turnoutApi.tailLog(jobId, currentOffset);
+            // Guard stale/out-of-order responses (e.g. an older reset landing after newer logs).
+            if (seq < (logAppliedSeqRef.current[jobId] ?? 0)) return;
+            if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
+            logAppliedSeqRef.current[jobId] = seq;
+            const existing = logsByJobRef.current[jobId];
+            const nextEntry = {
+              text: reset ? (res.chunk || '') : (existing?.text ?? '') + (res.chunk || ''),
               offset: res.next_offset,
-              events: res.events ?? (reset ? undefined : prev[jobId]?.events),
-            },
-          };
+              events: res.events ?? (reset ? undefined : existing?.events),
+            };
+            const nextMap = { ...logsByJobRef.current, [jobId]: nextEntry };
+            logsByJobRef.current = nextMap;
+            setLogsByJob(nextMap);
+          } catch (err) {
+            if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
+            pushToast('error', '读取日志失败', err instanceof Error ? err.message : String(err));
+          } finally {
+            setLogLoadingId((cur) => (cur === jobId ? null : cur));
+          }
         });
-      } catch (err) {
-        pushToast('error', '读取日志失败', err instanceof Error ? err.message : String(err));
-      } finally {
-        setLogLoadingId((cur) => (cur === jobId ? null : cur));
-      }
+      logQueuesRef.current[jobId] = task;
+      await task;
     },
     [pushToast],
   );
@@ -620,13 +688,15 @@ export function App() {
 
   // Incremental log streaming while viewing logs of a running job
   useEffect(() => {
-    if (viewerTab !== 'logs' || !selectedJob) return;
-    if (selectedJob.status !== 'running' && selectedJob.status !== 'queued') return;
+    const jid = selectedJob?.job_id;
+    const status = selectedJob?.status;
+    if (viewerTab !== 'logs' || !jid) return;
+    if (status !== 'running' && status !== 'queued') return;
     const timer = window.setInterval(() => {
-      void loadLogs(selectedJob.job_id, false);
+      void loadLogs(jid, false);
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [loadLogs, selectedJob, viewerTab]);
+  }, [loadLogs, selectedJob?.job_id, selectedJob?.status, viewerTab]);
 
   const handleSetModes = useCallback(
     async (params: {
@@ -753,7 +823,7 @@ export function App() {
       setBusyJobId(jobId);
       try {
         const wasReverted =
-          state?.jobs.find((j) => j.job_id === jobId)?.status === 'reverted';
+          (state?.jobs ?? []).find((j) => j.job_id === jobId)?.status === 'reverted';
         await turnoutApi.applyJob(jobId, force);
         setConflictDialog(null);
         pushToast(
@@ -902,7 +972,12 @@ export function App() {
           <select
             aria-label="选择对话"
             value={effectiveConvId ?? ''}
-            onChange={(e) => setSelectedConvId(e.target.value || null)}
+            onChange={(e) => {
+              const nextConvId = e.target.value || null;
+              selectedConvIdRef.current = nextConvId;
+              setSelectedConvId(nextConvId);
+              void refreshState(undefined, true);
+            }}
             className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-mono text-ink-secondary outline-none cursor-pointer"
           >
             {conversationOptions.map((c) => (
@@ -921,7 +996,7 @@ export function App() {
     if (state.selected && state.selected.job_id === inlineJobId) {
       return state.selected;
     }
-    return state.jobs.find((j) => j.job_id === inlineJobId) ?? null;
+    return (state.jobs ?? []).find((j) => j.job_id === inlineJobId) ?? null;
   }, [inlineJobId, state]);
 
   if (inlineJobId && !inlineExpandedToFull) {
@@ -1021,7 +1096,7 @@ export function App() {
 
         {/* Main Workspace */}
         <main className="flex-1 w-full max-w-7xl mx-auto px-3 py-3 sm:px-5 sm:py-4 space-y-4">
-          {loading && !state ? (
+          {loading && !state && !hostError ? (
             <div className="rounded-opt-lg bg-surface-1 p-4 space-y-2.5">
               <div className="optical-shimmer h-4 w-1/3 rounded-opt-sm" />
               <div className="optical-shimmer h-10 w-full rounded-opt-md" />
@@ -1349,6 +1424,25 @@ export function App() {
                 )}
               </OpticalCollapse>
             </>
+          ) : hostError ? (
+            <section className="rounded-opt-lg bg-surface-1 p-4 space-y-3">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-status-danger shrink-0" />
+                <span className="text-xs font-semibold tracking-tight text-ink-primary">
+                  无法连接 Turnout 宿主
+                </span>
+              </div>
+              <div className="text-xs text-ink-secondary break-words whitespace-pre-wrap">
+                {hostError}
+              </div>
+              <button
+                type="button"
+                onClick={handleRetryConnect}
+                className="optical-btn-tonal rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer"
+              >
+                重试连接
+              </button>
+            </section>
           ) : null}
         </main>
       </div>

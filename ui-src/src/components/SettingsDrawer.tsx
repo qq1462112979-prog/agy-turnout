@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   OpticalCollapse,
   OpticalScrollArea,
@@ -56,14 +56,214 @@ function normalizeRouteTarget(raw: unknown, fallbackBackend: string): RouteTarge
   return { backend: fallbackBackend, model: '' };
 }
 
-const COMMON_SECRET_PRESETS: readonly ComboboxOption[] = [
-  { value: 'DEEPSEEK_API_KEY', label: 'DeepSeek · DEEPSEEK_API_KEY' },
-  { value: 'OPENCODE_API_KEY', label: 'OpenCode · OPENCODE_API_KEY' },
-  { value: 'OPENAI_API_KEY', label: 'OpenAI · OPENAI_API_KEY' },
-  { value: 'ANTHROPIC_API_KEY', label: 'Anthropic · ANTHROPIC_API_KEY' },
-  { value: 'OPENROUTER_API_KEY', label: 'OpenRouter · OPENROUTER_API_KEY' },
-  { value: 'GEMINI_API_KEY', label: 'Gemini · GEMINI_API_KEY' },
-];
+function cloneRouting(routing: RoutingConfig): RoutingConfig {
+  return {
+    cheap: { backend: routing.cheap.backend, model: routing.cheap.model },
+    strong: { backend: routing.strong.backend, model: routing.strong.model },
+    ro: { backend: routing.ro.backend, model: routing.ro.model },
+  };
+}
+
+function routingEqual(a: RoutingConfig, b: RoutingConfig): boolean {
+  return (
+    a.cheap.backend === b.cheap.backend &&
+    a.cheap.model === b.cheap.model &&
+    a.strong.backend === b.strong.backend &&
+    a.strong.model === b.strong.model &&
+    a.ro.backend === b.ro.backend &&
+    a.ro.model === b.ro.model
+  );
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function sanitizeOptionChoices(raw: unknown): { value: string; label: string }[] {
+  if (!Array.isArray(raw)) return [];
+  const out: { value: string; label: string }[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { value?: unknown; label?: unknown };
+    if (typeof rec.value !== 'string') continue;
+    const value = rec.value;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    const label = typeof rec.label === 'string' && rec.label.trim() ? rec.label : value;
+    out.push({ value, label });
+  }
+  return out;
+}
+
+function sanitizeOptionSpecs(raw: unknown): AdapterOptionSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AdapterOptionSpec[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const key = typeof rec.key === 'string' ? rec.key.trim() : '';
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const spec: AdapterOptionSpec = {
+      key,
+      label: typeof rec.label === 'string' && rec.label.trim() ? rec.label : key,
+      kind: typeof rec.kind === 'string' && rec.kind.trim() ? rec.kind : 'text',
+    };
+    if (Object.prototype.hasOwnProperty.call(rec, 'default')) spec.default = rec.default;
+    if (Array.isArray(rec.choices)) spec.choices = sanitizeOptionChoices(rec.choices);
+    if (typeof rec.placeholder === 'string') spec.placeholder = rec.placeholder;
+    if (typeof rec.hint === 'string') spec.hint = rec.hint;
+    out.push(spec);
+  }
+  return out;
+}
+
+function sanitizeSecretSpecs(raw: unknown): SecretSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SecretSpec[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const key = typeof rec.key === 'string' ? rec.key.trim() : '';
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const spec: SecretSpec = {
+      key,
+      label: typeof rec.label === 'string' && rec.label.trim() ? rec.label : key,
+    };
+    if (typeof rec.required_for_headless === 'boolean') {
+      spec.required_for_headless = rec.required_for_headless;
+    }
+    if (typeof rec.hint === 'string') spec.hint = rec.hint;
+    out.push(spec);
+  }
+  return out;
+}
+
+function sanitizeAdapterSchema(entry: unknown): AdapterUiSchema | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const rec = entry as Record<string, unknown>;
+  const type = typeof rec.type === 'string' ? rec.type : '';
+  const displayName =
+    typeof rec.display_name === 'string' && rec.display_name.trim() ? rec.display_name : type;
+  return {
+    type,
+    display_name: displayName,
+    options: sanitizeOptionSpecs(rec.options),
+    secrets: sanitizeSecretSpecs(rec.secrets),
+  };
+}
+
+function sanitizeBackends(raw: unknown): BackendSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BackendSummary[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<BackendSummary>;
+    if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
+    const modelsRaw =
+      rec.models && typeof rec.models === 'object'
+        ? (rec.models as unknown as Record<string, unknown>)
+        : {};
+    const modeOptions =
+      rec.mode_options && typeof rec.mode_options === 'object' && !Array.isArray(rec.mode_options)
+        ? (rec.mode_options as Record<string, unknown>)
+        : {};
+    const envPresentRaw =
+      rec.env_present && typeof rec.env_present === 'object' && !Array.isArray(rec.env_present)
+        ? (rec.env_present as Record<string, unknown>)
+        : {};
+    const envPresent: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(envPresentRaw)) {
+      envPresent[key] = value === true;
+    }
+    out.push({
+      name: rec.name,
+      type: typeof rec.type === 'string' ? rec.type : '',
+      enabled: rec.enabled === true,
+      available: rec.available === true,
+      resolved_command: typeof rec.resolved_command === 'string' ? rec.resolved_command : null,
+      models: {
+        cheap: typeof modelsRaw.cheap === 'string' ? modelsRaw.cheap : '',
+        strong: typeof modelsRaw.strong === 'string' ? modelsRaw.strong : '',
+      },
+      default_model: typeof rec.default_model === 'string' ? rec.default_model : undefined,
+      mode_options: modeOptions,
+      env_present: envPresent,
+      reason: typeof rec.reason === 'string' ? rec.reason : null,
+    });
+  }
+  return out;
+}
+
+function sanitizeSecretsMap(raw: unknown): Record<string, SecretStatusItem> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, SecretStatusItem> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const rec = value as Record<string, unknown>;
+    out[key] = {
+      configured: rec.configured === true,
+      source: typeof rec.source === 'string' ? rec.source : 'none',
+    };
+  }
+  return out;
+}
+
+function sanitizeSecretSlots(raw: unknown): SecretSlot[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SecretSlot[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const slotBackend = typeof rec.backend === 'string' ? rec.backend.trim() : '';
+    const envKey = typeof rec.env_key === 'string' ? rec.env_key.trim() : '';
+    if (!id || !slotBackend || !envKey) continue;
+    out.push({
+      id,
+      backend: slotBackend,
+      env_key: envKey,
+      label: typeof rec.label === 'string' && rec.label ? rec.label : envKey,
+      active: rec.active === true,
+      configured: rec.configured === true,
+      source: 'vault',
+      updated_at: typeof rec.updated_at === 'number' ? rec.updated_at : undefined,
+    });
+  }
+  return out;
+}
+
+function sanitizeModelChoicesMap(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(value)) continue;
+    const models = value.filter(
+      (item): item is string => typeof item === 'string' && item.trim().length > 0,
+    );
+    out[key] = models;
+  }
+  return out;
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.hasAttribute('disabled')) return false;
+    if (el.getAttribute('tabindex') === '-1') return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.closest('[aria-hidden="true"]')) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    return true;
+  });
+}
 
 const THEME_OPTIONS: readonly { value: OpticalTheme; label: string }[] = [
   { value: 'oled', label: '纯黑' },
@@ -71,74 +271,6 @@ const THEME_OPTIONS: readonly { value: OpticalTheme; label: string }[] = [
   { value: 'deep-cyan', label: '青蓝' },
   { value: 'eclipse-red', label: '绯红' },
 ];
-
-const FALLBACK_SCHEMAS: Record<string, AdapterUiSchema> = {
-  opencode: {
-    type: 'opencode',
-    display_name: 'OpenCode',
-    options: [
-      { key: 'standalone', label: '独立运行', kind: 'boolean', default: true, hint: '避免复用外部守护进程' },
-      { key: 'thinking', label: '深度思考', kind: 'boolean', default: false, hint: '输出思考链' },
-      {
-        key: 'agent',
-        label: 'Agent 角色',
-        kind: 'combobox',
-        default: '',
-        choices: [
-          { value: '', label: '默认' },
-          { value: 'build', label: 'build' },
-          { value: 'plan', label: 'plan' },
-        ],
-        placeholder: '默认（或自定义）',
-      },
-    ],
-    secrets: [{ key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false }],
-  },
-  dsh: {
-    type: 'dsh',
-    display_name: 'DSH',
-    options: [
-      {
-        key: 'permission_mode',
-        label: '写入权限',
-        kind: 'select',
-        default: 'workspace-write',
-        choices: [
-          { value: 'read-only', label: '只读' },
-          { value: 'workspace-write', label: '可写' },
-          { value: 'danger-full-access', label: '完全访问' },
-        ],
-        hint: '仅对 rw 生效；Windows 沙箱报错可切完全访问',
-      },
-      {
-        key: 'approval_policy',
-        label: '审批策略',
-        kind: 'select',
-        default: 'never',
-        choices: [
-          { value: 'never', label: '免审' },
-          { value: 'ask', label: '询问' },
-        ],
-        hint: '无头后台建议免审',
-      },
-      {
-        key: 'provider',
-        label: '模型提供商',
-        kind: 'combobox',
-        default: 'deepseek-official',
-        choices: [{ value: 'deepseek-official', label: 'deepseek-official' }],
-        placeholder: 'deepseek-official',
-      },
-    ],
-    secrets: [
-      {
-        key: 'DEEPSEEK_API_KEY',
-        label: 'DeepSeek Key',
-        required_for_headless: true,
-      },
-    ],
-  },
-};
 
 function SectionBlock(props: { eyebrow: string; right?: React.ReactNode; children: React.ReactNode }) {
   return (
@@ -215,15 +347,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const {
     open,
     onClose,
-    defaultBackend,
+    defaultBackend: rawDefaultBackend,
     routing,
     limits,
-    backends,
-    secrets,
-    secretSlots = [],
-    supportsSecretSlots = false,
-    adapterSchemas,
-    modelChoices,
+    backends: rawBackends,
+    secrets: rawSecrets,
+    secretSlots: rawSecretSlots = [],
+    supportsSecretSlots: rawSupportsSecretSlots = false,
+    adapterSchemas: rawAdapterSchemas,
+    modelChoices: rawModelChoices,
     modelsLoading,
     saving,
     onRefreshModels,
@@ -233,17 +365,56 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const optical = useOpticalContext();
   const { config, updateConfig } = useOpticalConfig();
 
+  const backends = useMemo(() => sanitizeBackends(rawBackends), [rawBackends]);
+  const secrets = useMemo(() => sanitizeSecretsMap(rawSecrets), [rawSecrets]);
+  const secretSlots = useMemo(() => sanitizeSecretSlots(rawSecretSlots), [rawSecretSlots]);
+  const modelChoices = useMemo(() => sanitizeModelChoicesMap(rawModelChoices), [rawModelChoices]);
+  const defaultBackend =
+    typeof rawDefaultBackend === 'string' && rawDefaultBackend.trim()
+      ? rawDefaultBackend.trim()
+      : 'auto';
+  const supportsSecretSlots = rawSupportsSecretSlots === true;
+
+  const effectiveRouting: RoutingConfig = useMemo(
+    () => ({
+      cheap: normalizeRouteTarget(routing?.cheap, 'auto'),
+      strong: normalizeRouteTarget(routing?.strong, 'auto'),
+      ro: normalizeRouteTarget(routing?.ro, 'follow_cheap'),
+    }),
+    [routing],
+  );
+  const effectiveRoutingKey = [
+    effectiveRouting.cheap.backend,
+    effectiveRouting.cheap.model,
+    effectiveRouting.strong.backend,
+    effectiveRouting.strong.model,
+    effectiveRouting.ro.backend,
+    effectiveRouting.ro.model,
+  ].join('\u0000');
+
   const [activeBackend, setActiveBackend] = useState<string>(
     defaultBackend === 'auto' ? (backends[0]?.name ?? '') : defaultBackend,
   );
   const [enabled, setEnabled] = useState<boolean>(false);
   const [defaultModel, setDefaultModel] = useState<string>('');
   const [optionDraft, setOptionDraft] = useState<Record<string, unknown>>({});
+  const [routingDraft, setRoutingDraft] = useState<RoutingConfig>(() => cloneRouting(effectiveRouting));
+  const [defaultBackendDraft, setDefaultBackendDraft] = useState<string>(defaultBackend);
+  const [routingError, setRoutingError] = useState<string | null>(null);
+  const [backendError, setBackendError] = useState<string | null>(null);
 
-  const persistedIdleTimeout = limits?.idle_timeout_sec ?? 90;
-  const persistedHardTimeout = limits?.default_timeout_sec ?? 300;
+  const persistedIdleTimeout =
+    typeof limits?.idle_timeout_sec === 'number' && Number.isFinite(limits.idle_timeout_sec)
+      ? limits.idle_timeout_sec
+      : 90;
+  const persistedHardTimeout =
+    typeof limits?.default_timeout_sec === 'number' && Number.isFinite(limits.default_timeout_sec)
+      ? limits.default_timeout_sec
+      : 300;
   const [idleTimeoutDraft, setIdleTimeoutDraft] = useState<string>(String(persistedIdleTimeout));
   const [hardTimeoutDraft, setHardTimeoutDraft] = useState<string>(String(persistedHardTimeout));
+  const [idleTimeoutError, setIdleTimeoutError] = useState<string | null>(null);
+  const [hardTimeoutError, setHardTimeoutError] = useState<string | null>(null);
 
   // Multi-slot + custom env secret management (clean minimal row list)
   const [addingSecret, setAddingSecret] = useState<boolean>(false);
@@ -254,20 +425,49 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [editSlotValue, setEditSlotValue] = useState<string>('');
   const [editSlotLabel, setEditSlotLabel] = useState<string>('');
   const [busySecretId, setBusySecretId] = useState<string | null>(null);
+  const [secretError, setSecretError] = useState<string | null>(null);
 
   const backendRailRef = useRef<HTMLDivElement | null>(null);
   const autoRequestedBackends = useRef<Set<string>>(new Set());
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const secretBusyRef = useRef(false);
+  const routingDirtyRef = useRef<
+    Record<'cheap' | 'strong' | 'ro', { backend: boolean; model: boolean }>
+  >({
+    cheap: { backend: false, model: false },
+    strong: { backend: false, model: false },
+    ro: { backend: false, model: false },
+  });
+  const defaultBackendDirtyRef = useRef(false);
+  const lastEditingSlotRef = useRef<SecretSlot | null>(null);
+  const effectiveRoutingRef = useRef(effectiveRouting);
+  effectiveRoutingRef.current = effectiveRouting;
 
   const backend = backends.find((item) => item.name === activeBackend) ?? null;
 
   const activeSchema: AdapterUiSchema | null = useMemo(() => {
     if (!backend) return null;
-    const key = backend.type.toLowerCase();
-    return adapterSchemas?.[key] ?? FALLBACK_SCHEMAS[key] ?? null;
-  }, [adapterSchemas, backend]);
+    const key = (backend.type || '').trim().toLowerCase();
+    if (!key) return null;
+    const schemaMap =
+      rawAdapterSchemas && typeof rawAdapterSchemas === 'object' && !Array.isArray(rawAdapterSchemas)
+        ? (rawAdapterSchemas as Record<string, unknown>)
+        : null;
+    if (!schemaMap) return null;
+    const entry = Object.prototype.hasOwnProperty.call(schemaMap, key) ? schemaMap[key] : undefined;
+    return sanitizeAdapterSchema(entry);
+  }, [rawAdapterSchemas, backend]);
+
+  const schemaOptions: readonly AdapterOptionSpec[] = useMemo(
+    () => (activeSchema && Array.isArray(activeSchema.options) ? activeSchema.options : []),
+    [activeSchema],
+  );
 
   const backendSecrets: readonly SecretSpec[] = useMemo(
-    () => activeSchema?.secrets ?? [],
+    () => (activeSchema && Array.isArray(activeSchema.secrets) ? activeSchema.secrets : []),
     [activeSchema],
   );
 
@@ -282,14 +482,13 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     const out: ComboboxOption[] = [];
     const seen = new Set<string>();
     const pushOpt = (value: string, label: string) => {
-      if (!seen.has(value)) {
+      if (typeof value === 'string' && value.trim() && !seen.has(value)) {
         seen.add(value);
-        out.push({ value, label });
+        out.push({ value, label: typeof label === 'string' && label ? label : value });
       }
     };
     backendSecrets.forEach((s) => pushOpt(s.key, `${s.label} · ${s.key}`));
     scopedSlots.forEach((s) => pushOpt(s.env_key, s.env_key));
-    COMMON_SECRET_PRESETS.forEach((p) => pushOpt(p.value, p.label));
     return out;
   }, [backendSecrets, scopedSlots]);
 
@@ -317,20 +516,29 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         backend.name,
         backend.enabled ? '1' : '0',
         backend.default_model ?? '',
-        backend.models.cheap,
-        backend.models.strong,
+        backend.models?.cheap ?? '',
+        backend.models?.strong ?? '',
         JSON.stringify(backend.mode_options ?? {}),
       ].join('|')
     : '';
 
-  const effectiveRouting: RoutingConfig = useMemo(
-    () => ({
-      cheap: normalizeRouteTarget(routing?.cheap, 'auto'),
-      strong: normalizeRouteTarget(routing?.strong, 'auto'),
-      ro: normalizeRouteTarget(routing?.ro, 'follow_cheap'),
-    }),
-    [routing],
-  );
+  const activeEditingSlot = scopedSlots.find((s) => s.id === editingSlotId) ?? null;
+  if (activeEditingSlot) {
+    lastEditingSlotRef.current = activeEditingSlot;
+  }
+  const renderedEditingSlot = activeEditingSlot ?? lastEditingSlotRef.current;
+
+  const resetSecretDrafts = useCallback(() => {
+    setAddingSecret(false);
+    setNewSecretKey('');
+    setNewSecretLabel('');
+    setNewSecretValue('');
+    setEditingSlotId(null);
+    setEditSlotValue('');
+    setEditSlotLabel('');
+    setSecretError(null);
+    lastEditingSlotRef.current = null;
+  }, []);
 
   useEffect(() => {
     setIdleTimeoutDraft(String(persistedIdleTimeout));
@@ -344,37 +552,111 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     optical?.setOverlayOpen(open, 'optical-viewport');
   }, [open, optical]);
 
+  // Drawer focus management: save trigger, focus close button, trap Tab, restore on close.
   useEffect(() => {
     if (!open) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeButtonRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const root = drawerRef.current;
+      if (!root) return;
+      const focusables = getFocusableElements(root);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!first || !last) {
+        event.preventDefault();
+        return;
+      }
+      if (event.shiftKey) {
+        if (!active || !root.contains(active) || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || !root.contains(active) || active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (previous && document.contains(previous)) {
+        previous.focus();
+      }
+    };
+  }, [open]);
+
+  // Clear all plaintext secret drafts whenever drawer opens/closes or backend tab changes.
+  useEffect(() => {
+    resetSecretDrafts();
+  }, [open, activeBackend, resetSecretDrafts]);
+
+  // Reset unsaved routing drafts cleanly on open/close/tab switch.
+  useEffect(() => {
+    routingDirtyRef.current = {
+      cheap: { backend: false, model: false },
+      strong: { backend: false, model: false },
+      ro: { backend: false, model: false },
+    };
+    defaultBackendDirtyRef.current = false;
+    setRoutingDraft(cloneRouting(effectiveRoutingRef.current));
+    setDefaultBackendDraft(defaultBackend);
+    setRoutingError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, activeBackend]);
+
+  // Reconcile persisted routing updates without clobbering dirty inputs.
+  useEffect(() => {
+    setRoutingDraft((prev) => {
+      const base = effectiveRoutingRef.current;
+      const next = cloneRouting(base);
+      for (const slot of ['cheap', 'strong', 'ro'] as const) {
+        const dirty = routingDirtyRef.current[slot];
+        if (open && (dirty.backend || dirty.model)) {
+          next[slot] = {
+            backend: dirty.backend ? prev[slot].backend : base[slot].backend,
+            model: dirty.model ? prev[slot].model : base[slot].model,
+          };
+        }
+      }
+      return routingEqual(prev, next) ? prev : next;
+    });
+    if (!open || !defaultBackendDirtyRef.current) {
+      setDefaultBackendDraft(defaultBackend);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveRoutingKey, defaultBackend]);
 
   useEffect(() => {
     if (!backend) return;
     setEnabled(backend.enabled);
     setDefaultModel(
-      (backend.default_model || backend.models.cheap || backend.models.strong || '').trim(),
+      (
+        backend.default_model ||
+        backend.models?.cheap ||
+        backend.models?.strong ||
+        ''
+      ).trim(),
     );
     const nextDraft: Record<string, unknown> = { ...(backend.mode_options ?? {}) };
-    if (activeSchema) {
-      for (const spec of activeSchema.options) {
-        if (nextDraft[spec.key] === undefined && spec.default !== undefined) {
-          nextDraft[spec.key] = spec.default;
-        }
+    for (const spec of schemaOptions) {
+      if (nextDraft[spec.key] === undefined && spec.default !== undefined) {
+        nextDraft[spec.key] = spec.default;
       }
     }
     setOptionDraft(nextDraft);
-    setAddingSecret(false);
-    setEditingSlotId(null);
-    setNewSecretValue('');
-    setEditSlotValue('');
+    setBackendError(null);
     // Re-hydrate draft only when selected backend or persisted config changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backendKey]);
@@ -418,11 +700,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   ]);
 
   const buildModelOptions = (backendName: string): ComboboxOption[] => {
-    const raw = modelChoices[backendName] ?? [];
+    const entry = modelChoices[backendName];
+    const raw = Array.isArray(entry) ? entry : [];
     const seen = new Set<string>();
     const out: ComboboxOption[] = [];
     for (const item of raw) {
-      if (item && !seen.has(item)) {
+      if (typeof item === 'string' && item && !seen.has(item)) {
         seen.add(item);
         out.push({ value: item, label: item });
       }
@@ -449,38 +732,77 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     setOptionDraft((prev) => ({ ...prev, [key]: value }));
   };
 
-  const handleSaveBackend = () => {
+  const handleSaveBackend = async () => {
     if (!backend) return;
     const persisted = backend.mode_options ?? {};
     const modeOptions: Record<string, unknown> = {};
-    if (activeSchema) {
-      for (const spec of activeSchema.options) {
-        const raw = optionDraft[spec.key];
-        const normalized =
-          spec.kind === 'boolean'
-            ? raw === true
-            : typeof raw === 'string'
-              ? raw.trim()
-              : raw;
-        const alreadyPersisted = Object.prototype.hasOwnProperty.call(persisted, spec.key);
-        if (!alreadyPersisted && normalized === spec.default) {
-          continue;
-        }
-        if (normalized !== undefined) {
-          modeOptions[spec.key] = normalized;
-        }
+    for (const spec of schemaOptions) {
+      const raw = optionDraft[spec.key];
+      const normalized =
+        spec.kind === 'boolean'
+          ? raw === true
+          : typeof raw === 'string'
+            ? raw.trim()
+            : raw;
+      const alreadyPersisted = Object.prototype.hasOwnProperty.call(persisted, spec.key);
+      if (!alreadyPersisted && normalized === spec.default) {
+        continue;
+      }
+      if (normalized !== undefined) {
+        modeOptions[spec.key] = normalized;
       }
     }
-    void onSaveSettings({
-      backend: backend.name,
-      enabled,
-      default_model: defaultModel.trim(),
-      ...(Object.keys(modeOptions).length > 0 ? { mode_options: modeOptions } : {}),
-    });
+    setBackendError(null);
+    try {
+      await onSaveSettings({
+        backend: backend.name,
+        enabled,
+        default_model: defaultModel.trim(),
+        ...(Object.keys(modeOptions).length > 0 ? { mode_options: modeOptions } : {}),
+      });
+    } catch (err) {
+      setBackendError(`保存后端设置失败：${errorMessage(err)}`);
+    }
   };
 
-  const handleRouteBackendChange = (slot: 'cheap' | 'strong' | 'ro', nextBackend: string) => {
-    const target = nextBackend.trim() || (slot === 'ro' ? 'follow_cheap' : 'auto');
+  const handleRouteBackendDraftChange = (
+    slot: 'cheap' | 'strong' | 'ro',
+    nextBackend: string,
+  ) => {
+    routingDirtyRef.current[slot].backend = true;
+    setRoutingError(null);
+    setRoutingDraft((prev) => ({
+      ...prev,
+      [slot]: {
+        ...prev[slot],
+        backend: typeof nextBackend === 'string' ? nextBackend : '',
+      },
+    }));
+  };
+
+  const commitRouteBackend = async (slot: 'cheap' | 'strong' | 'ro', rawNext: unknown) => {
+    const cleaned = typeof rawNext === 'string' ? rawNext.trim() : '';
+    const target = cleaned || (slot === 'ro' ? 'follow_cheap' : 'auto');
+    const persisted = effectiveRoutingRef.current[slot];
+    routingDirtyRef.current[slot].backend = false;
+    setRoutingError(null);
+
+    if (target === persisted.backend) {
+      setRoutingDraft((prev) => ({
+        ...prev,
+        [slot]: {
+          backend: persisted.backend,
+          model: routingDirtyRef.current[slot].model ? prev[slot].model : persisted.model,
+        },
+      }));
+      return;
+    }
+
+    routingDirtyRef.current[slot].model = false;
+    setRoutingDraft((prev) => ({
+      ...prev,
+      [slot]: { backend: target, model: '' },
+    }));
     if (
       target !== 'auto' &&
       target !== 'follow_cheap' &&
@@ -490,46 +812,202 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       autoRequestedBackends.current.add(target);
       onRefreshModels(target);
     }
-    void onSaveSettings({
-      routing: {
-        [slot]: { backend: target, model: '' },
-      },
-    });
+    try {
+      await onSaveSettings({
+        routing: {
+          [slot]: { backend: target, model: '' },
+        },
+      });
+    } catch (err) {
+      routingDirtyRef.current[slot] = { backend: false, model: false };
+      setRoutingDraft((prev) => ({
+        ...prev,
+        [slot]: { backend: persisted.backend, model: persisted.model },
+      }));
+      setRoutingError(`保存路由失败：${errorMessage(err)}`);
+    }
   };
 
-  const handleRouteModelChange = (slot: 'cheap' | 'strong' | 'ro', nextModel: string) => {
-    const cur = effectiveRouting[slot];
-    if (slot === 'ro' && cur.backend === 'follow_cheap') return;
-    void onSaveSettings({
-      routing: {
-        [slot]: { backend: cur.backend, model: nextModel.trim() },
+  const handleRouteModelDraftChange = (
+    slot: 'cheap' | 'strong' | 'ro',
+    nextModel: string,
+  ) => {
+    routingDirtyRef.current[slot].model = true;
+    setRoutingError(null);
+    setRoutingDraft((prev) => ({
+      ...prev,
+      [slot]: {
+        ...prev[slot],
+        model: typeof nextModel === 'string' ? nextModel : '',
       },
-    });
+    }));
   };
 
-  const commitIdleTimeout = (raw: string) => {
-    const parsed = Number.parseInt(raw.trim(), 10);
-    if (!Number.isFinite(parsed)) {
+  const commitRouteModel = async (slot: 'cheap' | 'strong' | 'ro', rawNext: unknown) => {
+    const nextModel = typeof rawNext === 'string' ? rawNext.trim() : '';
+    const persisted = effectiveRoutingRef.current[slot];
+    const currentBackend = routingDraft[slot]?.backend ?? persisted.backend;
+    routingDirtyRef.current[slot].model = false;
+    setRoutingError(null);
+    if (slot === 'ro' && currentBackend === 'follow_cheap') {
+      setRoutingDraft((prev) => ({
+        ...prev,
+        [slot]: { backend: prev[slot].backend, model: persisted.model },
+      }));
+      return;
+    }
+    if (nextModel === persisted.model) {
+      setRoutingDraft((prev) => ({
+        ...prev,
+        [slot]: {
+          backend: routingDirtyRef.current[slot].backend ? prev[slot].backend : persisted.backend,
+          model: persisted.model,
+        },
+      }));
+      return;
+    }
+    setRoutingDraft((prev) => ({
+      ...prev,
+      [slot]: {
+        backend: routingDirtyRef.current[slot].backend ? prev[slot].backend : persisted.backend,
+        model: nextModel,
+      },
+    }));
+    if (slot === 'ro' && persisted.backend === 'follow_cheap') return;
+    try {
+      await onSaveSettings({
+        routing: {
+          [slot]: { backend: persisted.backend, model: nextModel },
+        },
+      });
+    } catch (err) {
+      routingDirtyRef.current[slot].model = false;
+      setRoutingDraft((prev) => ({
+        ...prev,
+        [slot]: { backend: prev[slot].backend, model: persisted.model },
+      }));
+      setRoutingError(`保存路由失败：${errorMessage(err)}`);
+    }
+  };
+
+  const handleDefaultBackendDraftChange = (next: string) => {
+    defaultBackendDirtyRef.current = true;
+    setRoutingError(null);
+    setDefaultBackendDraft(typeof next === 'string' ? next : '');
+  };
+
+  const commitDefaultBackend = async (rawNext: unknown) => {
+    const target = (typeof rawNext === 'string' ? rawNext.trim() : '') || 'auto';
+    defaultBackendDirtyRef.current = false;
+    setDefaultBackendDraft(target);
+    setRoutingError(null);
+    if (target === defaultBackend) return;
+    try {
+      await onSaveSettings({ default_backend: target });
+    } catch (err) {
+      defaultBackendDirtyRef.current = false;
+      setDefaultBackendDraft(defaultBackend);
+      setRoutingError(`保存默认兜底后端失败：${errorMessage(err)}`);
+    }
+  };
+
+  const parseTimeoutInteger = (raw: string): number | null => {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  };
+
+  const commitIdleTimeout = async (raw: string) => {
+    const parsed = parseTimeoutInteger(raw);
+    if (parsed === null) {
+      setIdleTimeoutError('静音超时需为非负整数秒数');
       setIdleTimeoutDraft(String(persistedIdleTimeout));
       return;
     }
-    const clamped = parsed <= 0 ? 0 : Math.max(15, Math.min(600, parsed));
-    setIdleTimeoutDraft(String(clamped));
-    if (clamped !== persistedIdleTimeout) {
-      void onSaveSettings({ limits: { idle_timeout_sec: clamped } });
+    if (parsed !== 0 && (parsed < 15 || parsed > 600)) {
+      setIdleTimeoutError('静音超时需为 0 或 15–600 的整数');
+      setIdleTimeoutDraft(String(persistedIdleTimeout));
+      return;
+    }
+    if (parsed === persistedIdleTimeout) {
+      setIdleTimeoutDraft(String(persistedIdleTimeout));
+      setIdleTimeoutError(null);
+      return;
+    }
+    setIdleTimeoutDraft(String(parsed));
+    setIdleTimeoutError(null);
+    try {
+      await onSaveSettings({ limits: { idle_timeout_sec: parsed } });
+    } catch (err) {
+      setIdleTimeoutDraft(String(persistedIdleTimeout));
+      setIdleTimeoutError(`保存静音超时失败：${errorMessage(err)}`);
     }
   };
 
-  const commitHardTimeout = (raw: string) => {
-    const parsed = Number.parseInt(raw.trim(), 10);
-    if (!Number.isFinite(parsed)) {
+  const commitHardTimeout = async (raw: string) => {
+    const parsed = parseTimeoutInteger(raw);
+    if (parsed === null) {
+      setHardTimeoutError('总时长上限需为非负整数秒数');
       setHardTimeoutDraft(String(persistedHardTimeout));
       return;
     }
-    const clamped = Math.max(30, Math.min(1800, parsed));
-    setHardTimeoutDraft(String(clamped));
-    if (clamped !== persistedHardTimeout) {
-      void onSaveSettings({ limits: { default_timeout_sec: clamped } });
+    if (parsed < 30 || parsed > 1800) {
+      setHardTimeoutError('总时长上限需为 30–1800 的整数');
+      setHardTimeoutDraft(String(persistedHardTimeout));
+      return;
+    }
+    if (parsed === persistedHardTimeout) {
+      setHardTimeoutDraft(String(persistedHardTimeout));
+      setHardTimeoutError(null);
+      return;
+    }
+    setHardTimeoutDraft(String(parsed));
+    setHardTimeoutError(null);
+    try {
+      await onSaveSettings({ limits: { default_timeout_sec: parsed } });
+    } catch (err) {
+      setHardTimeoutDraft(String(persistedHardTimeout));
+      setHardTimeoutError(`保存总时长上限失败：${errorMessage(err)}`);
+    }
+  };
+
+  const applyIdleTimeoutPreset = async (sec: number) => {
+    setIdleTimeoutDraft(String(sec));
+    setIdleTimeoutError(null);
+    if (sec === persistedIdleTimeout) return;
+    try {
+      await onSaveSettings({ limits: { idle_timeout_sec: sec } });
+    } catch (err) {
+      setIdleTimeoutDraft(String(persistedIdleTimeout));
+      setIdleTimeoutError(`保存静音超时失败：${errorMessage(err)}`);
+    }
+  };
+
+  const applyHardTimeoutPreset = async (sec: number) => {
+    setHardTimeoutDraft(String(sec));
+    setHardTimeoutError(null);
+    if (sec === persistedHardTimeout) return;
+    try {
+      await onSaveSettings({ limits: { default_timeout_sec: sec } });
+    } catch (err) {
+      setHardTimeoutDraft(String(persistedHardTimeout));
+      setHardTimeoutError(`保存总时长上限失败：${errorMessage(err)}`);
+    }
+  };
+
+  const withSecretLock = async (busyId: string, action: () => Promise<void>): Promise<void> => {
+    if (secretBusyRef.current) return;
+    secretBusyRef.current = true;
+    setBusySecretId(busyId);
+    setSecretError(null);
+    try {
+      await action();
+    } catch (err) {
+      setSecretError(`密钥操作失败：${errorMessage(err)}`);
+    } finally {
+      secretBusyRef.current = false;
+      setBusySecretId(null);
     }
   };
 
@@ -538,8 +1016,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     const key = newSecretKey.trim().toUpperCase();
     const val = newSecretValue.trim();
     if (!key || !val) return;
-    setBusySecretId('__add__');
-    try {
+    await withSecretLock('__add__', async () => {
       await onSaveSettings({
         secret_action: 'add',
         secret_backend: backend.name,
@@ -547,48 +1024,47 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         secret_label: newSecretLabel.trim() || undefined,
         secret_value: val,
       });
+      setNewSecretKey('');
       setNewSecretValue('');
       setNewSecretLabel('');
       setAddingSecret(false);
-    } finally {
-      setBusySecretId(null);
-    }
+      setEditingSlotId(null);
+      setEditSlotValue('');
+      setEditSlotLabel('');
+    });
   };
 
   const handleUpdateSecretSlot = async (slotId: string) => {
     const val = editSlotValue.trim();
     const lbl = editSlotLabel.trim();
-    if (!val && !lbl) return;
-    setBusySecretId(slotId);
-    try {
+    const knownSlot = scopedSlots.find((s) => s.id === slotId) ?? lastEditingSlotRef.current;
+    const originalLabel = (knownSlot?.label ?? '').trim();
+    const labelChanged = lbl !== originalLabel;
+    if (!val && !labelChanged) return;
+    await withSecretLock(slotId, async () => {
       await onSaveSettings({
         secret_action: 'update',
         secret_id: slotId,
         ...(val ? { secret_value: val } : {}),
-        ...(lbl ? { secret_label: lbl } : {}),
+        secret_label: lbl,
       });
       setEditSlotValue('');
+      setEditSlotLabel('');
       setEditingSlotId(null);
-    } finally {
-      setBusySecretId(null);
-    }
+    });
   };
 
   const handleActivateSecretSlot = async (slotId: string) => {
-    setBusySecretId(slotId);
-    try {
+    await withSecretLock(slotId, async () => {
       await onSaveSettings({
         secret_action: 'activate',
         secret_id: slotId,
       });
-    } finally {
-      setBusySecretId(null);
-    }
+    });
   };
 
   const handleDeleteSecretSlot = async (slotId: string) => {
-    setBusySecretId(slotId);
-    try {
+    await withSecretLock(slotId, async () => {
       await onSaveSettings({
         secret_action: 'delete',
         secret_id: slotId,
@@ -596,10 +1072,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       if (editingSlotId === slotId) {
         setEditingSlotId(null);
         setEditSlotValue('');
+        setEditSlotLabel('');
       }
-    } finally {
-      setBusySecretId(null);
-    }
+    });
   };
 
   const handleBackendWheel = (event: React.WheelEvent<HTMLDivElement>) => {
@@ -613,6 +1088,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   const renderSchemaOption = (spec: AdapterOptionSpec) => {
     const rawVal = optionDraft[spec.key] ?? spec.default;
+    const choices = Array.isArray(spec.choices) ? spec.choices : [];
 
     if (spec.kind === 'boolean') {
       const checked = rawVal === true;
@@ -627,14 +1103,17 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       );
     }
 
-    if (spec.kind === 'select' && spec.choices && spec.choices.length > 0 && spec.choices.length <= 3) {
-      const strVal = typeof rawVal === 'string' && rawVal ? rawVal : (spec.choices[0]?.value ?? '');
+    if (spec.kind === 'select' && choices.length > 0 && choices.length <= 3) {
+      const strVal =
+        typeof rawVal === 'string' && choices.some((choice) => choice.value === rawVal)
+          ? rawVal
+          : (choices[0]?.value ?? '');
       return (
         <InlineSegmentedRow
           key={spec.key}
           label={spec.label}
           hint={spec.hint}
-          options={spec.choices}
+          options={choices}
           value={strVal}
           onChange={(next) => handleOptionChange(spec.key, next)}
         />
@@ -643,7 +1122,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
     if (spec.kind === 'combobox') {
       const strVal = typeof rawVal === 'string' ? rawVal : '';
-      const opts: ComboboxOption[] = (spec.choices ?? []).map((c) => ({
+      const opts: ComboboxOption[] = choices.map((c) => ({
         value: c.value,
         label: c.label,
       }));
@@ -714,12 +1193,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     [routingBackendOptions],
   );
 
-  const activeEditingSlot = scopedSlots.find((s) => s.id === editingSlotId) ?? null;
-  const lastEditingSlotRef = useRef<SecretSlot | null>(null);
-  if (activeEditingSlot) {
-    lastEditingSlotRef.current = activeEditingSlot;
-  }
-  const renderedEditingSlot = activeEditingSlot ?? lastEditingSlotRef.current;
+  const renderedEditingLabel = (renderedEditingSlot?.label ?? '').trim();
+  const editSlotLabelChanged = editSlotLabel.trim() !== renderedEditingLabel;
+  const canSubmitEditSlot = editSlotValue.trim().length > 0 || editSlotLabelChanged;
 
   return (
     <>
@@ -730,6 +1206,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         onClick={onClose}
       />
       <aside
+        ref={drawerRef}
         role="dialog"
         aria-modal="true"
         className="optical-drawer optical-prism prism-hover flex flex-col overflow-hidden"
@@ -745,6 +1222,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <h2 className="text-sm font-medium text-ink-primary mt-0.5">子代理与外观</h2>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
             className="optical-btn-ghost w-7 h-7 rounded-full flex items-center justify-center text-sm cursor-pointer"
             aria-label="关闭设置"
@@ -779,9 +1257,17 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                       aria-selected={item.name === activeBackend}
                       onClick={() => {
                         setActiveBackend(item.name);
-                        setAddingSecret(false);
-                        setEditingSlotId(null);
-                        setEditSlotValue('');
+                        resetSecretDrafts();
+                        routingDirtyRef.current = {
+                          cheap: { backend: false, model: false },
+                          strong: { backend: false, model: false },
+                          ro: { backend: false, model: false },
+                        };
+                        defaultBackendDirtyRef.current = false;
+                        setRoutingDraft(cloneRouting(effectiveRoutingRef.current));
+                        setDefaultBackendDraft(defaultBackend);
+                        setRoutingError(null);
+                        setBackendError(null);
                       }}
                     >
                       <span
@@ -813,7 +1299,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               <OpticalCollapse open contentKey={backend.name} allowOverflowWhenSettled>
                 <div className="divide-y divide-divider">
                   <SwitchRow
-                    label={`启用 ${activeSchema?.display_name ?? backend.name}`}
+                    label={`启用 ${activeSchema?.display_name || backend.name}`}
                     hint={backend.available ? `已就绪 · ${backend.type}` : (backend.reason ?? '未检测到 CLI')}
                     checked={enabled}
                     onChange={setEnabled}
@@ -836,7 +1322,17 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                     />
                   </div>
 
-                  {(activeSchema?.options ?? []).map((spec) => renderSchemaOption(spec))}
+                  {!activeSchema ? (
+                    <div className="px-3.5 py-2.5 text-[11px] text-ink-subtle leading-relaxed">
+                      未获取到该后端的适配器选项元数据，暂不展示或猜测其私有选项。
+                    </div>
+                  ) : schemaOptions.length > 0 ? (
+                    schemaOptions.map((spec) => renderSchemaOption(spec))
+                  ) : (
+                    <div className="px-3.5 py-2.5 text-[11px] text-ink-subtle leading-relaxed">
+                      该适配器未声明可配置选项。
+                    </div>
+                  )}
 
                   {/* Rewritten Local Secret Vault UI: zero duplicate placeholder rows, multi-slot relay + custom env keys */}
                   <div className="px-3.5 py-3">
@@ -858,13 +1354,18 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                           onClick={() => {
                             if (!addingSecret) {
                               setNewSecretKey(
-                                missingRequiredSpec?.key ?? backendSecrets[0]?.key ?? 'OPENAI_API_KEY',
+                                missingRequiredSpec?.key ?? backendSecrets[0]?.key ?? '',
                               );
                               setNewSecretLabel('');
                               setNewSecretValue('');
                               setEditingSlotId(null);
+                              setEditSlotValue('');
+                              setEditSlotLabel('');
+                              setSecretError(null);
+                              setAddingSecret(true);
+                            } else {
+                              resetSecretDrafts();
                             }
-                            setAddingSecret((prev) => !prev);
                           }}
                           className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                         >
@@ -872,6 +1373,21 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                         </button>
                       ) : null}
                     </div>
+
+                    {secretError ? (
+                      <div
+                        role="alert"
+                        className="mt-2 rounded-opt-md bg-surface-2 px-2.5 py-2 text-[11px] text-status-danger leading-relaxed"
+                      >
+                        {secretError}
+                      </div>
+                    ) : null}
+
+                    {!activeSchema ? (
+                      <div className="mt-2 rounded-opt-md bg-surface-2 px-2.5 py-2 text-[11px] text-ink-subtle leading-relaxed">
+                        未获取到该后端的凭据元数据，无法推断所需环境变量；可手动添加或管理已有密钥槽位。
+                      </div>
+                    ) : null}
 
                     {!supportsSecretSlots ? (
                       <div className="mt-2 space-y-1.5">
@@ -915,7 +1431,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                                   value={newSecretKey}
                                   onChange={(v) => setNewSecretKey(v.toUpperCase())}
                                   options={secretKeyOptions}
-                                  placeholder="选择预设或输入环境变量名"
+                                  placeholder={
+                                    secretKeyOptions.length > 0 ? '选择预设或输入环境变量名' : '输入环境变量名'
+                                  }
                                   ariaLabel="凭据环境变量名"
                                   mono
                                 />
@@ -1018,11 +1536,16 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                                       if (isEditing) {
                                         setEditingSlotId(null);
                                         setEditSlotValue('');
+                                        setEditSlotLabel('');
                                       } else {
                                         setAddingSecret(false);
+                                        setNewSecretKey('');
+                                        setNewSecretLabel('');
+                                        setNewSecretValue('');
                                         setEditingSlotId(slot.id);
                                         setEditSlotLabel(slot.label);
                                         setEditSlotValue('');
+                                        setSecretError(null);
                                       }
                                     }}
                                     className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
@@ -1048,7 +1571,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                               {osEnvDetectedKeys.length > 0
                                 ? `已检测到系统环境变量 ${osEnvDetectedKeys.join('、')}；如需多账号接力可点击右上角「+ 添加密钥」`
                                 : missingRequiredSpec
-                                  ? `${activeSchema?.display_name ?? backend.name} 无头模式需先点击右上角「+ 添加密钥」配置 ${missingRequiredSpec.label}`
+                                  ? `${activeSchema?.display_name || backend.name} 无头模式需先点击右上角「+ 添加密钥」配置 ${missingRequiredSpec.label}`
                                   : '暂无本机已存密钥，点击右上角「+ 添加密钥」即可添加'}
                             </div>
                           ) : null}
@@ -1064,7 +1587,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                                     type="text"
                                     value={editSlotLabel}
                                     onChange={(e) => setEditSlotLabel(e.target.value)}
-                                    placeholder="别名"
+                                    placeholder="别名（留空清除）"
                                     aria-label="更新别名"
                                     maxLength={24}
                                     className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
@@ -1076,7 +1599,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                                     value={editSlotValue}
                                     onChange={(e) => setEditSlotValue(e.target.value)}
                                     onKeyDown={(e) => {
-                                      if (e.key === 'Enter' && (editSlotValue.trim() || editSlotLabel.trim())) {
+                                      if (e.key === 'Enter' && canSubmitEditSlot) {
                                         e.preventDefault();
                                         void handleUpdateSecretSlot(renderedEditingSlot.id);
                                       }
@@ -1093,7 +1616,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                                   disabled={
                                     saving ||
                                     busySecretId === renderedEditingSlot.id ||
-                                    (!editSlotValue.trim() && !editSlotLabel.trim())
+                                    !canSubmitEditSlot
                                   }
                                   onClick={() => void handleUpdateSecretSlot(renderedEditingSlot.id)}
                                   className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
@@ -1108,12 +1631,21 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                     )}
                   </div>
 
+                  {backendError ? (
+                    <div
+                      role="alert"
+                      className="px-3.5 py-2 text-[11px] text-status-danger leading-relaxed"
+                    >
+                      {backendError}
+                    </div>
+                  ) : null}
+
                   <div className="flex items-center justify-end px-3.5 py-3">
                     <button
                       type="button"
                       className="optical-btn-primary rounded-full px-4 py-1.5 text-xs font-medium min-w-[104px] whitespace-nowrap cursor-pointer disabled:opacity-50"
                       disabled={saving}
-                      onClick={handleSaveBackend}
+                      onClick={() => void handleSaveBackend()}
                     >
                       {saving ? '保存中…' : '保存后端设置'}
                     </button>
@@ -1132,11 +1664,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 { slot: 'ro', label: '只读调研', sub: '读码检索' },
               ] as const
             ).map(({ slot, label, sub }) => {
-              const entry = effectiveRouting[slot];
+              const committedEntry = effectiveRouting[slot];
+              const entry = routingDraft[slot] ?? committedEntry;
               const isFollowCheap = slot === 'ro' && entry.backend === 'follow_cheap';
               const modelTargetBackend =
-                entry.backend !== 'auto' && entry.backend !== 'follow_cheap'
-                  ? entry.backend
+                committedEntry.backend !== 'auto' && committedEntry.backend !== 'follow_cheap'
+                  ? committedEntry.backend
                   : fallbackBackendName;
               const slotModelOptions = modelTargetBackend ? buildModelOptions(modelTargetBackend) : [];
               return (
@@ -1148,7 +1681,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                     </div>
                     <OpticalCombobox
                       value={entry.backend}
-                      onChange={(value) => handleRouteBackendChange(slot, value)}
+                      onChange={(value) => handleRouteBackendDraftChange(slot, value)}
+                      onCommit={(value) => void commitRouteBackend(slot, value)}
                       options={slot === 'ro' ? roRoutingBackendOptions : routingBackendOptions}
                       ariaLabel={`${label}路由后端`}
                     />
@@ -1160,7 +1694,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                       </div>
                       <OpticalCombobox
                         value={entry.model}
-                        onChange={(value) => handleRouteModelChange(slot, value)}
+                        onChange={(value) => handleRouteModelDraftChange(slot, value)}
+                        onCommit={(value) => void commitRouteModel(slot, value)}
                         options={slotModelOptions}
                         placeholder={
                           modelTargetBackend
@@ -1186,103 +1721,133 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 <div className="text-[10px] text-ink-subtle">自动/降级</div>
               </div>
               <OpticalCombobox
-                value={defaultBackend}
-                onChange={(value) => void onSaveSettings({ default_backend: value })}
+                value={defaultBackendDraft}
+                onChange={handleDefaultBackendDraftChange}
+                onCommit={(value) => void commitDefaultBackend(value)}
                 options={defaultBackendOptions}
                 ariaLabel="默认兜底后端"
               />
             </div>
 
-            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-ink-primary">静音超时</div>
-                <div className="text-[10px] text-ink-subtle truncate">无输出卡死自动回收</div>
+            {routingError ? (
+              <div
+                role="alert"
+                className="px-3.5 py-2 text-[11px] text-status-danger leading-relaxed"
+              >
+                {routingError}
               </div>
-              <div className="flex items-center gap-1 shrink-0">
-                {IDLE_TIMEOUT_PRESETS.map((sec) => {
-                  const active = persistedIdleTimeout === sec;
-                  return (
-                    <button
-                      key={sec}
-                      type="button"
-                      disabled={saving}
-                      onClick={() => {
-                        setIdleTimeoutDraft(String(sec));
-                        if (!active) void onSaveSettings({ limits: { idle_timeout_sec: sec } });
-                      }}
-                      className={`${
-                        active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
-                      } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
-                    >
-                      {sec}s
-                    </button>
-                  );
-                })}
-                <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
-                  <input
-                    type="number"
-                    min={0}
-                    max={600}
-                    value={idleTimeoutDraft}
-                    onChange={(e) => setIdleTimeoutDraft(e.target.value)}
-                    onBlur={() => commitIdleTimeout(idleTimeoutDraft)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.currentTarget.blur();
-                      }
-                    }}
-                    aria-label="静音超时秒数"
-                    className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
-                  />
+            ) : null}
+
+            <div className="px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-ink-primary">静音超时</div>
+                  <div className="text-[10px] text-ink-subtle truncate">无输出卡死自动回收</div>
                 </div>
-                <span className="text-[10px] font-mono text-ink-subtle">s</span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {IDLE_TIMEOUT_PRESETS.map((sec) => {
+                    const active = persistedIdleTimeout === sec;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void applyIdleTimeoutPreset(sec)}
+                        className={`${
+                          active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
+                        } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
+                      >
+                        {sec}s
+                      </button>
+                    );
+                  })}
+                  <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={idleTimeoutDraft}
+                      onChange={(e) => {
+                        setIdleTimeoutDraft(e.target.value);
+                        if (idleTimeoutError) setIdleTimeoutError(null);
+                      }}
+                      onBlur={() => void commitIdleTimeout(idleTimeoutDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      aria-label="静音超时秒数"
+                      className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
+                    />
+                  </div>
+                  <span className="text-[10px] font-mono text-ink-subtle">s</span>
+                </div>
               </div>
+              {idleTimeoutError ? (
+                <div
+                  role="alert"
+                  className="mt-1.5 text-right text-[10px] text-status-danger leading-relaxed"
+                >
+                  {idleTimeoutError}
+                </div>
+              ) : null}
             </div>
 
-            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-ink-primary">总时长上限</div>
-                <div className="text-[10px] text-ink-subtle truncate">单任务最长运行上限</div>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                {HARD_TIMEOUT_PRESETS.map((sec) => {
-                  const active = persistedHardTimeout === sec;
-                  return (
-                    <button
-                      key={sec}
-                      type="button"
-                      disabled={saving}
-                      onClick={() => {
-                        setHardTimeoutDraft(String(sec));
-                        if (!active) void onSaveSettings({ limits: { default_timeout_sec: sec } });
-                      }}
-                      className={`${
-                        active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
-                      } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
-                    >
-                      {sec}s
-                    </button>
-                  );
-                })}
-                <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
-                  <input
-                    type="number"
-                    min={30}
-                    max={1800}
-                    value={hardTimeoutDraft}
-                    onChange={(e) => setHardTimeoutDraft(e.target.value)}
-                    onBlur={() => commitHardTimeout(hardTimeoutDraft)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.currentTarget.blur();
-                      }
-                    }}
-                    aria-label="总时长上限秒数"
-                    className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
-                  />
+            <div className="px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-ink-primary">总时长上限</div>
+                  <div className="text-[10px] text-ink-subtle truncate">单任务最长运行上限</div>
                 </div>
-                <span className="text-[10px] font-mono text-ink-subtle">s</span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {HARD_TIMEOUT_PRESETS.map((sec) => {
+                    const active = persistedHardTimeout === sec;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void applyHardTimeoutPreset(sec)}
+                        className={`${
+                          active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
+                        } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
+                      >
+                        {sec}s
+                      </button>
+                    );
+                  })}
+                  <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={hardTimeoutDraft}
+                      onChange={(e) => {
+                        setHardTimeoutDraft(e.target.value);
+                        if (hardTimeoutError) setHardTimeoutError(null);
+                      }}
+                      onBlur={() => void commitHardTimeout(hardTimeoutDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      aria-label="总时长上限秒数"
+                      className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
+                    />
+                  </div>
+                  <span className="text-[10px] font-mono text-ink-subtle">s</span>
+                </div>
               </div>
+              {hardTimeoutError ? (
+                <div
+                  role="alert"
+                  className="mt-1.5 text-right text-[10px] text-status-danger leading-relaxed"
+                >
+                  {hardTimeoutError}
+                </div>
+              ) : null}
             </div>
           </SectionBlock>
 

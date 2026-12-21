@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 export interface ComboboxOption {
   value: string;
@@ -16,6 +17,15 @@ export interface OpticalComboboxProps {
   emptyText?: string;
   onRefresh?: () => void;
   refreshLabel?: string;
+  onCommit?: (next: string) => void;
+}
+
+interface MenuPosition {
+  top: number;
+  left: number;
+  width: number;
+  maxHeight: number;
+  placement: 'top' | 'bottom';
 }
 
 /**
@@ -36,50 +46,112 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
     emptyText = '无匹配项，可直接输入自定义值',
     onRefresh,
     refreshLabel = '刷新列表',
+    onCommit,
   } = props;
 
   const listboxId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const suppressNextFocusOpenRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [filterMode, setFilterMode] = useState(false);
   const [highlightIndex, setHighlightIndex] = useState(-1);
+  const [menuPos, setMenuPos] = useState<MenuPosition | null>(null);
 
   const filtered = useMemo(() => {
     const query = filterMode ? value.trim().toLowerCase() : '';
     if (!query) return options;
-    return options.filter(
-      (opt) =>
-        opt.label.toLowerCase().includes(query) || opt.value.toLowerCase().includes(query),
-    );
+    return options.filter((opt) => {
+      const label = String(opt?.label ?? '').toLowerCase();
+      const optValue = String(opt?.value ?? '').toLowerCase();
+      return label.includes(query) || optValue.includes(query);
+    });
   }, [filterMode, options, value]);
+
+  const updateMenuPosition = useCallback(() => {
+    const anchor = rootRef.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const gap = 6;
+    const margin = 8;
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    const menuHeight = menuRef.current?.offsetHeight ?? 260;
+    const spaceBelow = viewportH - rect.bottom - gap - margin;
+    const spaceAbove = rect.top - gap - margin;
+    const placeAbove = spaceBelow < menuHeight && spaceAbove > spaceBelow;
+    const width = Math.max(0, Math.min(rect.width, viewportW - margin * 2));
+    const left = Math.min(
+      Math.max(margin, rect.left),
+      Math.max(margin, viewportW - margin - width),
+    );
+    const top = placeAbove
+      ? Math.max(margin, rect.top - gap - Math.min(menuHeight, spaceAbove))
+      : Math.max(margin, rect.bottom + gap);
+    const maxHeight = Math.max(120, placeAbove ? spaceAbove : spaceBelow);
+    setMenuPos({ top, left, width, maxHeight, placement: placeAbove ? 'top' : 'bottom' });
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setOpen(false);
-        setFilterMode(false);
-      }
+      const target = event.target as Node;
+      if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+      setFilterMode(false);
     };
     document.addEventListener('mousedown', onPointerDown);
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updateMenuPosition();
+  }, [open, filtered, loading, updateMenuPosition]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleReposition = () => updateMenuPosition();
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleReposition) : null;
+    if (observer) {
+      if (rootRef.current) observer.observe(rootRef.current);
+      if (menuRef.current) observer.observe(menuRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
+      observer?.disconnect();
+    };
+  }, [open, updateMenuPosition]);
 
   useEffect(() => {
     if (!open) {
       setHighlightIndex(-1);
       return;
     }
-    const idx = filtered.findIndex((opt) => opt.value === value);
+    const idx = filtered.findIndex((opt) => String(opt?.value ?? '') === value);
     setHighlightIndex(idx >= 0 ? idx : filtered.length > 0 ? 0 : -1);
   }, [open, filtered, value]);
 
   const handleSelect = (nextValue: string) => {
     onChange(nextValue);
+    onCommit?.(nextValue);
     setOpen(false);
     setFilterMode(false);
-    inputRef.current?.focus();
+    suppressNextFocusOpenRef.current = true;
+    const input = inputRef.current;
+    if (input) {
+      if (document.activeElement !== input) {
+        input.focus();
+      }
+      window.setTimeout(() => {
+        suppressNextFocusOpenRef.current = false;
+      }, 0);
+    }
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
@@ -103,13 +175,19 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
       if (filtered.length > 0) {
         setHighlightIndex((prev) => (prev <= 0 ? filtered.length - 1 : prev - 1));
       }
-    } else if (event.key === 'Enter' && open) {
-      const target = highlightIndex >= 0 ? filtered[highlightIndex] : undefined;
-      if (target) {
+    } else if (event.key === 'Enter') {
+      if (open) {
+        const target = highlightIndex >= 0 ? filtered[highlightIndex] : undefined;
         event.preventDefault();
-        handleSelect(target.value);
+        if (target) {
+          handleSelect(String(target?.value ?? ''));
+        } else {
+          setOpen(false);
+          setFilterMode(false);
+          onCommit?.(value);
+        }
       } else {
-        setOpen(false);
+        onCommit?.(value);
       }
     } else if (event.key === 'Escape' && open) {
       event.preventDefault();
@@ -117,6 +195,21 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
       setOpen(false);
       setFilterMode(false);
     }
+  };
+
+  const handleBlur = (event: React.FocusEvent<HTMLDivElement>) => {
+    const related = event.relatedTarget as Node | null;
+    if (
+      related &&
+      (rootRef.current?.contains(related) || menuRef.current?.contains(related))
+    ) {
+      return;
+    }
+    if (open) {
+      setOpen(false);
+      setFilterMode(false);
+    }
+    onCommit?.(value);
   };
 
   const toggleMenu = () => {
@@ -131,7 +224,11 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
   };
 
   return (
-    <div ref={rootRef} className={`relative min-w-0 flex-1 ${open ? 'z-30' : ''}`}>
+    <div
+      ref={rootRef}
+      onBlur={handleBlur}
+      className={`relative min-w-0 flex-1 ${open ? 'z-30' : ''}`}
+    >
       <div className="optical-prism prism-focus-within rounded-opt-md">
         <div className="flex items-center rounded-opt-md bg-surface-2 focus-within:bg-surface-3 transition-colors duration-150">
           <input
@@ -147,6 +244,10 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
             spellCheck={false}
             autoComplete="off"
             onFocus={() => {
+              if (suppressNextFocusOpenRef.current) {
+                suppressNextFocusOpenRef.current = false;
+                return;
+              }
               setOpen(true);
               setFilterMode(false);
             }}
@@ -187,21 +288,31 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
         </div>
       </div>
 
-      <div
-        id={listboxId}
-        role="listbox"
-        aria-label={`${ariaLabel}候选项`}
-        aria-hidden={!open}
-        style={{
-          boxShadow: 'var(--opt-toast-shadow)',
-          transitionTimingFunction: 'var(--opt-ease)',
-        }}
-        className={`optical-prism prism-hover absolute left-0 right-0 top-[calc(100%+6px)] z-30 rounded-opt-lg bg-surface-2 p-1.5 origin-top transition-all duration-200 ${
-          open
-            ? 'opacity-100 translate-y-0 scale-100 pointer-events-auto visible'
-            : 'opacity-0 -translate-y-1 scale-[0.985] pointer-events-none invisible'
-        }`}
-      >
+      {typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              ref={menuRef}
+              id={listboxId}
+              role="listbox"
+              aria-label={`${ariaLabel}候选项`}
+              aria-hidden={!open}
+              onMouseDown={(event) => event.preventDefault()}
+              style={{
+                position: 'fixed',
+                top: menuPos?.top ?? 0,
+                left: menuPos?.left ?? 0,
+                width: menuPos?.width,
+                boxShadow: 'var(--opt-toast-shadow)',
+                transitionTimingFunction: 'var(--opt-ease)',
+              }}
+              className={`optical-prism prism-hover z-[var(--opt-z-toast)] rounded-opt-lg bg-surface-2 p-1.5 transition-all duration-200 ${
+                menuPos?.placement === 'top' ? 'origin-bottom' : 'origin-top'
+              } ${
+                open
+                  ? 'opacity-100 translate-y-0 scale-100 pointer-events-auto visible'
+                  : 'opacity-0 -translate-y-1 scale-[0.985] pointer-events-none invisible'
+              }`}
+            >
         {onRefresh ? (
           <div className="flex items-center justify-between gap-2 px-2 pb-1.5 mb-1 border-b border-divider">
             <span className="text-[11px] text-ink-subtle optical-tabular">
@@ -220,21 +331,30 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
           </div>
         ) : null}
 
-        <div className="max-h-48 overflow-y-auto optical-thin-scroll space-y-0.5">
+        <div
+          className="max-h-48 overflow-y-auto optical-thin-scroll space-y-0.5"
+          style={{
+            maxHeight: menuPos
+              ? Math.min(192, Math.max(96, menuPos.maxHeight - (onRefresh ? 54 : 28)))
+              : undefined,
+          }}
+        >
           {filtered.length > 0 ? (
             filtered.map((opt, idx) => {
-              const isSelected = opt.value === value;
+              const optValue = String(opt?.value ?? '');
+              const optLabel = String(opt?.label ?? '');
+              const isSelected = optValue === value;
               const isHighlighted = idx === highlightIndex;
               return (
                 <button
-                  key={`${opt.value}__${opt.label}`}
+                  key={`${optValue}__${optLabel}`}
                   type="button"
                   role="option"
                   tabIndex={open ? 0 : -1}
                   aria-selected={isSelected}
                   onMouseDown={(event) => event.preventDefault()}
                   onMouseEnter={() => setHighlightIndex(idx)}
-                  onClick={() => handleSelect(opt.value)}
+                  onClick={() => handleSelect(optValue)}
                   className={`w-full flex items-center justify-between gap-2 rounded-opt-sm px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                     isSelected
                       ? 'bg-accent-bg text-ink-primary font-medium'
@@ -243,8 +363,8 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
                         : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
                   }`}
                 >
-                  <span className={`truncate ${mono ? 'font-mono' : ''}`} title={opt.label}>
-                    {opt.label}
+                  <span className={`truncate ${mono ? 'font-mono' : ''}`} title={optLabel}>
+                    {optLabel}
                   </span>
                   {isSelected ? (
                     <span
@@ -261,7 +381,10 @@ export function OpticalCombobox(props: OpticalComboboxProps) {
             </div>
           )}
         </div>
-      </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

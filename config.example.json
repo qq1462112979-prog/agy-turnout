@@ -2,8 +2,8 @@
   "version": 1,
   "dispatch_mode": "auto",
   "delegation_level": "balanced",
-  "apply_policy": "review",
   "view_mode": "minimal",
+  "apply_policy": "review",
   "default_backend": "auto",
   "routing": {
     "cheap": {

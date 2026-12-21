@@ -1,6 +1,6 @@
 # agy-turnout 产品需求文档（PRD）
 
-> **状态**：v1.4.1 已发布（核心闭环与双后端端到端验证通过；ADR-05 已结案，仅余 `agy` CLI 严格校验待环境具备后补充）
+> **状态**：v1.4.2 已发布（核心闭环与双后端端到端验证通过；ADR-05 已结案，仅余 `agy` CLI 严格校验待环境具备后补充）
 > **目标平台**：Google Antigravity（Desktop App 与 CLI，插件规范 v1，兼容 MCP Apps / SEP-1865）
 > **运行环境**：Python 3.10+ 标准库（运行时零第三方依赖）
 > **首期聚焦后端**：`opencode`（OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）
@@ -68,13 +68,13 @@
 | **FR-06** | 派活模式切换 | 支持零 Token 切换 `auto`/`manual` 与 4 档委派意愿；持久化位置锁定为 `${PLUGIN_DATA}/config.json`（不动态改写插件内静态规则文件）。 | P0 |
 | **FR-07** | 零 Token 监控面板 | Desktop App 中提供单文件 HTML 交互面板（`ui://agy-turnout/panel.html`，MIME 须为 `text/html;profile=mcp-app`）；CLI 环境自动降级为纯文本 + `turnoutctl watch <job_id>` 提示。 | P0 |
 | **FR-08** | App 专属工具 | 10 个 `turnout_ui_*` 控制与配置工具设为 `_meta.ui.visibility: ["app"]`，不进入主控模型工具定义列表。 | P0 |
-| **FR-09** | 独立控制 CLI | 提供 `bin/turnoutctl`（及 Windows 包装脚本），与 MCP App 共享同一核心模块，覆盖 `list`/`watch`/`diff`/`apply`/`undo`/`stop`/`discard`/`mode`/`view`/`doctor`。 | P0 |
+| **FR-09** | 独立控制 CLI | 提供 `bin/turnoutctl`（及 Windows 包装脚本），与 MCP App 共享同一核心模块，覆盖 `list`/`status`/`await`/`watch`/`diff`/`stop`/`apply`/`undo`/`discard`/`mode`/`apply-policy`/`view`/`models`/`config`（`show`/`set-model`/`enable`/`set-mode`/`set-routing`/`set-timeouts`/`set-secret`/`clear-secret`）/`cleanup`/`doctor`。 | P0 |
 | **FR-10** | 快照与无损撤回 | `apply` 执行前置冲突检查、原始字节级 SHA-256 快照与回滚保护，不篡改 Git 历史与 `git stash`。 | P0 |
 | **FR-11** | 小改动兼容模式 | 文档与技能指引中保留可选说明：极小单文件修改可由主控直接用原生编辑工具落盘，以保留宿主原生轮次撤回。 | P1 |
 | **FR-12** | 清理与自检 | 按保留天数清理过期日志与已完成记录（保留未清理 Worktree 与有效快照）；提供 `turnoutctl doctor`。 | P1 |
 | **FR-13** | 后门自动合入、多后端分流与会话闭环（v1.1） | 支持可选 `apply_policy="auto_apply"`（先拍快照再合入，冲突降级审阅）、按 `routing.{cheap,strong,ro}` 多后端分流、成本感知与技术总监读码外包策略、`AGY_TURNOUT_DEPTH` 递归守卫以及 `session_id` 显式透出与跨后端/未合入工作树保护。 | P1 |
 | **FR-14** | 统一任务路由表与双时钟活动看门狗（v1.2） | 将设置解耦为「连接层（启停/选项/密钥/单一兜底模型）」与「任务路由表（`cheap`/`strong`/`ro` 原子绑定 `(backend, model)`，`ro` 默认 `follow_cheap`，目标不可用时自动降级并附带 `warning`）」；新增双时钟活动看门狗（`idle_timeout_sec=90s` 静音防卡死 + `default_timeout_sec=300s` 总时长上限 + 实时步数遥测）及超时/停止工作树改动的人工审阅抢救（严禁自动合入）。 | P1 |
-| **FR-15** | 对话/项目作用域隔离、无头交接提效与并发派发（v1.3） | 任务落盘 `conversation_id` 与 `repo_root`（支持 MCP `_meta.conversationId` 透传、续接自动继承与面板「当前对话 / 当前项目 / 全部」切换及联动统计）；新会话默认注入 ~80-token 无头工人前置声明（可配置防 `AGENTS.md` 误伤子代理）；DSH 暴露 `danger-full-access` 选项解决 Windows Worktree `Win32 Error 5` ACL 限制；MCP 服务端升级为线程池并发派发长耗时 `turnout_run`/`turnout_ui_models`（保持配置写入线性有序）。 | P1 |
+| **FR-15** | 对话/项目作用域隔离、无头交接提效与并发派发（v1.3） | 任务落盘 `conversation_id` 与 `repo_root`（支持 MCP `_meta.conversationId` 透传、续接自动继承与面板「当前对话 / 当前项目 / 全部」切换及联动统计）；新会话默认注入 ~80-token 无头工人前置声明（可配置防 `AGENTS.md` 误伤子代理）；DSH 暴露 `danger-full-access` 选项解决 Windows Worktree `Win32 Error 5` ACL 限制；MCP 服务端升级为线程池（`max_workers=16`）并发派发长耗时 `turnout_run`、`turnout_ui_models` 及 `wait_sec>0` 的 `turnout_status`（其余工具在主循环线性执行，配置/任务/快照写入受跨进程文件锁保护）。 | P1 |
 | **FR-16** | 调用架构升级：零轮询唤醒、Hooks 硬门禁、隐式 Worktree 基底与结构化 Brief（v1.4） | 新增 `turnoutctl await` 配合原生 `run_command` 后台自动唤醒主控（及 `wait_sec` 上限提至 300s、批量 `turnout_status`）；新增插件根 `hooks.json` + `server/hook_runner.py` 实现 `PreInvocation` 动态状态去重注入与 `PreToolUse` 手动模式弹窗门禁 / `conversation_id` 自动补全；默认 `worktree_base="workspace"` 通过临时 `GIT_INDEX_FILE` 生成隐式基底提交（零 LLM 依赖、零分支/Stash 污染）使多波次自动继承未提交改动并保留原始字节 SHA-256 冲突校验与无损回滚；`turnout_run` 新增可选 `task_type`/`files`/`context`/`verify` 由服务端自动装配 Surgical Brief，并固化与主控/原生 `research` 正交无冲突的优先级规则。 | P1 |
 | **FR-17** | 扩展后端与并发编排 | `codex`/`claude`/`acpx`/`custom` 扩展适配器，以及并排 Diff 对比。 | P2 |
 
@@ -132,6 +132,13 @@ agy-turnout/
 ├── AGENTS.md
 └── README.md
 ```
+
+### 5.1 接入新的 Agent 适配器（3 步）
+1. 在 `server/adapters/<agent>.py` 继承 `BackendAdapter`，声明 `adapter_type`/`secret_keys`/`option_specs`，并实现 `build_command()`、`list_models()`、`parse_output()`（流事件/相位可选实现 `inspect_stream_line()` 与 `parse_log_events()`）。
+2. 在 `server/adapters/__init__.py` 调用 `register_adapter(YourAdapter())` 完成注册。
+3. 在 `tests/test_adapters.py` 添加命令构造、`ro` 防写、模型列表与输出解析单元测试。
+
+> 无需且禁止为接入单个外部 CLI 修改核心服务或前端代码；完整骨架代码与安全清单见 `docs/API_SPEC.md` 第 9 节。
 
 ---
 

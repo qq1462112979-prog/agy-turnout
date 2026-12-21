@@ -29,12 +29,13 @@ export function getStatusMeta(status: string): StatusMeta {
 }
 
 export function formatDuration(ms?: number | null): string {
-  if (ms === null || ms === undefined || Number.isNaN(ms)) return '—';
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
   if (ms < 1000) return `${Math.round(ms)}ms`;
-  const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  const min = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
+  // Round total seconds first so 119.96s becomes "2m 0s" instead of "1m 60s".
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${(ms / 1000).toFixed(1)}s`;
+  const min = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
   return `${min}m ${rem}s`;
 }
 

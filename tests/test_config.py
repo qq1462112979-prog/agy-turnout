@@ -396,6 +396,19 @@ class TestConfig(unittest.TestCase):
             self.assertIsNotNone(reason2)
             self.assertIn("拒绝执行无法安全解包的 Windows 脚本包装器", reason2)
 
+    def test_version_matches_plugin_json(self) -> None:
+        import server
+
+        repo_root = Path(__file__).resolve().parent.parent
+        plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(server.__version__, plugin["version"])
+
+    def test_config_example_top_level_keys_match_default_config(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        example = json.loads((repo_root / "config.example.json").read_text(encoding="utf-8"))
+        self.assertIsInstance(example, dict)
+        self.assertEqual(set(example.keys()), set(config.DEFAULT_CONFIG.keys()))
+
     def test_validate_cli_token_blocks_injection_payloads(self) -> None:
         from server.adapters.base import normalize_exe_prefix, validate_cli_token
 

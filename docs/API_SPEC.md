@@ -1,7 +1,7 @@
 # agy-turnout 契约规范（MCP / App UI / CLI / Config / Snapshot）
 
 > 本文件是跨模块联调与协议实现的唯一事实来源（SSOT）。任何工具名、参数、返回结构、字段名或错误码变更必须同步更新本文件。
-> **状态**：v1.4.1 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / App UI / CLI / 双后端契约均已实测验证）。
+> **状态**：v1.4.2 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / App UI / CLI / 双后端契约均已完成实测验证，并加固跨进程文件锁与错误码契约）。
 
 ---
 
@@ -27,7 +27,7 @@
 {
   "name": "agy-turnout",
   "displayName": "agy-turnout",
-  "version": "1.0.0",
+  "version": "1.4.2",
   "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback."
 }
 ```
@@ -120,8 +120,8 @@
 
 ### 3.3 `turnout_status`
 查询单个或批量任务最新状态与截断摘要，可选阻塞等待。
-- **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空且未传 `job_ids` 时返回面板总览状态）、`job_ids`（可选，string[] 批量查询）、`wait_sec`（可选，`0..300`，默认 `0`；`>0` 时在 MCP 线程池中非阻塞等待任务完成）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `1500`，上限 `4000`）。
-- **并发派发与生命周期 Hook（v1.3–v1.4）**：MCP stdio 循环使用 `ThreadPoolExecutor(max_workers=8)` + `_STDOUT_LOCK` 并发执行长耗时工具（`turnout_run`、`turnout_ui_models` 及 `wait_sec>0` 的 `turnout_status`），同时在读取主线程线性执行本地状态与配置写入工具。插件根目录 `hooks.json`（由 `server/hook_runner.py` 驱动）提供 `PreInvocation` 变更去重态注入（替代每轮手动 `turnout_list`）与 `PreToolUse` `dispatch=manual` 人工确认门禁及 `conversation_id` 自动补全。
+- **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空且未传 `job_ids` 时返回面板总览状态）、`job_ids`（可选，string[] 批量查询）、`wait_sec`（可选，`0..300`，默认 `0`；`>0` 时该请求被提交至 MCP 线程池执行 `await_jobs` 阻塞等待，不阻塞 stdio 读循环）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `1500`，上限 `4000`）。
+- **并发派发与生命周期 Hook（v1.3–v1.4）**：MCP stdio 读循环在收到带 `id` 的 `tools/call` 时，仅将 `_ASYNC_TOOL_NAMES`（`turnout_run`、`turnout_ui_models`）以及 `wait_sec>0` 的 `turnout_status` 提交至 `ThreadPoolExecutor(max_workers=16, thread_name_prefix="turnout-mcp")` 并发执行，响应写出统一经 `_STDOUT_LOCK` 串行化；其余工具（含 `wait_sec<=0` 的 `turnout_status`、面板状态/配置写入工具、`initialize`/`tools/list` 等）仍在 stdin 读线程线性执行。插件根目录 `hooks.json`（由 `server/hook_runner.py` 驱动）提供 `PreInvocation` 变更去重态注入（替代每轮手动 `turnout_list`）与 `PreToolUse` `dispatch=manual` 人工确认门禁及 `conversation_id` 自动补全。
 - **输出**：字段分层与 `turnout_run` 一致（批量查询时 `structuredContent` 返回 `{jobs, all_done, any_done, timed_out}`）。
 
 ---
@@ -150,10 +150,10 @@
 与 App 专属工具共享 `server/` 核心模块，全程零大模型调用：
 
 ```bash
-turnoutctl list [-c <conv_id>]           # 列出最近任务与状态（支持按 conversation_id 过滤，显示 conv=# 短标识）
-turnoutctl await <job_id...> [--any] [--timeout <sec>] [--json] # 零 Token 阻塞等待任务完成并输出汇总（默认对齐 max(job.timeout_sec)+15s，含失联孤儿进程自愈，配合 run_command 后台自动唤醒主控，超时退出码 124）
+turnoutctl list [-c <conv_id>] [--limit <n>] [--json]  # 列出最近任务与状态（支持按 conversation_id 过滤，显示 conv=# 短标识）
+turnoutctl await <job_id...> [--any] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待任务完成并输出汇总（默认对齐 max(job.timeout_sec)+15s，含失联孤儿进程自愈，配合 run_command 后台自动唤醒主控，超时退出码 124）
 turnoutctl watch <job_id>                # 实时跟踪任务日志（Ctrl+C 不杀后台任务）
-turnoutctl diff <job_id>                 # 查看隔离副本相对主项目的完整改动差异
+turnoutctl diff <job_id> [--json]        # 查看隔离副本相对主项目的完整改动差异
 turnoutctl stop <job_id>                 # 立即终止运行中的任务进程组
 turnoutctl apply <job_id> [--force]      # 前置冲突检查 + 拍快照 + 合入主工作区
 turnoutctl undo <job_id> [--force]       # 基于快照无损撤回（校验人工改动冲突）
@@ -174,6 +174,10 @@ turnoutctl config clear-secret <KEY>     # 清空本地指定密钥
 turnoutctl cleanup                       # 清理过期日志与快照（保护活跃 Worktree）
 turnoutctl doctor                        # 环境自检（Python、Git、配置、双后端探测、Token 预算）
 ```
+
+- **`turnoutctl await` 退出码**：`0` 无等待超时且全部任务到达终态均为 `completed`/`applied`（或 `--any`/未全部终结时提前返回且未超时）；`1` 全部任务到达终态且任一为 `failed`/`timed_out`/`stopped`/`discarded`/`reverted` 等非成功终态；`124` 等待超时（仍有任务未结束）。
+- **`turnoutctl watch` 退出码**：`0` 任务以 `completed`/`applied` 结束，或用户 `Ctrl+C` 主动退出跟踪（不影响后台任务）；`1` 任务以 `failed`/`timed_out`/`stopped` 等其他终态结束。
+- **通用错误退出码**：`INVALID_ARGUMENT`、`LOCK_TIMEOUT` 等 `TurnoutError` 以 JSON 输出到 stderr 并返回 `1`；argparse 参数错误返回 `2`。
 
 ---
 
@@ -238,11 +242,12 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
 
 ### 可插拔适配器架构（开源扩展契约）
 - 核心服务（`config.py` / `jobs.py` / `turnout_mcp.py` / `ctl.py`）与 Optical Lens 设置抽屉完全面向 `server/adapters/` 注册表解耦：
-  - 新增外部 Agent（如 Codex、Claude Code、Aider）仅需在 `server/adapters/<agent>.py` 继承 `BackendAdapter`，声明 `adapter_type`、`secret_keys`（自动接入本地密钥保险箱）、`option_specs`（自动驱动设置页表单控件）、`build_command()`、`list_models()`、`parse_output()`，并在 `server/adapters/__init__.py` 调用 `register_adapter(...)` 即可，**无需改动核心服务或前端代码**。
+  - 新增外部 Agent（如 Codex、Claude Code、Aider）仅需在 `server/adapters/<agent>.py` 继承 `BackendAdapter`，声明 `adapter_type`、`secret_keys`（自动接入本地密钥保险箱）、`option_specs`（自动驱动设置页表单控件）、`build_command()`、`list_models()`、`parse_output()`，并在 `server/adapters/__init__.py` 调用 `register_adapter(...)`、在 `tests/test_adapters.py` 补充单测即可，**无需改动核心服务或前端代码**（详见第 9.1 节三步接入）。
+- **可执行文件解析（`resolve_executable_argv`）**：`server/config.py` 的 `resolve_executable_argv()` 统一解析外部 CLI 命令；Windows 下自动安全解包 npm `.cmd`/`.bat` 包装器为原生 `.exe`，或解析 `node` shim 为 `[node.exe, entry.js]` 原生 argv（拒绝无法安全解包的脚本包装器），确保适配器始终以 `shell=False` 直接拉起原生进程。
 
 ### 内置双后端适配器协议说明
 - **`opencode`（已实测 `v2.6.6 run --help`）**：
-  - Windows 下自动将 npm `.cmd` shim 解包为原生 `opencode.exe` 后以 `shell=False` 调用。
+  - Windows 下经 `server/config.py` 的 `resolve_executable_argv()` 自动将 npm `.cmd` shim 解包为原生 `opencode.exe`（或 `node.exe + entry.js`）后以 `shell=False` 调用。
   - 参数固定使用：`run --format json --archived`，按配置附带 `--standalone`、`--model <id>`、`--agent <name>`、`--thinking`、`--session <id>`；**仅 `mode="rw"` 时附加 `--auto`**；`mode="ro"` 下禁止在 `extra_args` 中传入 `--auto` / `--yes` / `-y` / `--yolo` / `--dangerously-skip-permissions`。
   - 自动从 NDJSON 输出流解析纯文本 `summary`、`session_id` 及 `usage`（input/output/reasoning/cache/cost）。
   - 注：当前本机 `opencode models` 仅返回 `opencode/*` 免费模型，接入 OpenCode Go 付费模型前需先在本地完成 CLI 登录并配置 `models.cheap` / `models.strong`。
@@ -252,7 +257,8 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
   - **动态模型切换（已通过 `--dump-config` 实测验证）**：当配置了 `models.cheap` / `models.strong`（如 `deepseek-flash`、`deepseek-v4-pro` 或 `<provider>/<model>`）时，适配器自动在 `${PLUGIN_DATA}/patches/<job_id>.yml` 生成无 BOM UTF-8 Cordis patchList（覆盖 `id: agent-default-model` 的 `provider`/`model`）并通过 `--patch` 注入，任务结束后自动清理。
   - **JSON 流解析（已对照 `@deepseek-ai/dsh-headless` 源码验证）**：从 `--json` 流解析 `session`/`final` 的 `sessionId`、`text`/`final` 摘要，以及 `step_end` 驼峰字段 `usage.{inputTokens,outputTokens,reasoningTokens,cacheReadTokens,cacheWriteTokens}`。
   - `headless` profile 禁用 GUI 登录态，密钥通过 `${PLUGIN_DATA}/.env`（或系统环境变量）中的 `DEEPSEEK_API_KEY` 在拉起子进程时按需注入。
-- **安全边界提示**：所有适配器严格采用 `subprocess.Popen(argv, shell=False)`。对于 `mode="ro"`，在目标为 Git 仓库时会额外记录前后 `git status` 并在出现新未提交改动时返回 `warning`。
+- **安全边界提示**：所有适配器严格采用 `subprocess.Popen(argv, shell=False)`，命令解析统一经 `resolve_executable_argv()` 完成（见上）。对于 `mode="ro"`，在目标为 Git 仓库时会额外记录前后 `git status` 并在出现新未提交改动时返回 `warning`。
+- **跨进程文件锁（`server/file_lock.py`）**：`config.json`、密钥保险箱、任务状态、快照清单/回滚及 Hook 状态文件写入统一通过 `require_file_lock()` / `interprocess_file_lock()` 串行化，组合进程内 per-path `threading.RLock`（含同线程可重入计数）与 OS 级 `msvcrt.locking`（Windows）/ `fcntl.flock`（POSIX）；获取超时抛出 `LOCK_TIMEOUT`。跨进程共享读取使用 `read_text_with_retry()` / `read_json_with_retry()` 容忍 Windows 瞬时共享冲突。
 
 ---
 
@@ -279,7 +285,7 @@ running --(stop)--> stopped --(discard)--> discarded
 - **冲突保护**：
   - `apply` 前：主工作区目标文件相对 Worktree 基准 commit 已存在未提交修改 -> 默认返回 `APPLY_CONFLICT`（除非 `--force`）。
   - `undo` 前：主工作区目标文件当前原始字节 SHA-256 不等于 `post_sha256`（或 `created` 文件被后续修改）-> 默认返回 `UNDO_CONFLICT`（除非 `--force`）。
-- **原子性**：`manifest.json` 使用临时文件 + `os.replace` 写入；`apply` 中途异常尝试按已落盘备份回滚；`undo` 删除 `created` 文件后递归清理变空的父目录（严格限定在 `repo_root` 内，永不删除仓库根或非空目录）。
+- **原子性**：`manifest.json` 使用临时文件 + `os.replace` 写入；`apply`/`undo` 通过 `server/file_lock.py` 的仓库级锁（`repo_lock_path` / 任务锁）跨进程串行化；`apply` 中途异常尝试按已落盘备份回滚，若回滚未完全成功则抛出 `APPLY_ROLLBACK_FAILED` 并保留临时快照目录供人工抢救；`undo` 校验备份 `pre_sha256` 不符时抛出 `SNAPSHOT_CORRUPT`，删除 `created` 文件后递归清理变空的父目录（严格限定在 `repo_root` 内，永不删除仓库根或非空目录）。
 - **待细化边界**：超出 `max_snapshot_file_bytes` 的大文件或二进制文件拒绝自动快照并告警；`.gitignore` 忽略文件如何提示；多任务先后 `apply` 同一文件时的回滚顺序提示。
 
 ---
@@ -290,10 +296,10 @@ running --(stop)--> stopped --(discard)--> discarded
 | :--- | :--- |
 | `CONFIG_MISSING` | `${PLUGIN_DATA}/config.json` 尚未初始化（缺省时自动回落默认配置）。 |
 | `CONFIG_INVALID` | `config.json` 存在但无法解析、顶层非对象或结构非法。 |
-| `INVALID_ARGUMENT` | 工具/CLI 参数非法（如未知工具、不支持的模式/路由/限额取值、非法 `task_type` 等）。 |
+| `INVALID_ARGUMENT` | 工具/CLI 参数非法（如未知工具、缺必填参数、类型错误、越界数值、不支持的模式/路由/限额/`task_type`/`secret_action`、非法路径/`session_id`/凭据键名等）。 |
 | `INTERNAL_ERROR` | 服务端未捕获内部异常或 App UI 资源缺失。 |
 | `NO_BACKEND_AVAILABLE` | 无已启用且本机可用的后端 CLI。 |
-| `INVALID_CWD` | `cwd` 非绝对路径、不存在或不是目录。 |
+| `INVALID_CWD` | `cwd` 为空、非绝对路径、不存在或不是目录。 |
 | `WORKTREE_ERROR` | 目标非 Git 仓库、无初始提交或 Worktree 创建失败。 |
 | `JOB_NOT_FOUND` | 指定的 `job_id` 不存在。 |
 | `INVALID_STATE` | 当前任务状态不允许执行该操作（如对 `ro` 任务执行 `apply`）。 |
@@ -301,7 +307,10 @@ running --(stop)--> stopped --(discard)--> discarded
 | `APPLY_CONFLICT` | 合入目标文件在主工作区存在未提交冲突改动。 |
 | `UNDO_CONFLICT` | 合入后文件已被人工修改，默认阻止覆盖式撤回。 |
 | `SNAPSHOT_MISSING` | 快照元数据缺失或已过期被清理。 |
+| `SNAPSHOT_CORRUPT` | 撤回时快照备份文件原始字节 SHA-256 与 manifest 记录的 `pre_sha256` 不一致，中止撤回。 |
 | `SNAPSHOT_LIMIT_EXCEEDED` | 改动文件超出快照单文件大小保护上限。 |
+| `APPLY_ROLLBACK_FAILED` | `apply` 合入中途失败且自动回滚未完全成功；保留临时快照目录（`tmp_snap_dir`）与 `rollback_errors` 供人工抢救。 |
+| `LOCK_TIMEOUT` | 等待跨进程文件锁（配置/密钥/任务/快照/Hook 状态）超时，`server/file_lock.py` 抛出并附 `lock_path`/`resource`/`timeout_sec`。 |
 | `ADAPTER_ERROR` | 适配器参数构造失败或外部 CLI 不兼容。 |
 | `RECURSION_LIMIT` | 检测到 `AGY_TURNOUT_DEPTH` 达到 `limits.max_recursion_depth` 上限，拦截嵌套递归委派。 |
 | `TIMEOUT` | 任务超过 `timeout_sec` 被强杀回收。 |

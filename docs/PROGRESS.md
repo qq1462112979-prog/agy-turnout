@@ -4,12 +4,11 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：v1.4.2 全仓审查 Wave A（基线 `6157e9f`）与 Wave B 均已修复通过（197/197 单测全过）：① 新建统一跨进程锁与抗共享冲突读底座 `server/file_lock.py`（线程重入 `RLock` + Windows `msvcrt`/POSIX `flock` + `read_text_with_retry`/`read_json_with_retry`），根治 Windows 跨进程读 `job_*.json` 瞬时 `PermissionError`；② `snapshot.py` 升级跨进程仓锁、`apply` 写前登记与回滚失败保留 `tmp_snap_dir`、`undo` 备份 `pre_sha256` 校验与暂存回滚、禁止 `wt_file` 缺失降级删除与缺失 `base_commit` 静默放行；③ `jobs.py` 全面接入任务锁/仓锁/读重试、外部 `stop_requested` 保留变更供抢救、POSIX `SIGTERM->SIGKILL` 校验 `pid>0`、收尾心跳续期与回收 `ORPHANED_JOB` 清空旧 `error`、时钟回拨宽限保护与消除 `start_job` 僵尸 `running`/临时文件泄漏；④ `secret_vault.py` 跨进程锁、空 vault 禁止回退 legacy `.env`、`.env` 写入失败回滚与带时间戳 `0600` 损坏备份；⑤ `config.py` 跨进程锁与字段/路径严格校验，`ctl.py` `await`/`watch` 失败终态返回退出码 `1` 并修正 `--idle` 校验。
+- **当前阶段**：v1.4.2 全仓审查 3 波次（Wave A `6157e9f`、Wave B `1f49969`、Wave C）已全部修复通过（**199/199 单测 + `ui/panel.html` 953.0 KB 构建全过**，前端 `opencode|dsh` 零残留）：Wave C 完成前端 `api.ts` 24 并发信号量/30s 超时/禁 iframe 静默 Mock 与 `structuredContent` 强校验、`App.tsx` 日志/状态单调序号竞态修复与会话作用域同步、`SettingsDrawer` 彻底清除硬编码后端 Schema 并实现密钥草稿清理/路由草稿提交/超时回滚与焦点管理、`OpticalCombobox` Portal 防裁剪、`LogDiffViewer`/`diff.ts`/`format.ts` 窗口化与边界加固、`JobListPanel`/`ConflictDialog`/`InlineJobCard` 无障碍与文案统一，以及 `server/__init__.py`（`1.4.2`）、`bin/turnoutctl.cmd`、CI 3.10+3.12 矩阵与全套白名单文档校准。
 - **下一步动作**：
-  1. 提交 Wave B 基线并推进 **Wave C**（前端 `api.ts` 24 并发限流/超时/禁 iframe Mock、`App.tsx` 日志竞态、`SettingsDrawer` 清除硬编码后端与密钥草稿清理、键盘无障碍并重编 `ui/panel.html`；同步 `server/__init__.py`/`docs/API_SPEC.md`/`docs/PRD.md`/`README.md`/`rules/AGENTS.md` 与 CI）。
-  2. Wave C 验证并提交后，按需同步部署插件并发布 v1.4.2 Release。
+  1. 审阅并提交 Wave C 改动，同步部署至 `%USERPROFILE%\.gemini\config\plugins\agy-turnout` 并按需推送/发布 v1.4.2 Release。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：确认是否提交 Wave B 基线并直接推进 Wave C。
+- **待用户决策**：确认是否提交 Wave C 基线、同步本地插件目录或推送/打标 v1.4.2 Release。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -29,7 +28,8 @@
 - [x] v1.4.1 全仓审查与安全稳定性硬化：相位感知看门狗与 `dsh` 步数统计、`stdin` 管道防死锁、`_monitor`/孤儿自愈 CAS 与 15s 宽限期、`WaitForSingleObject` 判活、`discard_job` 禁删 `applied`、`hooks` `/compact` 重注与 fail-closed、`secret_vault` 解循环导入与防损坏覆写、`adapters` `ro` 硬约束、`snapshot` 仓锁/预检/Windows CRLF `git hash-object` 假冲突根治、MCP/CLI 校验与面板/文档全量校准（109/109 单测 + 921.8 KB 面板全过）
 - [x] PoC-5（跨 Worktree `session_id` 续跑实测）：实测确认 `opencode` 与 `dsh` 均强绑定会话 `cwd`——**跨 Worktree 续跑 100% 报错失败**（`opencode`: `Location not found: ...\wt1`；`dsh`: `session ... was recorded in ...\wt1, not ...\wt2`），而**同目录 `ro → ro` 续跑双后端均 100% 通过**且未命中输入大降（`opencode` `4173→456` **-89.1%**，`dsh` `826→364` **-55.9%**），已固化为 `SKILL.md` 严禁跨 Worktree 传 `session_id` 铁律
 - [x] v1.4.2 硬门禁、适配层解耦、可观测性与竞态根治：`PreToolUse` 原生门禁实盘 PoC 验证通过、流事件/日志时间线全下沉适配层、实时计时器/TPS/完整提示词/结构化执行过程、跨进程 `ORPHANED_JOB` 120s 宽限+终态回收、清除核心层 `default="opencode"`、L1/L2/L3 异常分级与甜点粒度、`AGENTS.md` 瘦身（139/139 单测 + `ui/panel.html` 935.4 KB 全过）
-- [x] 自动化测试矩阵（`tests/` 共 139 个测试全部通过，覆盖原生工具 `PreToolUse` 门禁、`ORPHANED_JOB` 存活监控宽限与终态回收、动态默认后端模型探测、`StreamSignal` 活动信号与 `parse_log_events` 时间线解析、完整提示词轻重分离与边界截断、结算 TPS、失败回报提示、相位感知看门狗、Hook `/compact`/否定句/fail-closed、Worktree/快照事务与 CRLF/大文件/symlink 保护、适配器 `ro` 硬防写、密钥库黑名单与防覆写、MCP/CLI 参数校验、对话隔离、路由与 Token 预算）
+- [x] v1.4.2 全仓深度审查 3 波次收口（Wave A `6157e9f` 安全边界 + Wave B `1f49969` 跨进程锁与快照事务 + Wave C 前端健壮性/彻底解耦/CI 3.10+3.12 与全套文档校准；199/199 单测 + `ui/panel.html` 953.0 KB 全过）
+- [x] 自动化测试矩阵（`tests/` 共 199 个测试全部通过，覆盖跨进程文件锁与抗共享冲突读、Windows Node `.cmd` shim 解包与注入防护、原生工具 `PreToolUse` 门禁、`ORPHANED_JOB` 存活监控宽限与终态回收、动态默认后端模型探测、`StreamSignal` 与 `parse_log_events`、完整提示词与 TPS、相位感知看门狗、Hook 锁与单端读门禁、Worktree/快照事务回滚与 `pre_sha256` 校验、适配器 `ro` 硬防写、密钥库黑名单与防覆写、MCP/CLI 畸形请求与布尔校验、版本/配置示例一致性与 Token 预算）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -46,10 +46,9 @@
 | 回包分层与快照 | 全量 JSON 塞 `content` 膨胀 Token；CRLF 影响哈希 | `content` 仅回精简摘要；快照 SHA-256 严格基于工作区原始字节 |
 | Windows 插件目录联接 | Antigravity 插件扫描器跳过 Junction / ReparsePoint，导致插件不出现 | 必须以**真实目录拷贝**部署至 `%USERPROFILE%\.gemini\config\plugins\agy-turnout`（已实测 `GetAllPlugins` 识别 `agy-turnout_turnout`） |
 | 零终端交互偏好 | 用户明确不希望在终端敲命令做配置或查看状态 | 全部模型切换、模式选择、API Key 填写、应用/撤销最终必须收口至图形面板；CLI 仅作开发排错备选 |
-| `turnout_run` 防超时铁律 | 粗粒度单任务（兼改 CSS/HTML/JS + 自己翻后端源码）会触发 90s/8k 思考 Token 死循环 | 委派按「单文件小粒度（150~300 行）」拆分，并在提示词内直接内联类型/接口/SSOT 规范（模型无关）；`tier="cheap"` vs `tier="strong"` 严格按用户 Settings 配置路由，严禁硬编码或猜测模型能力 |
+| `turnout_run` 防超时铁律 | 粗粒度单任务（兼改 CSS/HTML/JS + 自己翻后端源码）会触发 90s/8k 思考 Token 死循环 | 委派按甜点粒度（`5–12 步 / 1–3 文件 / 80–250 行`）拆分，并在提示词内直接内联类型/接口/SSOT 规范（模型无关）；`tier="cheap"` vs `tier="strong"` 严格按用户 Settings 配置路由，严禁硬编码或猜测模型能力 |
 | Optical Lens SSOT 规则 | 弹层/抽屉与 Tab 若误用 `.open` 或漏按钮 padding 会失效或样式错位 | 严格原样复用 `ui-src/src/optical/` 零自写 CSS；弹层一律用 `data-open="true"` + `.optical-dialog-surface` + `setOverlayOpen`；小按钮禁止叠 `.optical-prism` |
 | DSH `--patch` 编码与顺序 | PowerShell 带 BOM YAML 报错；且 `--patch` 放在 `--json` 之后会被转发给 `headless` 应用并报 `unknown option '--patch'` | 由 Python 无 BOM UTF-8 生成 YAML，且 `--profile <name> --patch <file>` 必须严格置于 `--json` / `--permission-mode` 等应用参数之前 |
-
 | 前端操作按钮判定 | 旧版 `format.ts` 检查不存在的 `use_worktree`/`snapshot_id`，导致真实后端任务的「应用/撤回/丢弃」按钮全部隐藏 | 后端 `list_jobs()` 统一输出 `can_apply`/`can_undo`/`can_discard` SSOT 布尔位，前端优先读取并兼容 `worktree_path` / `status === 'applied'` |
 | 根视口滚动条抖动 | 展开折叠卡片跨越 `100vh` 时原生滚动条突然出现，挤压页面横向宽度 | 在 Optical Lens SSOT `optical-tokens.css` 的 `html` 节点声明 `scrollbar-gutter: stable;`（不同时加于 `body`），局部定高容器统一用 `OpticalScrollArea` 悬浮滚动条 |
 | 后台任务实时可见 | 侧栏空闲打开时停用轮询会导致新委派的运行中任务无法自动显现 | 采用页面可见性感知的零 Token 后台轮询（运行中 1.8s / 空闲可见 4.0s / 隐藏暂停），新运行任务自动置顶聚焦 |
@@ -71,13 +70,11 @@
 | 跨 Worktree `session_id` 路径强绑定 | `opencode`（`Location not found`）与 `dsh`（`recorded in wt1, not wt2`）均将会话硬绑定至创建时的 `cwd`；跨 Worktree 或 `ro → rw` 传 `session_id` 在 1.5–1.9s 内直接报错 | `session_id` 仅允许同后端、同 `cwd`（如连续 `ro → ro` 追问且 `steps <= 12`）复用，严禁跨 `ro → rw` 或跨 Worktree 传递 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
-- `2026-12-21`：完成全仓审查 Wave B 跨进程锁与事务一致性硬化（197/197 单测全过）：新建 `server/file_lock.py` 统一接入 `snapshot`/`jobs`/`secret_vault`/`config`，加固 `apply`/`undo` 回滚事务与备份 `pre_sha256` 校验，收敛 `jobs` 外部 `stop`/孤儿回收/僵尸态与时钟回拨保护，修复空 vault 密钥复活及 `ctl await` 非零失败退出码。
+- `2026-12-21`：完成全仓审查 Wave C 前端健壮性/解耦与发版校准（199/199 单测 + `ui/panel.html` 953.0 KB 全过）：`api.ts` 24 并发限流/30s 超时/禁 iframe 静默 Mock、`App.tsx` 轮询/日志单调序号防竞态、`SettingsDrawer` 彻底去除后端硬编码与密钥草稿清理/草稿提交/超时回滚、`OpticalCombobox` Portal 防裁剪、`LogDiffViewer`/`diff.ts`/`format.ts` 与键盘无障碍全面加固；同步 `server/__init__.py`、`bin/turnoutctl.cmd`、CI 3.10+3.12 矩阵及白名单文档。
+- `2026-12-21`：完成全仓审查 Wave B 跨进程锁与事务一致性硬化（基线 `1f49969`，197/197 单测全过）：新建 `server/file_lock.py` 统一接入 `snapshot`/`jobs`/`secret_vault`/`config`，加固 `apply`/`undo` 回滚事务与备份 `pre_sha256` 校验，收敛 `jobs` 外部 `stop`/孤儿回收/僵尸态与时钟回拨保护，修复空 vault 密钥复活及 `ctl await` 非零失败退出码。
 - `2026-12-21`：完成全仓审查 Wave A 安全与核心边界修复（基线 `6157e9f`，166/166 单测全过）：根治 Windows Node `.cmd` shim（`dsh.cmd`）命令注入 P0，加固 `opencode` `ro`/Worktree 删除路径/`secret_vault` 环境变量黑名单/`hook_runner` 单端读与锁合并/`turnout_mcp` 畸形请求与 `force` 布尔解析，并修复 `dsh` `turn_end` 计步与看门狗相位/文案缺陷。
 - `2026-12-21`：完成 v1.4.2 稳定化与降本收口（139/139 单测全过）：实盘验证 `PreToolUse` 原生硬门禁（超行与并发文件锁均实时 `deny`）；提交基线 `b735c4f`；根治 `auto_apply > 15s` 误判 `ORPHANED_JOB` 竞态（120s 存活监控宽限 + 终态回收）；清除核心层 `default="opencode"` 兜底；落地 L1/L2/L3 异常分级与 5–12 步甜点规范，瘦身 `AGENTS.md` 约 46%。
-- `2026-12-21`：落地 v1.4.2（基线 `b735c4f`，136/136 单测 + 935.4 KB 面板）：`PreToolUse` 原生硬门禁、`StreamSignal` / `parse_log_events` 适配层全解耦、实时计时器/TPS、完整提示词折叠预览、结构化「执行过程」时间线与异常任务必报闭环。
 - `2026-12-21`：完成全仓 Review（5 路并发只读自举）与 v1.4.1 安全稳定性全面硬化（109/109 单测 + 921.8 KB 面板）：相位感知看门狗、`stdin` 防死锁、孤儿自愈 CAS、`WaitForSingleObject` 判活、CRLF `git hash-object` 假冲突根治。
 - `2026-12-21`：完成 v1.4.0 调用架构升级（73/73 单测）：`turnoutctl await` 零轮询唤醒、`hooks.json` + `hook_runner.py`、`worktree_base="workspace"` 隐式基底与服务端结构化 Brief 装配。
-- `2026-12-21`：完成 v1.3.0 升级（56/56 单测 + 919.9 KB 面板）：对话/项目作用域隔离、80-token 无头前置声明、DSH `danger-full-access` 与 MCP 线程池并发派发。
-- `2026-12-21`：完成 v1.2.0 升级（50/50 单测 + 915.6 KB 面板）：原子 `(backend, model)` 路由表、双时钟活动看门狗与超时部分改动抢救。
-- `2026-12-21`：完成 v1.1 核心升级（43/43 单测 + 907.9 KB 面板）：`auto_apply` + SHA-256 快照回退、多后端分流路由、递归守卫与 `session_id` 续接。
+- `2026-12-21`：完成 v1.3.0 / v1.2.0 / v1.1.0 迭代（对话隔离、80-token 无头前置、原子路由表、双时钟看门狗与 `auto_apply`）。
 - `2026-12-20`–`21`：建库 `8f21251` 至 `v1.0.0` 开源发布（Optical Lens SSOT 单文件面板、可插拔适配器注册表、`opencode`/`dsh` 真实无头端到端验证与 CI）。

@@ -589,6 +589,7 @@ export function JobListPanel({
               data-selected={isSelected ? 'true' : 'false'}
               onClick={() => onSelect(job.job_id)}
               onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   onSelect(job.job_id);

@@ -13,6 +13,7 @@ import {
   formatTokens,
   formatTps,
   getStatusMeta,
+  isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
 
@@ -125,7 +126,7 @@ export function InlineJobCard({
   const isActiveRun = job.status === 'running' || job.status === 'queued';
   const showStop = job.status === 'running' && Boolean(onStop);
   const showApply = canApplyJob(job) && Boolean(onApply);
-  const applyLabel = isReapplyJob(job) ? '重新应用' : '应用';
+  const applyLabel = isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用';
   const showUndo = canUndoJob(job) && Boolean(onUndo);
   const showDiscard = canDiscardJob(job) && Boolean(onDiscard);
   const hasFooterActions = showStop || showApply || showUndo || showDiscard;

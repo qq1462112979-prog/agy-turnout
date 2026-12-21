@@ -129,125 +129,100 @@ const MOCK_STATE: UiStateResponse = {
   },
   limits: { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0, headless_preamble: true },
   view_mode: 'monitor',
-  default_backend: 'opencode',
+  default_backend: 'demo-cli-a',
   active_conversation_id: 'conv_demo_01',
   conversations: [
     {
       conversation_id: 'conv_demo_01',
       count: 1,
       last_at: Date.now() / 1000,
-      repo_root: 'F:\\demo-repo',
+      repo_root: 'demo-repo',
     },
   ],
   backends: [
     {
-      name: 'opencode',
-      type: 'opencode',
+      name: 'demo-cli-a',
+      type: 'demo-cli',
       enabled: true,
       available: true,
-      resolved_command: 'opencode.exe',
+      resolved_command: 'demo-cli-a',
       models: {
-        cheap: 'opencode/deepseek-v4.1-flash-free',
-        strong: 'opencode/deepseek-v4.1-flash-free',
+        cheap: 'demo-model-a',
+        strong: 'demo-model-b',
       },
       default_model: '',
-      mode_options: { standalone: true, thinking: false },
-      env_present: {},
+      mode_options: { fast: false, profile: 'default' },
+      env_present: { DEMO_CLI_API_KEY: false },
       reason: null,
     },
     {
-      name: 'dsh',
-      type: 'dsh',
+      name: 'demo-cli-b',
+      type: 'demo-cli',
       enabled: false,
       available: true,
-      resolved_command: 'dsh.cmd',
-      models: { cheap: 'deepseek-flash', strong: 'deepseek-v4-pro' },
+      resolved_command: 'demo-cli-b',
+      models: { cheap: 'demo-model-c', strong: 'demo-model-d' },
       default_model: '',
-      mode_options: {
-        profile: 'headless',
-        permission_mode: 'workspace-write',
-        approval_policy: 'never',
-        provider: 'deepseek-official',
-      },
-      env_present: { DEEPSEEK_API_KEY: false },
+      mode_options: { verbose: false, format: 'text' },
+      env_present: { DEMO_ALT_API_KEY: false },
       reason: '未启用',
     },
   ],
   secrets: {
-    DEEPSEEK_API_KEY: { configured: false, source: 'none' },
-    OPENCODE_API_KEY: { configured: false, source: 'none' },
+    DEMO_CLI_API_KEY: { configured: false, source: 'none' },
+    DEMO_ALT_API_KEY: { configured: false, source: 'none' },
   },
   adapter_schemas: {
-    opencode: {
-      type: 'opencode',
-      display_name: 'OpenCode',
+    'demo-cli-a': {
+      type: 'demo-cli',
+      display_name: 'Demo CLI A',
       options: [
-        { key: 'standalone', label: '独立运行', kind: 'boolean', default: true, hint: '启用 --standalone，避免复用外部守护进程' },
-        { key: 'thinking', label: '深度思考', kind: 'boolean', default: false, hint: '启用 --thinking 输出思考链' },
+        { key: 'fast', label: '快速模式', kind: 'boolean', default: false, hint: '示例选项：启用快速模式' },
         {
-          key: 'agent',
-          label: 'Agent 角色',
+          key: 'profile',
+          label: '运行配置',
           kind: 'combobox',
           default: '',
           choices: [
             { value: '', label: '默认' },
-            { value: 'build', label: 'build' },
-            { value: 'plan', label: 'plan' },
+            { value: 'default', label: 'default' },
+            { value: 'strict', label: 'strict' },
           ],
-          placeholder: '默认（或输入自定义角色）',
+          placeholder: '默认（或输入自定义配置）',
         },
       ],
-      secrets: [{ key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false }],
+      secrets: [{ key: 'DEMO_CLI_API_KEY', label: 'Demo CLI Key', required_for_headless: false }],
     },
-    dsh: {
-      type: 'dsh',
-      display_name: 'DSH',
+    'demo-cli-b': {
+      type: 'demo-cli',
+      display_name: 'Demo CLI B',
       options: [
+        { key: 'verbose', label: '详细日志', kind: 'boolean', default: false, hint: '示例选项：输出详细日志' },
         {
-          key: 'permission_mode',
-          label: '写入权限',
+          key: 'format',
+          label: '输出格式',
           kind: 'select',
-          default: 'workspace-write',
+          default: 'text',
           choices: [
-            { value: 'read-only', label: '只读' },
-            { value: 'workspace-write', label: '工作区可写' },
-            { value: 'danger-full-access', label: '完全访问' },
+            { value: 'text', label: '文本' },
+            { value: 'json', label: 'JSON' },
           ],
-          hint: '仅对 rw 生效；Windows 沙箱报错可切完全访问',
-        },
-        {
-          key: 'approval_policy',
-          label: '审批策略',
-          kind: 'select',
-          default: 'never',
-          choices: [
-            { value: 'never', label: '自动免审' },
-            { value: 'ask', label: '需要确认' },
-          ],
-          hint: '无头后台委派建议保持「自动免审」',
-        },
-        {
-          key: 'provider',
-          label: '模型提供商',
-          kind: 'combobox',
-          default: 'deepseek-official',
-          choices: [{ value: 'deepseek-official', label: 'deepseek-official' }],
-          placeholder: 'deepseek-official',
+          hint: '示例选项：选择输出格式',
         },
       ],
       secrets: [
         {
-          key: 'DEEPSEEK_API_KEY',
-          label: 'DeepSeek Key',
+          key: 'DEMO_ALT_API_KEY',
+          label: 'Demo Alt Key',
           required_for_headless: true,
-          hint: 'DSH 无头模式禁用了网页账号登录，需先在下方「本地密钥保险箱」填入 DEEPSEEK_API_KEY。',
+          hint: '示例密钥：请先在下方「本地密钥保险箱」填入 DEMO_ALT_API_KEY。',
         },
       ],
     },
   },
   secret_specs: [
-    { key: 'OPENCODE_API_KEY', label: 'OpenCode Key', required_for_headless: false },
-    { key: 'DEEPSEEK_API_KEY', label: 'DeepSeek Key', required_for_headless: true },
+    { key: 'DEMO_CLI_API_KEY', label: 'Demo CLI Key', required_for_headless: false },
+    { key: 'DEMO_ALT_API_KEY', label: 'Demo Alt Key', required_for_headless: true },
   ],
   secret_slots: [],
   supports_secret_slots: true,
@@ -255,12 +230,12 @@ const MOCK_STATE: UiStateResponse = {
     {
       job_id: 'job_demo_01',
       status: 'completed',
-      backend: 'opencode',
-      model: 'opencode/deepseek-v4.1-flash-free',
+      backend: 'demo-cli-a',
+      model: 'demo-model-a',
       tier: 'cheap',
       mode: 'rw',
       conversation_id: 'conv_demo_01',
-      repo_root: 'F:\\demo-repo',
+      repo_root: 'demo-repo',
       duration_ms: 42800,
       exit_code: 0,
       use_worktree: true,
@@ -280,6 +255,43 @@ const MOCK_STATE: UiStateResponse = {
 };
 MOCK_STATE.selected = MOCK_STATE.jobs[0] ?? null;
 
+export const MAX_CONCURRENT_REQUESTS = 24;
+export const REQUEST_TIMEOUT_MS = 30000;
+
+class RequestSemaphore {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly max: number) {}
+
+  async acquire(): Promise<void> {
+    if (this.active < this.max) {
+      this.active += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.waiters.push(resolve);
+    });
+  }
+
+  release(): void {
+    const next = this.waiters.shift();
+    if (next) {
+      next();
+      return;
+    }
+    if (this.active > 0) {
+      this.active -= 1;
+    }
+  }
+}
+
+const requestSemaphore = new RequestSemaphore(MAX_CONCURRENT_REQUESTS);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 class TurnoutBridge {
   private app: App | null = null;
   private connected = false;
@@ -298,101 +310,160 @@ class TurnoutBridge {
       return { standalone: this.isStandalonePreview, surface: this.hostSurface };
     }
 
-    this.connectPromise = (async () => {
-      const inFrame = typeof window !== 'undefined' && window.parent !== window;
-      if (!inFrame) {
-        this.isStandalonePreview = true;
-        this.hostSurface = 'panel';
-        this.connected = true;
-        return;
+    const attempt = this.performConnect(events);
+    this.connectPromise = attempt;
+    try {
+      await attempt;
+    } catch (err) {
+      if (this.connectPromise === attempt) {
+        this.connectPromise = null;
       }
-
-      const app = new App({ name: 'agy-turnout', version: '1.0.0' }, {});
-      const resolveSurface = (): HostSurface => {
-        if (this.hostSurface !== 'unknown') {
-          return this.hostSurface;
-        }
-        const detected = detectHostSurface(app.getHostContext());
-        if (detected !== 'unknown') {
-          this.hostSurface = detected;
-        }
-        return detected;
-      };
-      app.ontoolinput = (input) => {
-        const args = (input as { arguments?: Record<string, unknown> } | undefined)?.arguments;
-        if (args && typeof args === 'object') {
-          events.onToolInput?.(args, resolveSurface());
-        }
-      };
-      app.ontoolresult = (result) => {
-        const sc = (result as unknown as RawToolResult)?.structuredContent;
-        if (sc && typeof sc === 'object') {
-          events.onToolResult?.(sc, resolveSurface());
-        }
-      };
-      app.onhostcontextchanged = (ctx) => {
-        if (ctx.theme === 'light' || ctx.theme === 'dark') {
-          events.onHostTheme?.(ctx.theme);
-        }
-        const detected = detectHostSurface(ctx);
-        if (detected !== 'unknown') {
-          this.hostSurface = detected;
-          events.onHostSurface?.(detected);
-        }
-      };
-
-      try {
-        await app.connect();
-        this.app = app;
-        const ctx = app.getHostContext();
-        if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
-          events.onHostTheme?.(ctx.theme);
-        }
-        const detected = detectHostSurface(ctx);
-        if (detected !== 'unknown') {
-          this.hostSurface = detected;
-          events.onHostSurface?.(detected);
-        }
-      } catch {
-        this.isStandalonePreview = true;
-        this.hostSurface = 'panel';
-      }
-      this.connected = true;
-    })();
-
-    await this.connectPromise;
+      throw err;
+    }
     return { standalone: this.isStandalonePreview, surface: this.hostSurface };
+  }
+
+  private async performConnect(events: HostBridgeEvents): Promise<void> {
+    const inFrame = typeof window !== 'undefined' && window.self !== window.top;
+    if (!inFrame) {
+      this.isStandalonePreview = true;
+      this.hostSurface = 'panel';
+      this.connected = true;
+      return;
+    }
+    this.isStandalonePreview = false;
+
+    const app = new App({ name: 'agy-turnout', version: '1.0.0' }, {});
+    const resolveSurface = (): HostSurface => {
+      if (this.hostSurface !== 'unknown') {
+        return this.hostSurface;
+      }
+      const detected = detectHostSurface(app.getHostContext());
+      if (detected !== 'unknown') {
+        this.hostSurface = detected;
+      }
+      return detected;
+    };
+    app.ontoolinput = (input) => {
+      const args = (input as { arguments?: Record<string, unknown> } | undefined)?.arguments;
+      if (args && typeof args === 'object') {
+        events.onToolInput?.(args, resolveSurface());
+      }
+    };
+    app.ontoolresult = (result) => {
+      const sc = (result as unknown as RawToolResult)?.structuredContent;
+      if (isPlainObject(sc)) {
+        events.onToolResult?.(sc, resolveSurface());
+      }
+    };
+    app.onhostcontextchanged = (ctx) => {
+      if (ctx.theme === 'light' || ctx.theme === 'dark') {
+        events.onHostTheme?.(ctx.theme);
+      }
+      const detected = detectHostSurface(ctx);
+      if (detected !== 'unknown') {
+        this.hostSurface = detected;
+        events.onHostSurface?.(detected);
+      }
+    };
+
+    try {
+      await app.connect();
+    } catch (err) {
+      this.app = null;
+      this.connected = false;
+      const reason = err instanceof Error && err.message ? err.message : '无法连接宿主';
+      throw new TurnoutApiError({
+        code: 'HOST_CONNECT_FAILED',
+        message: `宿主连接失败：${reason}`,
+      });
+    }
+
+    this.app = app;
+    this.connected = true;
+    const ctx = app.getHostContext();
+    if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
+      events.onHostTheme?.(ctx.theme);
+    }
+    const detected = detectHostSurface(ctx);
+    if (detected !== 'unknown') {
+      this.hostSurface = detected;
+      events.onHostSurface?.(detected);
+    }
   }
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
     if (!this.connected) {
       await this.connect();
     }
-    if (this.isStandalonePreview || !this.app) {
+    if (this.isStandalonePreview) {
       return this.mockCall<T>(name, args);
     }
-    const raw = (await this.app.callServerTool({
-      name,
-      arguments: args,
-    })) as unknown as RawToolResult;
-
-    const sc = raw?.structuredContent ?? {};
-    if (raw?.isError) {
-      const errObj = (sc.error as Record<string, unknown> | undefined) ?? {};
-      const details = (errObj.details as Record<string, unknown> | undefined) ?? undefined;
-      const conflicts = Array.isArray(details?.conflicts)
-        ? (details.conflicts as string[])
-        : undefined;
-      const fallbackText =
-        raw.content?.map((c) => c.text ?? '').join('\n').trim() || '调用失败';
+    const app = this.app;
+    if (!app) {
       throw new TurnoutApiError({
-        code: String(errObj.code ?? 'TOOL_ERROR'),
-        message: String(errObj.message ?? fallbackText),
-        details,
-        conflicts,
+        code: 'HOST_CONNECT_FAILED',
+        message: '宿主尚未连接，无法调用工具',
       });
     }
-    return sc as T;
+
+    await requestSemaphore.acquire();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new TurnoutApiError({
+              code: 'TOOL_TIMEOUT',
+              message: `工具调用超时（${REQUEST_TIMEOUT_MS}ms）：${name}`,
+            }),
+          );
+        }, REQUEST_TIMEOUT_MS);
+      });
+      const raw = (await Promise.race([
+        app.callServerTool({
+          name,
+          arguments: args,
+        }),
+        timeoutPromise,
+      ])) as unknown as RawToolResult;
+
+      const fallbackText =
+        raw?.content?.map((c) => c.text ?? '').join('\n').trim() || '调用失败';
+
+      if (raw?.isError) {
+        const scForError = raw.structuredContent;
+        const errObj =
+          isPlainObject(scForError) && isPlainObject(scForError.error) ? scForError.error : {};
+        const details = isPlainObject(errObj.details) ? errObj.details : undefined;
+        const conflicts = Array.isArray(details?.conflicts)
+          ? (details.conflicts as string[])
+          : undefined;
+        throw new TurnoutApiError({
+          code: typeof errObj.code === 'string' && errObj.code ? errObj.code : 'TOOL_ERROR',
+          message:
+            typeof errObj.message === 'string' && errObj.message
+              ? errObj.message
+              : fallbackText,
+          details,
+          conflicts,
+        });
+      }
+
+      const sc = raw?.structuredContent;
+      if (!isPlainObject(sc)) {
+        throw new TurnoutApiError({
+          code: 'TOOL_ERROR',
+          message: `工具 ${name} 返回了无效的 structuredContent`,
+        });
+      }
+      return sc as T;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      requestSemaphore.release();
+    }
   }
 
   private mockCall<T>(name: string, args: Record<string, unknown>): T {
@@ -449,8 +520,8 @@ class TurnoutBridge {
     }
     if (name === 'turnout_ui_models') {
       return {
-        backend: String(args.backend ?? 'opencode'),
-        models: ['opencode/deepseek-v4.1-flash-free', 'opencode/glm-4.7-free'],
+        backend: String(args.backend ?? 'demo-cli-a'),
+        models: ['demo-model-a', 'demo-model-b'],
         source: 'mock',
         secrets: MOCK_STATE.secrets,
         secret_slots: MOCK_STATE.secret_slots ?? [],
