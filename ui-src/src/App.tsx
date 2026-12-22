@@ -1374,9 +1374,9 @@ export function App() {
             <>
               {/* Active Subagent, Dispatch Mode & Linked 4-Tier Delegation Segmented Control */}
               <section className="optical-prism prism-hover rounded-opt-lg bg-surface-1 px-3.5 py-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex items-center gap-1.5">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                       <span className="text-[10px] font-mono uppercase tracking-wider text-ink-subtle whitespace-nowrap">
                         当前子代理
                       </span>
@@ -1412,80 +1412,81 @@ export function App() {
                         </span>
                       ) : null}
                     </div>
-                    <div
-                      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs font-mono text-ink-secondary"
-                      title={
-                        activeBackendInfo
-                          ? `${activeBackendInfo.name} · ${modelSummary}`
-                          : '请在右上角「配置」中启用子代理'
-                      }
-                    >
-                      {activeBackendInfo ? (
-                        isSplitBackends ? (
-                          <>
-                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
-                              <span className="text-ink-subtle shrink-0">轻</span>
-                              <span className="truncate">
-                                {cheapTarget!.backend}
-                                {cheapTarget!.model ? `/${cheapTarget!.model}` : ''}
-                              </span>
-                            </span>
-                            <span className="text-ink-subtle">·</span>
-                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
-                              <span className="text-ink-subtle shrink-0">重</span>
-                              <span className="truncate">
-                                {strongTarget!.backend}
-                                {strongTarget!.model ? `/${strongTarget!.model}` : ''}
-                              </span>
-                            </span>
-                          </>
-                        ) : cheapTarget?.model && strongTarget?.model && cheapTarget.model !== strongTarget.model ? (
-                          <>
-                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
-                              <span className="text-ink-subtle shrink-0">轻</span>
-                              <span className="truncate">{cheapTarget.model}</span>
-                            </span>
-                            <span className="text-ink-subtle">·</span>
-                            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
-                              <span className="text-ink-subtle shrink-0">重</span>
-                              <span className="truncate">{strongTarget.model}</span>
-                            </span>
-                          </>
-                        ) : (
-                          <span className="min-w-0 truncate">
-                            {cheapTarget?.model || strongTarget?.model || '未配置模型'}
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 min-w-0 text-[11px]">
+                      <span className="text-ink-muted whitespace-nowrap">
+                        任务 <strong className="font-semibold text-ink-primary optical-tabular">{scopedJobs.length}</strong>
+                        {jobScope === 'conversation' && effectiveConvId ? (
+                          <span className="ml-1 font-mono text-[10px] text-ink-subtle">
+                            {shortConvId(effectiveConvId)}
                           </span>
-                        )
-                      ) : (
-                        '请在「配置」中启用至少一个子代理'
-                      )}
+                        ) : jobScope === 'workspace' && effectiveRepoRoot ? (
+                          <span className="ml-1 font-mono text-[10px] text-ink-subtle">
+                            {repoBaseName(effectiveRepoRoot)}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span
+                        className="text-ink-muted whitespace-nowrap"
+                        title={tokenTitle}
+                      >
+                        Token <strong className="font-semibold text-accent-fg optical-tabular">{formatTokens(tokenStats.nonCacheTokens)}</strong>
+                        {tokenStats.cacheReadTokens > 0 ? (
+                          <span className="ml-1 text-ink-subtle optical-tabular whitespace-nowrap">
+                            · 缓读 {formatTokens(tokenStats.cacheReadTokens)}
+                          </span>
+                        ) : null}
+                      </span>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0 text-[11px] pt-0.5">
-                    <span className="text-ink-muted whitespace-nowrap">
-                      任务 <strong className="font-semibold text-ink-primary optical-tabular">{scopedJobs.length}</strong>
-                      {jobScope === 'conversation' && effectiveConvId ? (
-                        <span className="ml-1 font-mono text-[10px] text-ink-subtle">
-                          {shortConvId(effectiveConvId)}
+                  <div
+                    className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono text-ink-secondary min-w-0"
+                    title={
+                      activeBackendInfo
+                        ? `${activeBackendInfo.name} · ${modelSummary}`
+                        : '请在右上角「配置」中启用子代理'
+                    }
+                  >
+                    {activeBackendInfo ? (
+                      isSplitBackends ? (
+                        <>
+                          <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                            <span className="text-ink-subtle shrink-0">轻</span>
+                            <span className="truncate">
+                              {cheapTarget!.backend}
+                              {cheapTarget!.model ? `/${cheapTarget!.model}` : ''}
+                            </span>
+                          </span>
+                          <span className="text-ink-subtle">·</span>
+                          <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                            <span className="text-ink-subtle shrink-0">重</span>
+                            <span className="truncate">
+                              {strongTarget!.backend}
+                              {strongTarget!.model ? `/${strongTarget!.model}` : ''}
+                            </span>
+                          </span>
+                        </>
+                      ) : cheapTarget?.model && strongTarget?.model && cheapTarget.model !== strongTarget.model ? (
+                        <>
+                          <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                            <span className="text-ink-subtle shrink-0">轻</span>
+                            <span className="truncate">{cheapTarget.model}</span>
+                          </span>
+                          <span className="text-ink-subtle">·</span>
+                          <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                            <span className="text-ink-subtle shrink-0">重</span>
+                            <span className="truncate">{strongTarget.model}</span>
+                          </span>
+                        </>
+                      ) : (
+                        <span className="min-w-0 truncate">
+                          {cheapTarget?.model || strongTarget?.model || '未配置模型'}
                         </span>
-                      ) : jobScope === 'workspace' && effectiveRepoRoot ? (
-                        <span className="ml-1 font-mono text-[10px] text-ink-subtle">
-                          {repoBaseName(effectiveRepoRoot)}
-                        </span>
-                      ) : null}
-                    </span>
-                    <span
-                      className="text-ink-muted whitespace-nowrap"
-                      title={tokenTitle}
-                    >
-                      Token <strong className="font-semibold text-accent-fg optical-tabular">{formatTokens(tokenStats.nonCacheTokens)}</strong>
-                      {tokenStats.cacheReadTokens > 0 ? (
-                        <span className="ml-1 text-ink-subtle optical-tabular whitespace-nowrap">
-                          · 缓读 {formatTokens(tokenStats.cacheReadTokens)}
-                        </span>
-                      ) : null}
-                    </span>
+                      )
+                    ) : (
+                      '请在「配置」中启用至少一个子代理'
+                    )}
                   </div>
                 </div>
 
