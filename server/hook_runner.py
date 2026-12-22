@@ -17,7 +17,6 @@ if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
 from server.config import (
-    DELEGATION_LEVEL_POLICIES,
     atomic_write_json,
     get_data_dir,
     load_config,
@@ -98,6 +97,15 @@ _FINISHED_JOB_STATUSES = ("completed", "failed", "timed_out", "stopped", "applie
 _STATE_FILENAME = ".turnout_hook_state.json"
 _MAX_STATE_ENTRIES = 200
 _FAILURE_HISTORY_WINDOW_SEC = 1800
+_COMPACT_DELEGATION_HINTS: dict[str, str] = {
+    "conservative": "Delegate only broad ro/docs/medium single tasks.",
+    "balanced": "Delegate 4+ file ro, medium edits, tests & reviews.",
+    "aggressive": "Proactively delegate ro, edits, tests & docs in parallel.",
+    "max": (
+        "Tech Lead: keep plan/verify/<=20L tweaks in main; "
+        "offload reads, reviews, coding & tests."
+    ),
+}
 _NATIVE_TOOL_NAMES = frozenset(
     {
         "read_file",
@@ -172,8 +180,7 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
     if dispatch_mode == "manual":
         system_msg = (
             f"[Turnout State] dispatch=manual apply={apply_policy}. "
-            "Do NOT auto-delegate to Turnout; handle tasks in main session or native subagents "
-            "unless the user explicitly requests Turnout."
+            "Do NOT auto-delegate to Turnout unless explicitly requested."
         )
     else:
         ready_str = ",".join(ready_backends) if ready_backends else "none"
@@ -184,15 +191,12 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
             if backend:
                 route_parts.append(f"{slot}={backend}")
         routing_str = ",".join(route_parts) if route_parts else "none"
-        policy = DELEGATION_LEVEL_POLICIES.get(delegation_level, "").strip()
-        if policy and not policy.endswith("."):
-            policy = f"{policy}."
-        policy_sep = f" {policy}" if policy else ""
+        hint = _COMPACT_DELEGATION_HINTS.get(
+            delegation_level, _COMPACT_DELEGATION_HINTS["balanced"]
+        )
         system_msg = (
             f"[Turnout State] dispatch=auto delegation={delegation_level} apply={apply_policy} "
-            f"ready={ready_str} routing={routing_str}.{policy_sep} "
-            "Prefer structured task_type/files on turnout_run; for parallel batches pass wait_sec=0 "
-            "then run_command 'turnoutctl await <ids>' (WaitMsBeforeAsync=500) to wake automatically."
+            f"ready={ready_str} routing={routing_str}. {hint}"
         )
         raw_swarm = cfg.get("swarm")
         swarm_cfg = raw_swarm if isinstance(raw_swarm, dict) else {}
@@ -203,20 +207,17 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
                 max_c = 4
             if swarm_intensity == "light":
                 directive = (
-                    f"Swarm=light(max={max_c}): parallelize independent ro tasks with shared swarm_id; "
-                    "keep rw serial or strictly disjoint files."
+                    f"Swarm=light(max={max_c}): parallel ro with swarm_id; serial/disjoint rw."
                 )
             elif swarm_intensity == "standard":
                 directive = (
-                    f"Swarm=standard(max={max_c}): split multi-module work into disjoint-file waves sharing "
-                    "swarm_id; prefer Wave1 ro(use_worktree=true)->Wave2 rw(same session_id); declare files on rw; "
-                    "await via turnoutctl await --swarm <id> --brief."
+                    f"Swarm=standard(max={max_c}): disjoint-file waves (swarm_id); "
+                    "declare files on rw; await --swarm <id> --brief."
                 )
             elif swarm_intensity == "turbo":
                 directive = (
-                    f"Swarm=turbo(max={max_c}): aggressively parallelize disjoint ro/rw/test waves sharing "
-                    "swarm_id; always declare files on rw to prevent conflicts; "
-                    "await via turnoutctl await --swarm <id> --brief."
+                    f"Swarm=turbo(max={max_c}): aggressive disjoint ro/rw/test waves (swarm_id); "
+                    "declare files on rw; await --swarm <id> --brief."
                 )
             else:
                 directive = ""
@@ -469,7 +470,7 @@ def handle_pre_invocation(
             should_inject = True
         elif prev_step is not None and initial_steps is not None and initial_steps < prev_step:
             should_inject = True
-        elif "/compact" in last_input.lower():
+        elif "/compact" in last_input.lower() and current_hash != prev_hash:
             should_inject = True
         elif (
             invocation_num == 0

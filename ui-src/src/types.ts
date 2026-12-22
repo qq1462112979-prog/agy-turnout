@@ -67,6 +67,7 @@ export interface BackendSummary {
   resolved_command: string | null;
   models: BackendModels;
   default_model?: string;
+  warm_session_ttl_min?: number;
   mode_options: Record<string, unknown>;
   env_present: Record<string, boolean>;
   reason: string | null;
@@ -283,6 +284,7 @@ export interface SaveSettingsArgs {
   enabled?: boolean;
   cheap_model?: string;
   strong_model?: string;
+  warm_session_ttl_min?: number;
   mode_options?: Record<string, unknown>;
   routing?: Partial<Record<'cheap' | 'strong' | 'ro', RouteTarget | string>>;
   limits?: Partial<LimitsConfig>;

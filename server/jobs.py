@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import inspect
 import os
+import posixpath
 import re
 import secrets
 import signal
 import subprocess
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +47,7 @@ from server.config import (
     snapshots_dir,
     validate_cwd,
     validate_job_id,
+    worktrees_dir,
 )
 from server.file_lock import (
     interprocess_file_lock,
@@ -60,6 +63,7 @@ from server.worktree import (
     get_changed_files,
     has_uncommitted_changes,
     remove_worktree,
+    sync_worktree_to_base,
 )
 
 _ORIG_SELECT_BACKEND = select_backend
@@ -70,6 +74,9 @@ _AWAIT_WATCHDOG_BUFFER_SEC = 15
 _MAX_AWAIT_TIMEOUT_SEC = 3660
 _DEFAULT_ORPHAN_GRACE_SEC = 15.0
 RO_WORKTREE_TTL_SEC = 24 * 3600
+DEFAULT_WARM_SESSION_TTL_SEC = 1200
+DEFAULT_WARM_SESSION_MAX_STEPS = 25
+DEFAULT_WARM_SESSION_MAX_OUTPUT_TOKENS = 60000
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _MONITOR_THREADS: dict[str, threading.Thread] = {}
@@ -253,6 +260,245 @@ def _find_latest_job_by_session(
     return latest
 
 
+def _normalize_rel_files(
+    files: list[str] | None,
+    repo_root: str | None,
+) -> set[str]:
+    """Normalize file paths for overlap comparison (relativized to repo root when possible)."""
+    if not files:
+        return set()
+    repo_norm = ""
+    if repo_root:
+        repo_text = str(repo_root).strip()
+        if repo_text:
+            try:
+                repo_text = str(Path(repo_text).resolve())
+            except (OSError, ValueError):
+                pass
+            repo_norm = posixpath.normpath(repo_text.replace("\\", "/"))
+            if os.name == "nt":
+                repo_norm = repo_norm.lower()
+    normalized: set[str] = set()
+    for raw in files:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip().replace("\\", "/")
+        if not text:
+            continue
+        is_abs = text.startswith("/") or bool(re.match(r"^[A-Za-z]:/", text))
+        if is_abs:
+            try:
+                text = str(Path(raw.strip()).resolve()).replace("\\", "/")
+            except (OSError, ValueError):
+                pass
+        text = posixpath.normpath(text)
+        if os.name == "nt":
+            text = text.lower()
+        if is_abs and repo_norm:
+            prefix = repo_norm.rstrip("/") + "/"
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+            elif text == repo_norm:
+                continue
+        while text.startswith("./"):
+            text = text[2:]
+        if not text or text == ".":
+            continue
+        normalized.add(text)
+    return normalized
+
+
+def _resolve_auto_target_route(
+    cfg: dict[str, Any],
+    backend: str,
+    tier: str,
+    mode: str,
+) -> tuple[str, str | None]:
+    """Resolve target backend/model for auto session selection without launching."""
+    requested = str(backend or "auto").strip() or "auto"
+    if select_backend is _ORIG_SELECT_BACKEND:
+        try:
+            bname, _bcfg, route_model, _warn = resolve_route(
+                cfg, requested=requested, tier=tier, mode=mode
+            )
+        except TurnoutError:
+            return requested, None
+        return str(bname or requested), (str(route_model).strip() or None if route_model else None)
+    try:
+        selected = select_backend(cfg, requested=requested, tier=tier, mode=mode)
+    except TurnoutError:
+        return requested, None
+    if selected and selected[0]:
+        return str(selected[0]), None
+    return requested, None
+
+
+def _backend_warm_ttl_sec(cfg: dict[str, Any], backend_name: str | None) -> int:
+    backends = cfg.get("backends") if isinstance(cfg, dict) else None
+    bcfg = backends.get(backend_name or "") if isinstance(backends, dict) else None
+    raw = bcfg.get("warm_session_ttl_min") if isinstance(bcfg, dict) else None
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 1440:
+        return raw * 60
+    return DEFAULT_WARM_SESSION_TTL_SEC
+
+
+def _resolve_auto_session_candidate(
+    data_dir: Path,
+    conversation_id: str | None,
+    repo_root: str | None,
+    target_files: list[str] | None,
+    target_backend: str | None,
+    target_model: str | None,
+    mode: str,
+    use_worktree: bool,
+    now_ts: float | None = None,
+    ttl_sec: float = DEFAULT_WARM_SESSION_TTL_SEC,
+) -> str | None:
+    """Pick the best deterministic warm session candidate for session_id='auto'."""
+    if ttl_sec <= 0:
+        return None
+    target_set = _normalize_rel_files(target_files, repo_root)
+    if not target_set:
+        return None
+    jdir = jobs_dir(data_dir)
+    if not jdir.exists():
+        return None
+    all_jobs: list[dict[str, Any]] = []
+    with _JOB_IO_LOCK:
+        for p in jdir.glob("job_*.json"):
+            try:
+                raw = read_json_with_retry(p)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(raw, dict):
+                all_jobs.append(raw)
+    if not all_jobs:
+        return None
+    busy_sessions: set[str] = set()
+    for job in all_jobs:
+        if job.get("status") not in ("running", "queued"):
+            continue
+        raw_sids: list[Any] = [job.get("session_id")]
+        spec = job.get("launch_spec")
+        if isinstance(spec, dict):
+            raw_sids.append(spec.get("session_id"))
+        for raw_sid in raw_sids:
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                busy_sessions.add(raw_sid.strip())
+    now = time.time() if now_ts is None else float(now_ts)
+    conv_filter = (
+        _sanitize_conversation_id(conversation_id)
+        if isinstance(conversation_id, str) and conversation_id.strip()
+        else None
+    )
+    target_backend_clean = str(target_backend or "").strip()
+    backend_filter = (
+        target_backend_clean
+        if target_backend_clean and target_backend_clean.lower() != "auto"
+        else None
+    )
+    target_model_clean = str(target_model or "").strip()
+    target_repo_norm = _normalize_fs_path(repo_root) if repo_root else None
+    best: tuple[tuple[int, float, float], str] | None = None
+    for cand in all_jobs:
+        cand_session = str(cand.get("session_id") or "").strip()
+        if (
+            not cand_session
+            or cand_session.lower() == "auto"
+            or cand_session in busy_sessions
+        ):
+            continue
+        if cand.get("status") not in ("completed", "applied"):
+            continue
+        if cand.get("worktree_handed_off_to"):
+            continue
+        if conv_filter is not None:
+            if _sanitize_conversation_id(cand.get("conversation_id")) != conv_filter:
+                continue
+        if target_repo_norm is not None:
+            if _normalize_fs_path(cand.get("repo_root")) != target_repo_norm:
+                continue
+        if backend_filter:
+            if str(cand.get("backend") or "").strip() != backend_filter:
+                continue
+        if target_model_clean:
+            cand_model = str(cand.get("model") or "").strip()
+            if cand_model and cand_model != target_model_clean:
+                continue
+        cand_mode = str(cand.get("mode") or "").strip()
+        if mode == "ro":
+            if cand_mode != "ro":
+                continue
+            if not use_worktree and str(cand.get("worktree_path") or "").strip():
+                continue
+        elif mode == "rw" and use_worktree:
+            if not str(cand.get("worktree_path") or "").strip():
+                continue
+            if cand_mode == "ro":
+                pass
+            elif not (cand_mode == "rw" and cand.get("status") == "applied"):
+                continue
+        fin_raw = cand.get("finished_at") or cand.get("created_at")
+        if fin_raw is None:
+            continue
+        try:
+            fin = float(fin_raw)
+        except (TypeError, ValueError):
+            continue
+        if (now - fin) > float(ttl_sec):
+            continue
+        try:
+            steps = float(cand.get("steps_count") or 0)
+        except (TypeError, ValueError):
+            steps = 0.0
+        if steps > DEFAULT_WARM_SESSION_MAX_STEPS:
+            continue
+        usage = cand.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        try:
+            output_tokens = float(usage.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            output_tokens = 0.0
+        try:
+            reasoning_tokens = float(usage.get("reasoning_tokens") or 0)
+        except (TypeError, ValueError):
+            reasoning_tokens = 0.0
+        if (output_tokens + reasoning_tokens) > DEFAULT_WARM_SESSION_MAX_OUTPUT_TOKENS:
+            continue
+        raw_cand_files: list[Any] = []
+        for raw_field in (cand.get("prompt_files"), cand.get("changed_files")):
+            if isinstance(raw_field, (list, tuple, set)):
+                raw_cand_files.extend(raw_field)
+        cand_files = _normalize_rel_files(raw_cand_files, repo_root)
+        overlap = target_set & cand_files
+        if not overlap:
+            continue
+        overlap_ratio = len(overlap) / len(target_set)
+        if overlap_ratio < 0.5:
+            continue
+        is_subset = 1 if target_set <= cand_files else 0
+        key = (is_subset, overlap_ratio, fin)
+        if best is None or key > best[0]:
+            best = (key, cand_session)
+    return best[1] if best is not None else None
+
+
+def _job_has_undo_snapshot(job: dict[str, Any]) -> bool:
+    """Return whether an applied job has a usable snapshot reference."""
+    if "snapshot_path" not in job:
+        return True
+    return bool(job.get("snapshot_path"))
+
+
+def _job_can_undo(job: dict[str, Any]) -> bool:
+    if job.get("status") != "applied":
+        return False
+    if job.get("mode") == "ro":
+        return False
+    return _job_has_undo_snapshot(job)
+
+
 def _normalize_fs_path(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -396,14 +642,23 @@ def list_jobs(
             ):
                 job.pop(heavy_field, None)
             job["swarm_id"] = job.get("swarm_id")
+            job["task_type"] = job.get("task_type")
             job["current_activity"] = str(job.get("current_activity") or "")
             job["recent_activities"] = list(job.get("recent_activities") or [])
             job["usage"] = _attach_usage_tps(job.get("usage"), job.get("duration_ms"))
             job["cache_hit_rate"] = compute_cache_hit_rate(job.get("usage"))
             wt_exists = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
             has_changes = bool(job.get("changed_files"))
+            is_read_only = job.get("mode") == "ro"
+            handed_off = bool(job.get("worktree_handed_off_to"))
             partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
-            can_apply = bool(wt_exists and (job["status"] in ("completed", "reverted") or partial_changes))
+            can_apply = bool(
+                not is_read_only
+                and not handed_off
+                and wt_exists
+                and has_changes
+                and (job["status"] in ("completed", "reverted") or partial_changes)
+            )
             job["auto_applied"] = bool(job.get("auto_applied", False))
             job["partial_changes"] = partial_changes
             job["steps_count"] = int(job.get("steps_count") or 0)
@@ -412,7 +667,7 @@ def list_jobs(
             job["termination_reason"] = job.get("termination_reason")
             job["has_recoverable_changes"] = bool(job.get("has_recoverable_changes", False))
             job["can_apply"] = can_apply
-            job["can_undo"] = bool(job.get("status") == "applied")
+            job["can_undo"] = _job_can_undo(job)
             job["can_discard"] = bool(
                 job.get("status") in ("completed", "reverted", "stopped", "failed", "timed_out")
                 and job.get("worktree_path")
@@ -791,7 +1046,7 @@ def _backfill_job_from_log_and_worktree(
                     job["session_id"] = parsed.get("session_id")
                 if parsed.get("usage") is not None:
                     job["usage"] = _attach_usage_tps(parsed["usage"], job.get("duration_ms"))
-    if refresh_changes:
+    if refresh_changes and job.get("mode") != "ro" and not job.get("worktree_handed_off_to"):
         wt_raw = job.get("worktree_path")
         if wt_raw:
             wt_path = Path(str(wt_raw))
@@ -824,8 +1079,16 @@ def _format_job_result(
         summary = _truncate_summary(summary, tail_chars)
     wt_exists = bool(job.get("worktree_path") and Path(str(job["worktree_path"])).exists())
     has_changes = bool(job.get("changed_files"))
+    is_read_only = job.get("mode") == "ro"
+    handed_off = bool(job.get("worktree_handed_off_to"))
     partial_changes = bool(job["status"] in ("timed_out", "stopped") and wt_exists and has_changes)
-    can_apply = bool(wt_exists and (job["status"] in ("completed", "reverted") or partial_changes))
+    can_apply = bool(
+        not is_read_only
+        and not handed_off
+        and wt_exists
+        and has_changes
+        and (job["status"] in ("completed", "reverted") or partial_changes)
+    )
     result = {
         "job_id": job["job_id"],
         "status": job["status"],
@@ -862,7 +1125,7 @@ def _format_job_result(
         "termination_reason": job.get("termination_reason"),
         "has_recoverable_changes": bool(job.get("has_recoverable_changes", False)),
         "can_apply": can_apply,
-        "can_undo": bool(job["status"] == "applied"),
+        "can_undo": _job_can_undo(job),
         "can_discard": bool(
             job["status"] in ("completed", "reverted", "stopped", "failed", "timed_out")
             and job.get("worktree_path")
@@ -872,6 +1135,8 @@ def _format_job_result(
         result["task_type"] = job.get("task_type")
     if job.get("reused_worktree_from"):
         result["reused_worktree_from"] = job.get("reused_worktree_from")
+    if job.get("session_reuse"):
+        result["session_reuse"] = job.get("session_reuse")
     if include_details:
         result["prompt"] = str(job.get("prompt") or "")
         result["assembled_prompt"] = str(job.get("assembled_prompt") or "")
@@ -955,6 +1220,7 @@ def _resolve_session_reuse(
     reuse_base_commit: str | None = None
     reuse_repo_root: Path | None = None
     reuse_run_cwd: Path | None = None
+    sync_needed = False
     if prior:
         prior_backend = str(prior.get("backend") or "").strip()
         if effective_backend and effective_backend != "auto":
@@ -966,14 +1232,36 @@ def _resolve_session_reuse(
         elif prior_backend:
             effective_backend = prior_backend
         if mode == "rw" and effective_use_worktree:
-            if prior.get("status") == "running":
-                raise TurnoutError("INVALID_STATE", "原会话任务仍在运行，无法复用其 Worktree。")
-            prior_wt = prior.get("worktree_path")
-            prior_wt_reusable = bool(
-                prior_wt
-                and Path(str(prior_wt)).exists()
-                and not prior.get("worktree_handed_off_to")
-            )
+            prior_job_id = str(prior.get("job_id") or "")
+            prior_mode = str(prior.get("mode") or "")
+            prior_status = str(prior.get("status") or "")
+            if prior_status in ("running", "queued"):
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"原会话任务 {prior_job_id} 仍在运行或排队中，无法复用其 Worktree。",
+                )
+            prior_wt_raw = prior.get("worktree_path")
+            if not prior_wt_raw:
+                if prior_mode == "ro":
+                    raise TurnoutError(
+                        "INVALID_STATE",
+                        "无法将无 Worktree 的 RO 会话续接到 RW Worktree；请先以 use_worktree=True 运行 RO，或不传 session_id 新建 RW 任务。",
+                    )
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"原会话任务 {prior_job_id} 没有可用 Worktree（可能已丢弃或未启用隔离），无法安全续接 RW 任务；请不传 session_id 新建 RW 任务。",
+                )
+            prior_wt = Path(str(prior_wt_raw))
+            if prior.get("worktree_handed_off_to"):
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"原会话关联的 Worktree 已移交（{prior['worktree_handed_off_to']}），无法复用；请不传 session_id 新建 RW 任务。",
+                )
+            if not prior_wt.exists() or not prior_wt.is_dir():
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"原会话关联的 Worktree 已清理或不存在：{prior_wt}，无法续接该 session_id；请不传 session_id 新建 RW 任务。",
+                )
             target_repo_root: Path | None
             try:
                 target_repo_root = detect_repo_root(target_cwd)
@@ -983,46 +1271,84 @@ def _resolve_session_reuse(
                 target_repo_root is not None
                 and _same_path_any(prior.get("repo_root"), target_repo_root)
             )
+            if not repo_matches:
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    "原会话关联的 Worktree 不属于当前仓库，无法复用；请不传 session_id 新建 RW 任务。",
+                )
+            try:
+                allowed_wt_root = worktrees_dir(ddir).resolve()
+                prior_wt_resolved = prior_wt.resolve()
+                target_repo_resolved = target_repo_root.resolve()
+            except OSError as exc:
+                raise TurnoutError(
+                    "INVALID_STATE", f"无法解析原会话 Worktree 路径，拒绝复用：{exc}"
+                ) from exc
             if (
-                prior.get("mode") == "rw"
-                and prior.get("status") == "completed"
-                and prior_wt
-                and Path(str(prior_wt)).exists()
-                and prior.get("changed_files")
+                prior_wt.is_symlink()
+                or prior_wt_resolved == allowed_wt_root
+                or not prior_wt_resolved.is_relative_to(allowed_wt_root)
+                or prior_wt_resolved == target_repo_resolved
+                or prior_wt_resolved.is_relative_to(target_repo_resolved)
+                or target_repo_resolved.is_relative_to(prior_wt_resolved)
             ):
                 raise TurnoutError(
                     "INVALID_STATE",
-                    f"会话 {session_id} 的前置写任务 {prior['job_id']} 尚有未合入改动；请先 apply 或 discard 后再续接，或改用新会话。",
+                    f"原会话关联的 Worktree 路径不在受管隔离目录内或不安全：{prior_wt}，无法复用。",
                 )
-            elif prior.get("mode") == "ro" and prior_wt_reusable and repo_matches:
-                busy = _find_running_job_using_worktree(prior_wt, ddir)
-                if busy is not None:
+            busy = _find_running_job_using_worktree(prior_wt, ddir)
+            if busy is not None:
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"原会话关联的 Worktree 正被运行中的任务 {busy.get('job_id')} 占用，无法复用。",
+                )
+            if prior_mode not in ("ro", "rw"):
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"原会话任务 {prior_job_id} 的模式为 {prior_mode or '未知'}，无法安全复用其 Worktree；请新建会话。",
+                )
+            if prior_mode == "rw":
+                try:
+                    actual_changes = get_changed_files(
+                        prior_wt, base_commit=prior.get("base_commit")
+                    )
+                except TurnoutError as exc:
                     raise TurnoutError(
                         "INVALID_STATE",
-                        f"原会话关联的 Worktree 正被运行中的任务 {busy.get('job_id')} 占用，无法复用。",
+                        f"无法检查原会话 Worktree 状态，拒绝复用：{exc.message}",
+                    ) from exc
+                recorded_changes = bool(prior.get("changed_files"))
+                prior_error = prior.get("error")
+                orphaned = isinstance(prior_error, dict) and prior_error.get("code") == "ORPHANED_JOB"
+                if prior_status == "completed" and (recorded_changes or actual_changes):
+                    raw_base = prior.get("base_commit")
+                    if not isinstance(raw_base, str) or not raw_base.strip():
+                        raise TurnoutError(
+                            "INVALID_STATE",
+                            f"原会话任务 {prior_job_id} 缺少基准 commit，无法保留其未合入改动续接；请先 apply 或 discard。",
+                        )
+                    sync_needed = False
+                elif prior_status in ("applied", "reverted"):
+                    sync_needed = True
+                elif prior_status == "completed" and not recorded_changes and not actual_changes:
+                    sync_needed = True
+                elif (
+                    prior_status in ("failed", "stopped", "timed_out")
+                    and not recorded_changes
+                    and not actual_changes
+                    and not orphaned
+                ):
+                    sync_needed = True
+                else:
+                    raise TurnoutError(
+                        "INVALID_STATE",
+                        f"原会话任务 {prior_job_id} 状态为 {prior_status} 且仍有未处理改动或异常，无法安全复用其 Worktree；请先 apply 或 discard 后再续接，或改用新会话。",
                     )
-                reuse_prior_job_id = str(prior["job_id"])
-                reuse_wt_path = Path(str(prior_wt))
-                reuse_base_commit = prior.get("base_commit")
-                reuse_repo_root = Path(str(prior.get("repo_root")))
-                reuse_run_cwd = _resolve_reused_run_cwd(prior, reuse_wt_path)
-            elif prior.get("mode") == "ro" and not prior_wt:
-                raise TurnoutError(
-                    "INVALID_STATE",
-                    "无法将无 Worktree 的 RO 会话续接到 RW Worktree；请先以 use_worktree=True 运行 RO，或不传 session_id 新建 RW 任务。",
-                )
-            elif prior_wt and (not prior_wt_reusable or not repo_matches):
-                raise TurnoutError(
-                    "INVALID_STATE",
-                    "原会话关联的 Worktree 已清理、已移交或不属于当前仓库，无法续接该 session_id；请不传 session_id 新建 RW 任务。",
-                )
-            elif (
-                prior.get("mode") == "rw"
-                and prior.get("status") == "applied"
-                and prior.get("changed_files")
-                and worktree_base == "head"
-            ):
-                initial_warning = "注意：续接会话基于最新 Git HEAD 创建隔离 Worktree，未提交的前置改动不会自动带入。"
+            reuse_prior_job_id = prior_job_id
+            reuse_wt_path = prior_wt
+            reuse_base_commit = prior.get("base_commit")
+            reuse_repo_root = Path(str(prior.get("repo_root")))
+            reuse_run_cwd = _resolve_reused_run_cwd(prior, prior_wt)
         elif mode == "ro":
             prior_wt = prior.get("worktree_path")
             prior_wt_reusable = bool(
@@ -1069,6 +1395,7 @@ def _resolve_session_reuse(
         "reuse_base_commit": reuse_base_commit,
         "reuse_repo_root": reuse_repo_root,
         "reuse_run_cwd": reuse_run_cwd,
+        "sync_needed": sync_needed,
     }
 
 
@@ -1096,25 +1423,100 @@ def _launch_job_process(
     verify = spec.get("verify")
     task_type = spec.get("task_type")
     files = spec.get("files")
-    session_id = spec.get("session_id")
+    raw_session_id = spec.get("session_id")
+    auto_session_requested = (
+        isinstance(raw_session_id, str) and raw_session_id.strip().lower() == "auto"
+    )
+    spec_session_reuse = spec.get("session_reuse")
     conv_id = _sanitize_conversation_id(spec.get("conversation_id"))
     effective_backend = str(spec.get("backend") or "auto")
     resolved_swarm_id = spec.get("swarm_id")
     limits = cfg.get("limits", {}) if isinstance(cfg.get("limits"), dict) else {}
     worktree_base = _effective_worktree_base(limits)
-    if reuse_info is None:
-        reuse_info = _resolve_session_reuse(
-            session_id if isinstance(session_id, str) else None,
-            target_cwd=target_cwd,
-            mode=mode,
-            effective_use_worktree=effective_use_worktree,
-            worktree_base=worktree_base,
-            effective_backend=effective_backend,
-            initial_warning=None,
-            ddir=ddir,
-            exclude_job_id=job_id,
-            allow_ro_reuse=allow_ro_reuse,
-        )
+    session_reuse: str | None = None
+    if reuse_info is not None:
+        raw_reuse = reuse_info.get("session_reuse")
+        session_reuse = raw_reuse if raw_reuse in ("auto", "explicit") else None
+    else:
+        def _fresh_reuse_info() -> dict[str, Any]:
+            return _resolve_session_reuse(
+                None,
+                target_cwd=target_cwd,
+                mode=mode,
+                effective_use_worktree=effective_use_worktree,
+                worktree_base=worktree_base,
+                effective_backend=effective_backend,
+                initial_warning=None,
+                ddir=ddir,
+                exclude_job_id=job_id,
+                allow_ro_reuse=allow_ro_reuse,
+            )
+
+        if auto_session_requested:
+            target_backend, target_model = _resolve_auto_target_route(
+                cfg, effective_backend, tier, mode
+            )
+            ttl_sec = _backend_warm_ttl_sec(cfg, target_backend)
+            try:
+                launch_repo_root: str | None = str(detect_repo_root(target_cwd))
+            except TurnoutError:
+                launch_repo_root = None
+            auto_candidate = _resolve_auto_session_candidate(
+                ddir,
+                conversation_id=conv_id,
+                repo_root=launch_repo_root,
+                target_files=files if isinstance(files, list) else None,
+                target_backend=target_backend,
+                target_model=target_model,
+                mode=mode,
+                use_worktree=effective_use_worktree,
+                ttl_sec=ttl_sec,
+            )
+            if auto_candidate:
+                try:
+                    reuse_info = _resolve_session_reuse(
+                        auto_candidate,
+                        target_cwd=target_cwd,
+                        mode=mode,
+                        effective_use_worktree=effective_use_worktree,
+                        worktree_base=worktree_base,
+                        effective_backend=effective_backend,
+                        initial_warning=None,
+                        ddir=ddir,
+                        exclude_job_id=job_id,
+                        allow_ro_reuse=allow_ro_reuse,
+                    )
+                    session_reuse = "auto"
+                except TurnoutError:
+                    reuse_info = None
+            if reuse_info is None:
+                reuse_info = _fresh_reuse_info()
+        else:
+            try:
+                reuse_info = _resolve_session_reuse(
+                    raw_session_id if isinstance(raw_session_id, str) else None,
+                    target_cwd=target_cwd,
+                    mode=mode,
+                    effective_use_worktree=effective_use_worktree,
+                    worktree_base=worktree_base,
+                    effective_backend=effective_backend,
+                    initial_warning=None,
+                    ddir=ddir,
+                    exclude_job_id=job_id,
+                    allow_ro_reuse=allow_ro_reuse,
+                )
+                if isinstance(raw_session_id, str) and raw_session_id.strip():
+                    session_reuse = "auto" if spec_session_reuse == "auto" else "explicit"
+            except TurnoutError:
+                if (
+                    spec_session_reuse == "auto"
+                    and isinstance(raw_session_id, str)
+                    and raw_session_id.strip()
+                ):
+                    reuse_info = _fresh_reuse_info()
+                    session_reuse = None
+                else:
+                    raise
     session_id = reuse_info.get("session_id")
     effective_backend = str(reuse_info.get("effective_backend") or effective_backend)
     initial_warning = reuse_info.get("initial_warning")
@@ -1123,6 +1525,7 @@ def _launch_job_process(
     reuse_base_commit = reuse_info.get("reuse_base_commit")
     reuse_repo_root = reuse_info.get("reuse_repo_root")
     reuse_run_cwd = reuse_info.get("reuse_run_cwd")
+    sync_needed = bool(reuse_info.get("sync_needed"))
 
     resolved_model: str | None = None
     route_warning: str | None = None
@@ -1197,7 +1600,7 @@ def _launch_job_process(
     lpath = _log_path(job_id, ddir)
     job: dict[str, Any] = {}
     persisted_job = False
-    handoff_marked = False
+    sync_attempted = False
     use_stdin_pipe = plan.stdin_text is not None
     if os.name == "nt":
         creationflags = (
@@ -1252,9 +1655,78 @@ def _launch_job_process(
             except TurnoutError:
                 ro_pre_dirty = None
 
-        if reuse_prior_job_id is not None:
-            _mark_worktree_handed_off(reuse_prior_job_id, job_id, ddir)
-            handoff_marked = True
+        reuse_lock = nullcontext()
+        if reuse_wt_path is not None and (sync_needed or reuse_prior_job_id is not None):
+            if repo_root is None:
+                raise TurnoutError("INVALID_STATE", "复用 Worktree 缺少仓库根目录，无法安全续接。")
+            reuse_lock = require_file_lock(
+                repo_lock_path(ddir, repo_root),
+                timeout_sec=30.0,
+                resource_label=str(repo_root),
+            )
+        with reuse_lock:
+            if reuse_prior_job_id is not None:
+                latest_prior = load_job(reuse_prior_job_id, ddir)
+                if (
+                    _normalize_fs_path(latest_prior.get("worktree_path"))
+                    != _normalize_fs_path(reuse_wt_path)
+                    or not reuse_wt_path.exists()
+                ):
+                    raise TurnoutError(
+                        "INVALID_STATE",
+                        "原会话关联的 Worktree 已变化，无法复用；请重试或新建会话。",
+                    )
+                latest_status = str(latest_prior.get("status") or "")
+                if (
+                    not sync_needed
+                    and latest_prior.get("mode") == "rw"
+                    and latest_status != "completed"
+                ):
+                    raise TurnoutError(
+                        "INVALID_STATE",
+                        f"原会话任务 {reuse_prior_job_id} 状态已变为 {latest_status}，无法直接移交 Worktree；请重试。",
+                    )
+                if sync_needed and latest_status not in (
+                    "applied",
+                    "reverted",
+                    "completed",
+                    "failed",
+                    "stopped",
+                    "timed_out",
+                ):
+                    raise TurnoutError(
+                        "INVALID_STATE",
+                        f"原会话任务 {reuse_prior_job_id} 状态已变为 {latest_status}，无法安全同步复用其 Worktree；请重试。",
+                    )
+                _mark_worktree_handed_off(reuse_prior_job_id, job_id, ddir)
+            if sync_needed:
+                if wt_path is None or repo_root is None:
+                    raise TurnoutError("INVALID_STATE", "缺少待同步的 Worktree 或仓库根目录。")
+                sync_attempted = True
+                sync_kwargs: dict[str, Any] = {}
+                if (
+                    _accepts_keyword_callable(sync_worktree_to_base, "data_dir")
+                    and _accepts_keyword_callable(sync_worktree_to_base, "job_id")
+                    and _accepts_keyword_callable(sync_worktree_to_base, "max_file_bytes")
+                ):
+                    sync_kwargs = {
+                        "data_dir": ddir,
+                        "job_id": job_id,
+                        "max_file_bytes": int(limits.get("max_snapshot_file_bytes", 10485760)),
+                    }
+                base_commit = sync_worktree_to_base(
+                    wt_path, repo_root, worktree_base, **sync_kwargs
+                )
+                try:
+                    wt_resolved = wt_path.resolve()
+                    candidate_cwd = Path(str(run_cwd or wt_path)).resolve()
+                    if (
+                        not candidate_cwd.exists()
+                        or not candidate_cwd.is_relative_to(wt_resolved)
+                    ):
+                        run_cwd = wt_path
+                except (OSError, ValueError):
+                    run_cwd = wt_path
 
         lpath.parent.mkdir(parents=True, exist_ok=True)
         lpath.write_text("", encoding="utf-8")
@@ -1307,6 +1779,8 @@ def _launch_job_process(
         }
         if reuse_prior_job_id is not None:
             job["reused_worktree_from"] = reuse_prior_job_id
+        if session_reuse:
+            job["session_reuse"] = session_reuse
         env = build_child_env(bcfg, data_dir=ddir, backend_name=str(job.get("backend") or ""))
         save_job(job, ddir)
         persisted_job = True
@@ -1342,7 +1816,7 @@ def _launch_job_process(
                 save_job(job, ddir)
             except Exception:
                 pass
-        if handoff_marked and not persisted_job and reuse_prior_job_id is not None:
+        if not persisted_job and reuse_prior_job_id is not None:
             _release_worktree_handoff(reuse_prior_job_id, job_id, ddir)
         _cleanup_plan_files(plan)
         if isinstance(exc, TurnoutError):
@@ -1573,17 +2047,79 @@ def start_job(
     max_summary = int(limits.get("max_summary_chars", 4000))
     effective_use_worktree = (mode == "rw") if use_worktree is None else bool(use_worktree)
 
-    session_info = _resolve_session_reuse(
-        session_id,
-        target_cwd=target_cwd,
-        mode=mode,
-        effective_use_worktree=effective_use_worktree,
-        worktree_base=worktree_base,
-        effective_backend=backend,
-        initial_warning=None,
-        ddir=ddir,
-        allow_ro_reuse=(use_worktree is not False),
+    auto_requested = (
+        isinstance(session_id, str) and session_id.strip().lower() == "auto"
     )
+    explicit_session_requested = (
+        isinstance(session_id, str) and bool(session_id.strip()) and not auto_requested
+    )
+    session_reuse: str | None = None
+    if auto_requested:
+        target_backend, target_model = _resolve_auto_target_route(
+            cfg, backend, tier, mode
+        )
+        ttl_sec = _backend_warm_ttl_sec(cfg, target_backend)
+        try:
+            auto_repo_root: str | None = str(detect_repo_root(target_cwd))
+        except TurnoutError:
+            auto_repo_root = None
+        auto_candidate = _resolve_auto_session_candidate(
+            ddir,
+            conversation_id=conversation_id,
+            repo_root=auto_repo_root,
+            target_files=files,
+            target_backend=target_backend,
+            target_model=target_model,
+            mode=mode,
+            use_worktree=effective_use_worktree,
+            ttl_sec=ttl_sec,
+        )
+        session_info: dict[str, Any] | None = None
+        if auto_candidate:
+            try:
+                session_info = _resolve_session_reuse(
+                    auto_candidate,
+                    target_cwd=target_cwd,
+                    mode=mode,
+                    effective_use_worktree=effective_use_worktree,
+                    worktree_base=worktree_base,
+                    effective_backend=backend,
+                    initial_warning=None,
+                    ddir=ddir,
+                    allow_ro_reuse=(use_worktree is not False),
+                )
+            except TurnoutError:
+                session_info = None
+        if session_info is not None:
+            session_reuse = "auto"
+        else:
+            session_info = _resolve_session_reuse(
+                None,
+                target_cwd=target_cwd,
+                mode=mode,
+                effective_use_worktree=effective_use_worktree,
+                worktree_base=worktree_base,
+                effective_backend=backend,
+                initial_warning=None,
+                ddir=ddir,
+                allow_ro_reuse=(use_worktree is not False),
+            )
+        session_info["session_reuse"] = session_reuse
+    else:
+        session_info = _resolve_session_reuse(
+            session_id,
+            target_cwd=target_cwd,
+            mode=mode,
+            effective_use_worktree=effective_use_worktree,
+            worktree_base=worktree_base,
+            effective_backend=backend,
+            initial_warning=None,
+            ddir=ddir,
+            allow_ro_reuse=(use_worktree is not False),
+        )
+        if explicit_session_requested:
+            session_reuse = "explicit"
+        session_info["session_reuse"] = session_reuse
     prior = session_info["prior"]
     session_id = session_info["session_id"]
     conv_id = _sanitize_conversation_id(conversation_id)
@@ -1644,7 +2180,7 @@ def start_job(
         "tier": tier,
         "mode": mode,
         "use_worktree": use_worktree,
-        "session_id": session_id,
+        "session_id": "auto" if auto_requested else session_id,
         "timeout_sec": timeout_sec,
         "idle_timeout_sec": idle_timeout_sec,
         "conversation_id": conv_id,
@@ -1653,6 +2189,7 @@ def start_job(
         "context": context if isinstance(context, str) else None,
         "verify": verify,
         "swarm_id": resolved_swarm_id,
+        "session_reuse": session_reuse,
     }
 
     max_conc = swarm.effective_max_concurrency(cfg)
@@ -1682,7 +2219,7 @@ def start_job(
             "repo_root": swarm_repo_root,
             "base_commit": None,
             "worktree_path": None,
-            "session_id": session_id,
+            "session_id": "auto" if auto_requested else session_id,
             "conversation_id": conv_id,
             "timeout_sec": timeout_sec,
             "idle_timeout_sec": idle_timeout_sec,
@@ -1707,6 +2244,8 @@ def start_job(
             "swarm_id": resolved_swarm_id,
             "launch_spec": launch_spec,
         }
+        if session_reuse:
+            queued_job["session_reuse"] = session_reuse
         save_job(queued_job, ddir)
         if resolved_swarm_id:
             swarm.register_job_in_swarm(
@@ -2342,11 +2881,20 @@ def _start_monitor_thread(
                             finally:
                                 hb_stop.set()
                                 hb_thread.join(timeout=2.0)
-                        current["status"] = "applied"
-                        current["applied_at"] = time.time()
-                        current["auto_applied"] = True
-                        current["snapshot_path"] = apply_res.get("snapshot_path")
-                        current["error"] = None
+                        if not apply_res.get("applied") and apply_res.get("snapshot_path") is None:
+                            current["status"] = "completed"
+                            current["error"] = None
+                            no_change_warn = "自动合入已跳过：Worktree 无任何待合入改动。"
+                            if current.get("warning"):
+                                current["warning"] = f"{current['warning']}；{no_change_warn}"
+                            else:
+                                current["warning"] = no_change_warn
+                        else:
+                            current["status"] = "applied"
+                            current["applied_at"] = time.time()
+                            current["auto_applied"] = True
+                            current["snapshot_path"] = apply_res.get("snapshot_path")
+                            current["error"] = None
                     except TurnoutError as exc:
                         current["status"] = "completed"
                         current["error"] = None
@@ -2967,6 +3515,13 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
     job = load_job(job_id, ddir)
 
     def _validate_apply_state(candidate: dict[str, Any]) -> None:
+        if candidate.get("mode") == "ro":
+            raise TurnoutError("INVALID_STATE", f"任务 {job_id} 为只读任务，不允许合入。")
+        if candidate.get("worktree_handed_off_to"):
+            raise TurnoutError(
+                "INVALID_STATE",
+                f"任务 {job_id} 的 Worktree 已移交或复用给后续任务 {candidate['worktree_handed_off_to']}，不允许再次合入。",
+            )
         status = candidate.get("status")
         if status in ("completed", "reverted", "timed_out", "stopped"):
             if status in ("timed_out", "stopped") and not bool(candidate.get("changed_files")):
@@ -3012,6 +3567,11 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
                 max_file_bytes=max_snap,
                 data_dir=ddir,
             )
+            if not res.get("applied") and res.get("snapshot_path") is None:
+                raise TurnoutError(
+                    "INVALID_STATE",
+                    f"任务 {job_id} 的隔离工作树没有可合入的改动。",
+                )
             job["status"] = "applied"
             job["applied_at"] = time.time()
             job["snapshot_path"] = res.get("snapshot_path")

@@ -180,14 +180,28 @@ export function formatFullTimestamp(epochSec?: number | null): string {
 }
 
 export function canApplyJob(job: JobRecord): boolean {
+  if (job.mode === 'ro') return false;
+  const handedOffTo = (job as JobRecord & { worktree_handed_off_to?: string | null })
+    .worktree_handed_off_to;
+  if (handedOffTo) return false;
+  if (
+    Array.isArray(job.changed_files) &&
+    job.changed_files.length === 0 &&
+    !job.partial_changes &&
+    !job.has_recoverable_changes
+  ) {
+    return false;
+  }
   if (typeof job.can_apply === 'boolean') return job.can_apply;
   const hasWorktree = Boolean(job.worktree_path || job.use_worktree);
+  const hasChanges = (job.changed_files?.length ?? 0) > 0 || Boolean(job.partial_changes);
   return (
     hasWorktree &&
+    hasChanges &&
     (job.status === 'completed' ||
       job.status === 'reverted' ||
-      ((job.status === 'timed_out' || job.status === 'stopped') &&
-        Boolean(job.partial_changes || (job.changed_files && job.changed_files.length > 0))))
+      job.status === 'timed_out' ||
+      job.status === 'stopped')
   );
 }
 
@@ -200,6 +214,7 @@ export function isReapplyJob(job: JobRecord): boolean {
 }
 
 export function canUndoJob(job: JobRecord): boolean {
+  if (job.mode === 'ro') return false;
   if (typeof job.can_undo === 'boolean') return job.can_undo;
   return job.status === 'applied';
 }

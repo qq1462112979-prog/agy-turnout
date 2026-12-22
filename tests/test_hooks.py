@@ -123,6 +123,92 @@ class TestHooks(unittest.TestCase):
                 {},
             )
 
+    def test_pre_invocation_compact_injects_once_per_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            compact_input = "/compact \ncontinue work"
+            first_payload = {
+                "conversationId": "conv-compact-once",
+                "invocationNum": 0,
+                "initialNumSteps": 10,
+                "lastUserInput": compact_input,
+            }
+            first = hook_runner.handle_pre_invocation(first_payload, ddir)
+            self.assertIn("injectSteps", first)
+            for invocation_num, steps in ((1, 11), (2, 12), (5, 15)):
+                self.assertEqual(
+                    hook_runner.handle_pre_invocation(
+                        dict(
+                            first_payload,
+                            invocationNum=invocation_num,
+                            initialNumSteps=steps,
+                        ),
+                        ddir,
+                    ),
+                    {},
+                )
+            # Background-task wakeup resets invocationNum to 0 with identical input.
+            self.assertEqual(
+                hook_runner.handle_pre_invocation(
+                    dict(first_payload, invocationNum=0, initialNumSteps=16), ddir
+                ),
+                {},
+            )
+
+            # New /compact turn with different input injects once again.
+            new_turn = dict(
+                first_payload,
+                invocationNum=0,
+                initialNumSteps=17,
+                lastUserInput="/compact \nnext task",
+            )
+            self.assertIn("injectSteps", hook_runner.handle_pre_invocation(new_turn, ddir))
+            self.assertEqual(
+                hook_runner.handle_pre_invocation(
+                    dict(new_turn, invocationNum=1, initialNumSteps=18), ddir
+                ),
+                {},
+            )
+
+            # Same bare /compact after history compaction (step reset) injects once more.
+            bare = dict(
+                first_payload,
+                invocationNum=0,
+                initialNumSteps=19,
+                lastUserInput="/compact",
+            )
+            self.assertIn("injectSteps", hook_runner.handle_pre_invocation(bare, ddir))
+            self.assertEqual(
+                hook_runner.handle_pre_invocation(
+                    dict(bare, invocationNum=1, initialNumSteps=20), ddir
+                ),
+                {},
+            )
+            self.assertIn(
+                "injectSteps",
+                hook_runner.handle_pre_invocation(
+                    dict(bare, invocationNum=0, initialNumSteps=3), ddir
+                ),
+            )
+
+    def test_pre_invocation_state_message_is_compact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            config.set_modes(
+                dispatch_mode="auto",
+                delegation_level="max",
+                swarm_intensity="turbo",
+                data_dir=ddir,
+            )
+            cfg, _, _ = config.load_config(ddir)
+            _, msg = hook_runner._build_state_fingerprint(cfg)
+            self.assertLess(len(msg), 420)
+            self.assertNotIn("WaitMsBeforeAsync=500", msg)
+            self.assertNotIn("Prefer structured task_type/files", msg)
+            self.assertIn("[Turnout State] dispatch=auto", msg)
+            self.assertIn("delegation=max", msg)
+            self.assertIn("Swarm=turbo(max=6)", msg)
+
     def test_pre_invocation_periodic_and_reset_reinjection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)

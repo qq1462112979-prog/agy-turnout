@@ -30,12 +30,12 @@
     "idle_timeout_sec": 300,
     "default_timeout_sec": 0,
     "max_steps": 0,
+    "headless_preamble": true,
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
     "max_diff_ui_bytes": 262144,
     "max_snapshot_file_bytes": 10485760,
     "max_recursion_depth": 1,
-    "headless_preamble": true,
     "worktree_base": "workspace"
   },
   "backends": {
@@ -50,7 +50,8 @@
         "strong": ""
       },
       "env_passthrough": [],
-      "extra_args": []
+      "extra_args": [],
+      "warm_session_ttl_min": 20
     },
     "dsh": {
       "enabled": false,
@@ -66,7 +67,8 @@
         "strong": ""
       },
       "env_passthrough": ["DEEPSEEK_API_KEY"],
-      "extra_args": []
+      "extra_args": [],
+      "warm_session_ttl_min": 20
     }
   }
 }

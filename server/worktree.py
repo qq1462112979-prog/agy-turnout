@@ -297,6 +297,65 @@ def create_worktree(
     return WorktreeCreateResult(wt_path, repo_root, base_commit, warnings)
 
 
+def _git_common_dir(path: Path) -> Path:
+    proc = _run_git(path, ["rev-parse", "--git-common-dir"])
+    raw = proc.stdout.strip()
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = path / candidate
+    return candidate.resolve()
+
+
+def sync_worktree_to_base(
+    worktree_path: str | Path,
+    repo_root: str | Path,
+    worktree_base: str = "workspace",
+    *,
+    data_dir: Path | None = None,
+    job_id: str | None = None,
+    max_file_bytes: int = 10485760,
+) -> str:
+    """Reset an existing managed worktree in place to a fresh main baseline."""
+    raw_wt = Path(worktree_path)
+    repo = Path(repo_root).resolve()
+    _assert_no_symlink_components(raw_wt, "Worktree")
+    if raw_wt.is_symlink():
+        raise TurnoutError("WORKTREE_ERROR", f"拒绝同步符号链接 Worktree：{raw_wt}")
+    if not raw_wt.exists() or not raw_wt.is_dir():
+        raise TurnoutError("WORKTREE_ERROR", f"Worktree 目录不存在：{raw_wt}")
+    wt_resolved = raw_wt.resolve()
+    allowed_root = worktrees_dir(data_dir).resolve()
+    if not _is_safe_removal_target(repo, wt_resolved, allowed_root):
+        raise TurnoutError("WORKTREE_ERROR", f"拒绝同步不安全的 Worktree 路径：{raw_wt}")
+    if not repo.exists() or not repo.is_dir():
+        raise TurnoutError("WORKTREE_ERROR", f"仓库根目录不存在：{repo_root}")
+    repo_common = _git_common_dir(repo)
+    wt_common = _git_common_dir(wt_resolved)
+    if os.path.normcase(os.path.normpath(str(repo_common))) != os.path.normcase(
+        os.path.normpath(str(wt_common))
+    ):
+        raise TurnoutError(
+            "WORKTREE_ERROR",
+            f"Worktree 不属于当前仓库，拒绝同步：{raw_wt}",
+        )
+    if worktree_base == "workspace":
+        sync_job_id = job_id or f"sync_{wt_resolved.name}_{os.getpid()}_{os.urandom(4).hex()}"
+        base_commit, _is_ephemeral, _warnings = _create_ephemeral_base_commit(
+            repo,
+            sync_job_id,
+            data_dir=data_dir,
+            max_file_bytes=max_file_bytes,
+        )
+    else:
+        base_commit = get_head_commit(repo)
+    # Re-check after baseline creation in case the worktree path was swapped or removed.
+    if raw_wt.is_symlink() or not raw_wt.exists() or raw_wt.resolve() != wt_resolved:
+        raise TurnoutError("WORKTREE_ERROR", f"Worktree 路径在同步期间发生变化：{raw_wt}")
+    _run_git(repo, ["-C", str(wt_resolved), "reset", "--hard", base_commit])
+    _run_git(repo, ["-C", str(wt_resolved), "clean", "-fdx"])
+    return base_commit
+
+
 def _parse_porcelain_z(raw: bytes) -> dict[str, str]:
     """Parse `git status --porcelain=v1 -z -uall` output into {relpath: status_code}."""
     entries: dict[str, str] = {}

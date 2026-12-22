@@ -650,11 +650,16 @@ def _aggregate_status(counts: dict[str, int], total: int) -> str:
 
 
 def _is_apply_candidate(job: dict) -> bool:
-    if job.get("mode") != "rw" or job.get("status") not in _APPLY_READY_STATUSES:
+    if job.get("mode") != "rw" or job.get("status") != "completed":
         return False
-    if job.get("can_apply") is True:
-        return True
-    return bool(job.get("changed_files"))
+    if job.get("worktree_handed_off_to"):
+        return False
+    changed_files = job.get("changed_files")
+    if isinstance(changed_files, list):
+        return len(changed_files) > 0 or bool(job.get("partial_changes"))
+    if changed_files is not None:
+        return bool(changed_files) or bool(job.get("partial_changes"))
+    return job.get("can_apply") is True
 
 
 def compute_swarm_summary(swarm_record: dict, jobs: list[dict]) -> dict:
@@ -671,17 +676,21 @@ def compute_swarm_summary(swarm_record: dict, jobs: list[dict]) -> dict:
         non_cache, cache_read = _job_tokens(job)
         non_cache_tokens += non_cache
         cache_read_tokens += cache_read
-        for raw_file in job.get("changed_files") or []:
-            if isinstance(raw_file, str) and raw_file.strip():
-                norm = raw_file.strip().replace("\\", "/")
-                changed_files.add(norm.casefold() if os.name == "nt" else norm)
+        if job.get("mode") != "ro":
+            for raw_file in job.get("changed_files") or []:
+                if isinstance(raw_file, str) and raw_file.strip():
+                    norm = raw_file.strip().replace("\\", "/")
+                    changed_files.add(norm.casefold() if os.name == "nt" else norm)
 
     total = len(job_list)
     has_active = counts["running"] > 0 or counts["queued"] > 0
     can_apply = bool(
         not has_active and any(_is_apply_candidate(job) for job in job_list)
     )
-    can_undo = counts["applied"] > 0
+    can_undo = any(
+        job.get("mode") == "rw" and job.get("status") == "applied"
+        for job in job_list
+    )
     can_discard = any(
         str(job.get("status") or "") in (_DISCARDABLE_STATUSES | _ACTIVE_STATUSES)
         for job in job_list
@@ -983,10 +992,17 @@ def undo_swarm(
     ordered_ids: list[str] = []
     for raw_id in record.get("applied_job_ids") or []:
         if isinstance(raw_id, str) and raw_id not in ordered_ids:
-            ordered_ids.append(raw_id)
+            job = jobs_by_id.get(raw_id)
+            if job and job.get("mode") == "rw":
+                ordered_ids.append(raw_id)
     for job in swarm_jobs:
         jid = str(job.get("job_id") or "")
-        if jid and job.get("status") == "applied" and jid not in ordered_ids:
+        if (
+            jid
+            and job.get("mode") == "rw"
+            and job.get("status") == "applied"
+            and jid not in ordered_ids
+        ):
             ordered_ids.append(jid)
 
     undo_ids = [

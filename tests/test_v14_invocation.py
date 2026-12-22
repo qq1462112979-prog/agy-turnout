@@ -723,6 +723,47 @@ class TestV14Invocation(unittest.TestCase):
                 self.assertIn("boom details", out_fail)
                 self.assertIn("report_required", out_fail)
 
+    def test_ctl_await_prints_session_id_in_normal_and_brief_modes(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            self._save_fake_job(
+                data, "job_sess_normal", status="completed", session_id="ses_abc123"
+            )
+            self._save_fake_job(
+                data, "job_sess_brief", status="completed", session_id="ses_abc123"
+            )
+            self._save_fake_job(
+                data, "job_sess_none", status="completed", session_id=None
+            )
+            self._save_fake_job(
+                data, "job_sess_empty", status="completed", session_id="  "
+            )
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": str(data)}, clear=False):
+                for job_id, extra_args in (
+                    ("job_sess_normal", []),
+                    ("job_sess_brief", ["--brief"]),
+                ):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = ctl.main(["await", job_id, "--timeout", "1", *extra_args])
+                    self.assertEqual(rc, 0)
+                    out = buf.getvalue()
+                    self.assertIn(f"job={job_id}", out)
+                    self.assertIn("session=ses_abc123", out)
+
+                for job_id in ("job_sess_none", "job_sess_empty"):
+                    for extra_args in ([], ["--brief"]):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = ctl.main(
+                                ["await", job_id, "--timeout", "1", *extra_args]
+                            )
+                        self.assertEqual(rc, 0)
+                        out = buf.getvalue()
+                        self.assertIn(f"job={job_id}", out)
+                        self.assertNotIn("session=", out)
+
     def test_orphan_reconcile_alive_monitor_20s_within_grace_not_orphaned(self) -> None:
         import subprocess
         import sys

@@ -1033,6 +1033,143 @@ class TestSwarm(unittest.TestCase):
                 {"job_d_q", "job_d_c", "job_d_a"},
             )
 
+    def test_ro_worktree_job_has_no_apply_or_undo_and_cannot_apply(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            data.mkdir()
+            self._init_git_repo(repo, {"hello.txt": "v1\n"})
+            self._write_job_config(data)
+
+            plan = self._fake_plan("print('read only done')")
+            res = self._start_job_with_plan(
+                data,
+                repo,
+                plan,
+                "inspect only",
+                mode="ro",
+                use_worktree=True,
+                wait_sec=10,
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["changed_files"], [])
+            self.assertFalse(res["can_apply"])
+            self.assertFalse(res["can_undo"])
+
+            listed = jobs.list_jobs(data_dir=data)
+            ro_listed = next(item for item in listed if item["job_id"] == res["job_id"])
+            self.assertFalse(ro_listed["can_apply"])
+            self.assertFalse(ro_listed["can_undo"])
+
+            with self.assertRaises(TurnoutError) as ctx:
+                jobs.apply_job(res["job_id"], data_dir=data)
+            self.assertEqual(ctx.exception.code, "INVALID_STATE")
+            stored = jobs.load_job(res["job_id"], data_dir=data)
+            self.assertEqual(stored["status"], "completed")
+            self.assertIsNone(stored.get("snapshot_path"))
+
+    def test_ro_handoff_worktree_not_undoable_or_inherited_by_rw(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            data.mkdir()
+            self._init_git_repo(repo, {"hello.txt": "v1\n"})
+            self._write_job_config(data)
+            sid = "swm_ro_handoff"
+
+            ro_plan = self._fake_plan("print('inspect only')")
+            ro = self._start_job_with_plan(
+                data,
+                repo,
+                ro_plan,
+                "inspect only",
+                mode="ro",
+                use_worktree=True,
+                wait_sec=10,
+                swarm_id=sid,
+            )
+            ro_id = ro["job_id"]
+            ro_job = jobs.load_job(ro_id, data)
+            ro_job["session_id"] = "ses_ro_handoff"
+            jobs.save_job(ro_job, data)
+
+            rw_plan = self._fake_plan(
+                "from pathlib import Path; "
+                "Path('handoff.txt').write_text('rw\\n', encoding='utf-8'); "
+                "print('done')"
+            )
+            rw = self._start_job_with_plan(
+                data,
+                repo,
+                rw_plan,
+                "edit after ro",
+                mode="rw",
+                use_worktree=True,
+                session_id="ses_ro_handoff",
+                wait_sec=10,
+                swarm_id=sid,
+            )
+            rw_id = rw["job_id"]
+            self.assertEqual(rw["status"], "completed")
+            self.assertEqual(rw.get("reused_worktree_from"), ro_id)
+            rw_job = jobs.load_job(rw_id, data)
+            self.assertIn("handoff.txt", rw_job["changed_files"])
+
+            ro_after = jobs.load_job(ro_id, data)
+            self.assertEqual(ro_after.get("worktree_handed_off_to"), rw_id)
+            self.assertEqual(ro_after.get("changed_files"), [])
+            jobs._backfill_job_from_log_and_worktree(
+                ro_after, parse_usage=False, refresh_changes=True
+            )
+            self.assertEqual(ro_after.get("changed_files"), [])
+            ro_status = jobs.get_job_status(ro_id, data_dir=data)
+            self.assertFalse(ro_status["can_apply"])
+            self.assertFalse(ro_status["can_undo"])
+
+            # Simulate a legacy RO record previously marked applied; it must stay excluded.
+            ro_after["status"] = "applied"
+            ro_after["changed_files"] = ["handoff.txt"]
+            ro_after["snapshot_path"] = None
+            jobs.save_job(ro_after, data)
+            applied = jobs.apply_job(rw_id, data_dir=data)
+            self.assertEqual(applied["status"], "applied")
+            swarm.save_swarm(
+                {
+                    "swarm_id": sid,
+                    "job_ids": [ro_id, rw_id],
+                    "applied_job_ids": [ro_id, rw_id],
+                },
+                data,
+            )
+            record = swarm.load_swarm(sid, data)
+            summary = swarm.compute_swarm_summary(
+                record,
+                [jobs.load_job(ro_id, data), jobs.load_job(rw_id, data)],
+            )
+            self.assertTrue(summary["can_undo"])
+            self.assertEqual(summary["changed_files_count"], 1)
+            only_ro_summary = swarm.compute_swarm_summary(
+                record, [jobs.load_job(ro_id, data)]
+            )
+            self.assertFalse(only_ro_summary["can_undo"])
+
+            undone = swarm.undo_swarm(sid, data_dir=data)
+            self.assertEqual(undone["undone_job_ids"], [rw_id])
+            self.assertEqual(jobs.load_job(ro_id, data)["status"], "applied")
+
+    def test_summary_can_apply_false_for_empty_changed_files_despite_flag(self) -> None:
+        job = {
+            "job_id": "job_empty_rw",
+            "mode": "rw",
+            "status": "completed",
+            "changed_files": [],
+            "can_apply": True,
+        }
+        summary = swarm.compute_swarm_summary({"swarm_id": "swm_empty"}, [job])
+        self.assertFalse(summary["can_apply"])
+
     # ------------------------------------------------------------------
     # MCP & CLI integration
     # ------------------------------------------------------------------

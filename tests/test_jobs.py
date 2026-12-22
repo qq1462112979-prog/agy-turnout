@@ -8,6 +8,7 @@ from unittest import mock
 
 from server import adapters, config, jobs
 from server.config import TurnoutError
+from server.worktree import create_worktree, remove_worktree, sync_worktree_to_base
 
 
 class TestJobs(unittest.TestCase):
@@ -17,7 +18,13 @@ class TestJobs(unittest.TestCase):
         os.environ.pop("AGY_TURNOUT_DEPTH", None)
         self.addCleanup(depth_env.stop)
 
-    def _write_cfg(self, data_dir: Path) -> None:
+    def _write_cfg(
+        self,
+        data_dir: Path,
+        *,
+        warm_session_ttl_min: int | None = None,
+        swarm: dict | None = None,
+    ) -> None:
         cfg = {
             "version": 1,
             "dispatch_mode": "auto",
@@ -34,6 +41,10 @@ class TestJobs(unittest.TestCase):
                 }
             },
         }
+        if warm_session_ttl_min is not None:
+            cfg["backends"]["dsh"]["warm_session_ttl_min"] = warm_session_ttl_min
+        if swarm is not None:
+            cfg["swarm"] = swarm
         config.save_config(cfg, data_dir)
 
     def _init_git_repo(self, root: Path) -> None:
@@ -55,6 +66,29 @@ class TestJobs(unittest.TestCase):
         (root / "hello.txt").write_bytes(b"v1\n")
         _git("add", "hello.txt")
         _git("commit", "-m", "init hello")
+
+    def _run_script_job(
+        self,
+        cwd: Path,
+        data_dir: Path,
+        prompt: str,
+        script: str,
+        **kwargs: object,
+    ) -> dict:
+        fake_plan = adapters.CommandPlan(
+            backend="dsh",
+            backend_type="dsh",
+            model="",
+            argv=[sys.executable, "-c", script],
+            resolved_command=sys.executable,
+        )
+        kwargs.setdefault("wait_sec", 10)
+        with mock.patch("server.jobs.build_command", return_value=fake_plan):
+            with mock.patch(
+                "server.jobs.select_backend",
+                return_value=("dsh", {"env_passthrough": []}),
+            ):
+                return jobs.start_job(str(cwd), prompt, data_dir=data_dir, **kwargs)
 
     def test_large_output_truncated_and_secret_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -964,6 +998,1029 @@ class TestJobs(unittest.TestCase):
             self.assertEqual(loaded["status"], "completed")
             self.assertEqual(len(listed), 1)
             self.assertGreaterEqual(attempts["count"], 3)
+
+
+    def test_rw_applied_to_rw_reuses_worktree_syncs_in_place_and_keeps_undo(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            self._write_cfg(data)
+            self._init_git_repo(repo)
+
+            rw1_script = (
+                "from pathlib import Path\n"
+                "Path('hello.txt').write_bytes(b'rw1\\n')\n"
+                "Path('rw1.txt').write_bytes(b'rw1 new\\n')\n"
+                "print('done')\n"
+            )
+            rw1 = self._run_script_job(
+                repo,
+                data,
+                "rw1 edit",
+                rw1_script,
+                mode="rw",
+                session_id="ses_rw_chain",
+            )
+            self.assertEqual(rw1["status"], "completed")
+            rw1_job = jobs.load_job(rw1["job_id"], data_dir=data)
+            wt_path = Path(str(rw1_job["worktree_path"]))
+            self.assertEqual(rw1_job["changed_files"], ["hello.txt", "rw1.txt"])
+
+            applied1 = jobs.apply_job(rw1["job_id"], data_dir=data)
+            self.assertEqual(applied1["status"], "applied")
+            self.assertEqual((repo / "hello.txt").read_bytes(), b"rw1\n")
+            self.assertTrue((repo / "rw1.txt").exists())
+
+            # Main workspace changes after RW1 apply must be captured by the fresh baseline.
+            (repo / "main_only.txt").write_bytes(b"main only\n")
+            rw2_script = (
+                "from pathlib import Path\n"
+                "assert Path('hello.txt').read_bytes() == b'rw1\\n'\n"
+                "assert Path('rw1.txt').read_bytes() == b'rw1 new\\n'\n"
+                "assert Path('main_only.txt').read_bytes() == b'main only\\n'\n"
+                "Path('rw2.txt').write_bytes(b'rw2 new\\n')\n"
+                "print('done')\n"
+            )
+            rw2 = self._run_script_job(
+                repo,
+                data,
+                "rw2 incremental edit",
+                rw2_script,
+                mode="rw",
+                session_id="ses_rw_chain",
+            )
+            self.assertEqual(rw2["status"], "completed", rw2.get("error"))
+            rw2_job = jobs.load_job(rw2["job_id"], data_dir=data)
+            self.assertEqual(
+                Path(str(rw2_job["worktree_path"])).resolve(), wt_path.resolve()
+            )
+            self.assertEqual(rw2_job["reused_worktree_from"], rw1["job_id"])
+            self.assertEqual(rw2_job["changed_files"], ["rw2.txt"])
+            self.assertNotEqual(rw2_job["base_commit"], rw1_job["base_commit"])
+            self.assertEqual(
+                jobs.load_job(rw1["job_id"], data_dir=data)["worktree_handed_off_to"],
+                rw2["job_id"],
+            )
+
+            applied2 = jobs.apply_job(rw2["job_id"], data_dir=data)
+            self.assertEqual(applied2["status"], "applied")
+            self.assertEqual((repo / "rw2.txt").read_bytes(), b"rw2 new\n")
+
+            # RW1 undo still restores RW1's raw-byte snapshot, untouched by worktree reuse.
+            undone1 = jobs.undo_job(rw1["job_id"], data_dir=data)
+            self.assertEqual(undone1["status"], "reverted")
+            self.assertEqual((repo / "hello.txt").read_bytes(), b"v1\n")
+            self.assertFalse((repo / "rw1.txt").exists())
+            self.assertTrue((repo / "main_only.txt").exists())
+            self.assertTrue((repo / "rw2.txt").exists())
+
+            # RW1 was handed off and then reverted: it must never double-apply RW2's worktree.
+            with self.assertRaises(TurnoutError) as ctx:
+                jobs.apply_job(rw1["job_id"], data_dir=data)
+            self.assertEqual(ctx.exception.code, "INVALID_STATE")
+
+    def test_rw_completed_review_mode_hands_off_worktree_and_blocks_prior_apply(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            self._write_cfg(data)
+            self._init_git_repo(repo)
+
+            rw1_script = (
+                "from pathlib import Path\n"
+                "Path('hello.txt').write_bytes(b'review edit\\n')\n"
+                "Path('rw1_new.txt').write_bytes(b'review new\\n')\n"
+                "print('done')\n"
+            )
+            rw1 = self._run_script_job(
+                repo,
+                data,
+                "rw1 review edit",
+                rw1_script,
+                mode="rw",
+                session_id="ses_rw_handoff",
+            )
+            self.assertEqual(rw1["status"], "completed")
+            rw1_job = jobs.load_job(rw1["job_id"], data_dir=data)
+            wt_path = Path(str(rw1_job["worktree_path"]))
+            base1 = rw1_job["base_commit"]
+            self.assertFalse(rw1_job.get("worktree_handed_off_to"))
+
+            rw2_script = (
+                "from pathlib import Path\n"
+                "assert Path('hello.txt').read_bytes() == b'review edit\\n'\n"
+                "assert Path('rw1_new.txt').read_bytes() == b'review new\\n'\n"
+                "Path('rw2.txt').write_bytes(b'rw2 after review\\n')\n"
+                "print('done')\n"
+            )
+            rw2 = self._run_script_job(
+                repo,
+                data,
+                "rw2 continue review",
+                rw2_script,
+                mode="rw",
+                session_id="ses_rw_handoff",
+            )
+            self.assertEqual(rw2["status"], "completed", rw2.get("error"))
+            rw2_job = jobs.load_job(rw2["job_id"], data_dir=data)
+            self.assertEqual(
+                Path(str(rw2_job["worktree_path"])).resolve(), wt_path.resolve()
+            )
+            self.assertEqual(rw2_job["base_commit"], base1)
+            self.assertEqual(rw2_job["reused_worktree_from"], rw1["job_id"])
+            self.assertEqual(
+                sorted(rw2_job["changed_files"]),
+                ["hello.txt", "rw1_new.txt", "rw2.txt"],
+            )
+            rw1_after = jobs.load_job(rw1["job_id"], data_dir=data)
+            self.assertEqual(rw1_after["worktree_handed_off_to"], rw2["job_id"])
+
+            with self.assertRaises(TurnoutError) as ctx:
+                jobs.apply_job(rw1["job_id"], data_dir=data)
+            self.assertEqual(ctx.exception.code, "INVALID_STATE")
+
+            applied2 = jobs.apply_job(rw2["job_id"], data_dir=data)
+            self.assertEqual(applied2["status"], "applied")
+            self.assertEqual(
+                sorted(applied2["applied"]), ["hello.txt", "rw1_new.txt", "rw2.txt"]
+            )
+            self.assertEqual((repo / "hello.txt").read_bytes(), b"review edit\n")
+            self.assertEqual((repo / "rw1_new.txt").read_bytes(), b"review new\n")
+            self.assertEqual((repo / "rw2.txt").read_bytes(), b"rw2 after review\n")
+
+            undone2 = jobs.undo_job(rw2["job_id"], data_dir=data)
+            self.assertEqual(undone2["status"], "reverted")
+            self.assertEqual((repo / "hello.txt").read_bytes(), b"v1\n")
+            self.assertFalse((repo / "rw1_new.txt").exists())
+            self.assertFalse((repo / "rw2.txt").exists())
+
+    def test_rw_deleted_or_discarded_prior_worktree_fails_fast_without_new_worktree(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            self._write_cfg(data)
+            self._init_git_repo(repo)
+            wt_root = config.worktrees_dir(data)
+            jobs_dir = config.jobs_dir(data)
+
+            rw_deleted = self._run_script_job(
+                repo,
+                data,
+                "rw deleted prior",
+                "print('done')",
+                mode="rw",
+                session_id="ses_rw_deleted",
+            )
+            rw_deleted_job = jobs.load_job(rw_deleted["job_id"], data_dir=data)
+            deleted_wt = Path(str(rw_deleted_job["worktree_path"]))
+            remove_worktree(repo, deleted_wt, data_dir=data)
+            self.assertFalse(deleted_wt.exists())
+            jobs_before = {p.name for p in jobs_dir.glob("job_*.json")}
+            wts_before = {p.name for p in wt_root.iterdir()}
+            with self.assertRaises(TurnoutError) as ctx_deleted:
+                self._run_script_job(
+                    repo,
+                    data,
+                    "rw2 after deleted",
+                    "print('should not launch')",
+                    mode="rw",
+                    session_id="ses_rw_deleted",
+                )
+            self.assertEqual(ctx_deleted.exception.code, "INVALID_STATE")
+            self.assertIn("Worktree", ctx_deleted.exception.message)
+            self.assertEqual({p.name for p in jobs_dir.glob("job_*.json")}, jobs_before)
+            self.assertEqual({p.name for p in wt_root.iterdir()}, wts_before)
+
+            rw_discarded = self._run_script_job(
+                repo,
+                data,
+                "rw discarded prior",
+                "print('done')",
+                mode="rw",
+                session_id="ses_rw_discarded",
+            )
+            rw_discarded_job = jobs.load_job(rw_discarded["job_id"], data_dir=data)
+            discarded_wt = Path(str(rw_discarded_job["worktree_path"]))
+            discarded = jobs.discard_job(rw_discarded["job_id"], data_dir=data)
+            self.assertEqual(discarded["status"], "discarded")
+            self.assertFalse(discarded_wt.exists())
+            jobs_before = {p.name for p in jobs_dir.glob("job_*.json")}
+            wts_before = {p.name for p in wt_root.iterdir()}
+            with self.assertRaises(TurnoutError) as ctx_discarded:
+                self._run_script_job(
+                    repo,
+                    data,
+                    "rw2 after discard",
+                    "print('should not launch')",
+                    mode="rw",
+                    session_id="ses_rw_discarded",
+                )
+            self.assertEqual(ctx_discarded.exception.code, "INVALID_STATE")
+            self.assertIn("Worktree", ctx_discarded.exception.message)
+            self.assertEqual({p.name for p in jobs_dir.glob("job_*.json")}, jobs_before)
+            self.assertEqual({p.name for p in wt_root.iterdir()}, wts_before)
+
+    def test_rw_dirty_terminal_prior_rejected_and_sync_boundary_checked(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            self._write_cfg(data)
+            self._init_git_repo(repo)
+
+            rw1 = self._run_script_job(
+                repo,
+                data,
+                "rw1 dirty stopped",
+                "from pathlib import Path; Path('hello.txt').write_bytes(b'partial\\n'); print('done')",
+                mode="rw",
+                session_id="ses_rw_dirty_stopped",
+            )
+            rw1_job = jobs.load_job(rw1["job_id"], data_dir=data)
+            wt_path = Path(str(rw1_job["worktree_path"]))
+            rw1_job["status"] = "stopped"
+            jobs.save_job(rw1_job, data_dir=data)
+            with self.assertRaises(TurnoutError) as ctx_dirty:
+                self._run_script_job(
+                    repo,
+                    data,
+                    "rw2 after dirty stop",
+                    "print('should not launch')",
+                    mode="rw",
+                    session_id="ses_rw_dirty_stopped",
+                )
+            self.assertEqual(ctx_dirty.exception.code, "INVALID_STATE")
+            self.assertEqual((repo / "hello.txt").read_bytes(), b"v1\n")
+            self.assertFalse((repo / "partial.txt").exists())
+
+            # Direct sync must refuse the main repo, external dirs, and foreign worktrees.
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "keep.txt").write_bytes(b"keep\n")
+            for target in (repo, outside):
+                with self.assertRaises(TurnoutError) as ctx_unsafe:
+                    sync_worktree_to_base(target, repo, "head", data_dir=data)
+                self.assertEqual(ctx_unsafe.exception.code, "WORKTREE_ERROR")
+            self.assertEqual((repo / "hello.txt").read_bytes(), b"v1\n")
+            self.assertTrue((outside / "keep.txt").exists())
+
+            foreign_repo = base / "foreign_repo"
+            self._init_git_repo(foreign_repo)
+            foreign = create_worktree("job_foreign_sync", foreign_repo, data_dir=data)
+            foreign_wt = Path(str(foreign["worktree_path"]))
+            (foreign_wt / "hello.txt").write_bytes(b"foreign dirty\n")
+            with self.assertRaises(TurnoutError) as ctx_foreign:
+                sync_worktree_to_base(foreign_wt, repo, "head", data_dir=data)
+            self.assertEqual(ctx_foreign.exception.code, "WORKTREE_ERROR")
+            self.assertEqual((foreign_wt / "hello.txt").read_bytes(), b"foreign dirty\n")
+
+            # Sync the valid RW1 worktree in place to HEAD, dropping its stale diff.
+            (repo / "hello.txt").write_bytes(b"current main\n")
+            new_base = sync_worktree_to_base(wt_path, repo, "workspace", data_dir=data)
+            self.assertNotEqual(new_base, rw1_job["base_commit"])
+            self.assertEqual((wt_path / "hello.txt").read_bytes(), b"current main\n")
+            self.assertEqual((repo / "hello.txt").read_bytes(), b"current main\n")
+            self.assertTrue(wt_path.exists())
+
+            # Rejected dirty stopped prior was not handed off.
+            self.assertFalse(
+                jobs.load_job(rw1["job_id"], data_dir=data).get("worktree_handed_off_to")
+            )
+
+    def _save_warm_job(self, data: Path, **overrides: object) -> dict:
+        import time
+
+        now = time.time()
+        session_id = str(overrides.get("session_id", "ses_warm"))
+        job: dict = {
+            "job_id": f"job_warm_{session_id}",
+            "status": "completed",
+            "backend": "dsh",
+            "model": "m1",
+            "mode": "ro",
+            "session_id": session_id,
+            "conversation_id": "conv1",
+            "repo_root": None,
+            "worktree_path": None,
+            "prompt_files": ["hello.txt"],
+            "changed_files": [],
+            "steps_count": 3,
+            "usage": {"output_tokens": 1000, "reasoning_tokens": 100},
+            "created_at": now - 900,
+            "finished_at": now - 900,
+            "log_path": str(data / "logs" / "dummy.log"),
+        }
+        job.update(overrides)
+        jobs.save_job(job, data_dir=data)
+        return job
+
+    def test_auto_candidate_warm_ttl_window_and_expired_miss(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            now = time.time()
+            self._save_warm_job(
+                data,
+                session_id="ses_warm",
+                created_at=now - 16 * 60,
+                finished_at=now - 15 * 60,
+            )
+            kwargs = dict(
+                conversation_id="conv1",
+                repo_root=None,
+                target_files=["hello.txt"],
+                target_backend="dsh",
+                target_model="m1",
+                mode="ro",
+                use_worktree=False,
+            )
+            self.assertEqual(
+                jobs._resolve_auto_session_candidate(data, now_ts=now, **kwargs),
+                "ses_warm",
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(
+                    data, now_ts=now + 10 * 60, **kwargs
+                )
+            )
+
+    def test_auto_candidate_requires_files_and_prefers_subset_overlap(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            now = time.time()
+            self._save_warm_job(
+                data,
+                job_id="job_partial",
+                session_id="ses_partial",
+                prompt_files=["a.py", "x.py"],
+                created_at=now - 70,
+                finished_at=now - 60,
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_subset",
+                session_id="ses_subset",
+                prompt_files=["a.py", "b.py", "c.py"],
+                created_at=now - 610,
+                finished_at=now - 600,
+            )
+            kwargs = dict(
+                conversation_id="conv1",
+                repo_root=None,
+                target_backend="dsh",
+                target_model="m1",
+                mode="ro",
+                use_worktree=False,
+                now_ts=now,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, target_files=[], **kwargs)
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, target_files=None, **kwargs)
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(
+                    data, target_files=["zzz.py"], **kwargs
+                )
+            )
+            self.assertEqual(
+                jobs._resolve_auto_session_candidate(
+                    data, target_files=["a.py", "b.py"], **kwargs
+                ),
+                "ses_subset",
+            )
+            self.assertEqual(
+                jobs._resolve_auto_session_candidate(
+                    data, target_files=["a.py"], **kwargs
+                ),
+                "ses_partial",
+            )
+            self.assertEqual(
+                jobs._resolve_auto_session_candidate(
+                    data, target_files=["a.py", "b.py", "zzz.py"], **kwargs
+                ),
+                "ses_subset",
+            )
+
+    def test_auto_candidate_rejects_unhealthy_busy_handed_off_mismatched_and_bloated(
+        self,
+    ) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            now = time.time()
+            kwargs = dict(
+                conversation_id="conv1",
+                repo_root=None,
+                target_files=["hello.txt"],
+                target_backend="dsh",
+                target_model="m1",
+                mode="ro",
+                use_worktree=False,
+                now_ts=now,
+            )
+            for idx, status in enumerate(
+                ("failed", "timed_out", "stopped", "reverted", "discarded")
+            ):
+                self._save_warm_job(
+                    data,
+                    job_id=f"job_bad_status_{idx}",
+                    session_id=f"ses_bad_{idx}",
+                    status=status,
+                    finished_at=now - 10,
+                )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_handed_off",
+                session_id="ses_handed_off",
+                worktree_handed_off_to="job_new_owner",
+                finished_at=now - 10,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_busy_cand",
+                session_id="ses_busy",
+                finished_at=now - 10,
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_busy_runner",
+                session_id="ses_busy",
+                status="running",
+                finished_at=None,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_busy_q_cand",
+                session_id="ses_busy_q",
+                finished_at=now - 10,
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_busy_queued",
+                session_id=None,
+                status="queued",
+                finished_at=None,
+                launch_spec={"session_id": "ses_busy_q"},
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_wrong_backend",
+                session_id="ses_wrong_backend",
+                backend="other",
+                finished_at=now - 10,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_wrong_model",
+                session_id="ses_wrong_model",
+                model="m2",
+                finished_at=now - 10,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_wrong_conv",
+                session_id="ses_wrong_conv",
+                conversation_id="conv2",
+                finished_at=now - 10,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_too_many_steps",
+                session_id="ses_too_many_steps",
+                steps_count=26,
+                finished_at=now - 10,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_too_many_tokens",
+                session_id="ses_too_many_tokens",
+                usage={"output_tokens": 40000, "reasoning_tokens": 20001},
+                finished_at=now - 10,
+            )
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(data, **kwargs)
+            )
+            self._save_warm_job(
+                data,
+                job_id="job_at_limit",
+                session_id="ses_at_limit",
+                steps_count=25,
+                usage={"output_tokens": 50000, "reasoning_tokens": 10000},
+                finished_at=now - 10,
+            )
+            self.assertEqual(
+                jobs._resolve_auto_session_candidate(data, **kwargs),
+                "ses_at_limit",
+            )
+
+    def test_start_job_auto_falls_back_to_fresh_and_never_passes_literal_auto(
+        self,
+    ) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            self._write_cfg(data)
+            self._init_git_repo(repo)
+            now = time.time()
+            missing_wt = base / "missing_worktree"
+            self._save_warm_job(
+                data,
+                job_id="job_missing_wt",
+                session_id="ses_missing_wt",
+                mode="rw",
+                repo_root=str(repo),
+                worktree_path=str(missing_wt),
+                prompt_files=["hello.txt"],
+                created_at=now - 40,
+                finished_at=now - 30,
+            )
+            seen_session_ids: list[object] = []
+
+            def _fake_build_command(*args, **kwargs):
+                seen_session_ids.append(kwargs.get("session_id"))
+                return adapters.CommandPlan(
+                    backend="dsh",
+                    backend_type="dsh",
+                    model="",
+                    argv=[sys.executable, "-c", "print('done')"],
+                    resolved_command=sys.executable,
+                )
+
+            with mock.patch(
+                "server.jobs.build_command", side_effect=_fake_build_command
+            ):
+                with mock.patch(
+                    "server.jobs.select_backend",
+                    return_value=("dsh", {"env_passthrough": []}),
+                ):
+                    res = jobs.start_job(
+                        str(repo),
+                        "auto fallback missing worktree",
+                        mode="rw",
+                        session_id="auto",
+                        files=["hello.txt"],
+                        wait_sec=10,
+                        data_dir=data,
+                    )
+                    res_no_match = jobs.start_job(
+                        str(repo),
+                        "auto fallback no candidate",
+                        mode="rw",
+                        session_id="auto",
+                        files=["no_overlap.txt"],
+                        wait_sec=10,
+                        data_dir=data,
+                    )
+            self.assertEqual(res["status"], "completed", res.get("error"))
+            self.assertEqual(
+                res_no_match["status"], "completed", res_no_match.get("error")
+            )
+            self.assertIsNone(res.get("session_reuse"))
+            self.assertIsNone(res_no_match.get("session_reuse"))
+            self.assertEqual(len(seen_session_ids), 2)
+            self.assertTrue(all(sid is None for sid in seen_session_ids))
+
+    def test_start_job_auto_match_sets_session_reuse_auto(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            work = base / "work"
+            work.mkdir()
+            self._write_cfg(data)
+            now = time.time()
+            self._save_warm_job(
+                data,
+                job_id="job_warm_hit",
+                session_id="ses_auto_hit",
+                mode="ro",
+                repo_root=None,
+                worktree_path=None,
+                prompt_files=["hello.txt"],
+                changed_files=[],
+                created_at=now - 120,
+                finished_at=now - 60,
+            )
+            seen_session_ids: list[object] = []
+
+            def _fake_build_command(*args, **kwargs):
+                seen_session_ids.append(kwargs.get("session_id"))
+                return adapters.CommandPlan(
+                    backend="dsh",
+                    backend_type="dsh",
+                    model="",
+                    argv=[sys.executable, "-c", "print('done')"],
+                    resolved_command=sys.executable,
+                )
+
+            with mock.patch(
+                "server.jobs.build_command", side_effect=_fake_build_command
+            ):
+                with mock.patch(
+                    "server.jobs.select_backend",
+                    return_value=("dsh", {"env_passthrough": []}),
+                ):
+                    res = jobs.start_job(
+                        str(work),
+                        "auto warm hit",
+                        mode="ro",
+                        session_id="auto",
+                        files=["hello.txt"],
+                        wait_sec=10,
+                        data_dir=data,
+                    )
+            self.assertEqual(res["status"], "completed", res.get("error"))
+            self.assertEqual(res.get("session_reuse"), "auto")
+            self.assertEqual(res.get("session_id"), "ses_auto_hit")
+            self.assertEqual(seen_session_ids, ["ses_auto_hit"])
+            stored = jobs.load_job(res["job_id"], data_dir=data)
+            self.assertEqual(stored.get("session_reuse"), "auto")
+
+
+    def test_auto_candidate_uses_per_backend_warm_ttl_and_zero_disables(self) -> None:
+        import time
+
+        def _auto_run(data: Path, work: Path) -> tuple[dict, list[object]]:
+            seen: list[object] = []
+
+            def _fake_build_command(*args, **kwargs):
+                seen.append(kwargs.get("session_id"))
+                return adapters.CommandPlan(
+                    backend="dsh",
+                    backend_type="dsh",
+                    model="",
+                    argv=[sys.executable, "-c", "print('done')"],
+                    resolved_command=sys.executable,
+                )
+
+            with mock.patch("server.jobs.build_command", side_effect=_fake_build_command):
+                with mock.patch(
+                    "server.jobs.select_backend",
+                    return_value=("dsh", {"env_passthrough": []}),
+                ):
+                    res = jobs.start_job(
+                        str(work),
+                        "auto ttl",
+                        mode="ro",
+                        session_id="auto",
+                        files=["hello.txt"],
+                        wait_sec=10,
+                        data_dir=data,
+                    )
+            return res, seen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            now = time.time()
+
+            data_long = base / "data_long"
+            work_long = base / "work_long"
+            work_long.mkdir()
+            self._write_cfg(data_long, warm_session_ttl_min=60)
+            self._save_warm_job(
+                data_long,
+                job_id="job_old_45min",
+                session_id="ses_old_45min",
+                created_at=now - 46 * 60,
+                finished_at=now - 45 * 60,
+            )
+            res_long, seen_long = _auto_run(data_long, work_long)
+            self.assertEqual(res_long["status"], "completed", res_long.get("error"))
+            self.assertEqual(res_long.get("session_reuse"), "auto")
+            self.assertEqual(res_long.get("session_id"), "ses_old_45min")
+            self.assertEqual(seen_long, ["ses_old_45min"])
+
+            data_short = base / "data_short"
+            work_short = base / "work_short"
+            work_short.mkdir()
+            self._write_cfg(data_short, warm_session_ttl_min=5)
+            self._save_warm_job(
+                data_short,
+                job_id="job_old_10min",
+                session_id="ses_old_10min",
+                created_at=now - 11 * 60,
+                finished_at=now - 10 * 60,
+            )
+            res_short, seen_short = _auto_run(data_short, work_short)
+            self.assertEqual(res_short["status"], "completed", res_short.get("error"))
+            self.assertIsNone(res_short.get("session_reuse"))
+            self.assertEqual(seen_short, [None])
+
+            data_zero = base / "data_zero"
+            work_zero = base / "work_zero"
+            work_zero.mkdir()
+            self._write_cfg(data_zero, warm_session_ttl_min=0)
+            self._save_warm_job(
+                data_zero,
+                job_id="job_fresh_10s",
+                session_id="ses_fresh_10s",
+                created_at=now - 20,
+                finished_at=now - 10,
+            )
+            cfg_zero, _, _ = config.load_config(data_zero)
+            self.assertEqual(jobs._backend_warm_ttl_sec(cfg_zero, "dsh"), 0)
+            self.assertIsNone(
+                jobs._resolve_auto_session_candidate(
+                    data_zero,
+                    conversation_id="conv1",
+                    repo_root=None,
+                    target_files=["hello.txt"],
+                    target_backend="dsh",
+                    target_model="m1",
+                    mode="ro",
+                    use_worktree=False,
+                    ttl_sec=jobs._backend_warm_ttl_sec(cfg_zero, "dsh"),
+                )
+            )
+            res_zero, seen_zero = _auto_run(data_zero, work_zero)
+            self.assertEqual(res_zero["status"], "completed", res_zero.get("error"))
+            self.assertIsNone(res_zero.get("session_reuse"))
+            self.assertEqual(seen_zero, [None])
+
+    def test_auto_candidate_enforces_mode_compatibility(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            now = time.time()
+            wt = str(base / "wt")
+
+            def _save(name: str, **overrides: object) -> Path:
+                data = base / name
+                params: dict = {
+                    "job_id": f"job_{name}",
+                    "session_id": f"ses_{name}",
+                    "created_at": now - 30,
+                    "finished_at": now - 20,
+                }
+                params.update(overrides)
+                self._save_warm_job(data, **params)
+                return data
+
+            def _resolve(data: Path, *, mode: str, use_worktree: bool) -> str | None:
+                return jobs._resolve_auto_session_candidate(
+                    data,
+                    conversation_id="conv1",
+                    repo_root=None,
+                    target_files=["hello.txt"],
+                    target_backend="dsh",
+                    target_model="m1",
+                    mode=mode,
+                    use_worktree=use_worktree,
+                    now_ts=now,
+                )
+
+            # RO auto-reuse never picks RW candidates (completed or applied).
+            d_rw_completed = _save(
+                "ro_rejects_rw_completed", mode="rw", status="completed"
+            )
+            self.assertIsNone(
+                _resolve(d_rw_completed, mode="ro", use_worktree=False)
+            )
+            d_rw_applied = _save(
+                "ro_rejects_rw_applied",
+                mode="rw",
+                status="applied",
+                worktree_path=wt,
+            )
+            self.assertIsNone(_resolve(d_rw_applied, mode="ro", use_worktree=False))
+            d_rw_completed_wt = _save(
+                "ro_rejects_rw_completed_wt",
+                mode="rw",
+                status="completed",
+                worktree_path=wt,
+            )
+            self.assertIsNone(
+                _resolve(d_rw_completed_wt, mode="ro", use_worktree=True)
+            )
+            self.assertIsNone(_resolve(d_rw_applied, mode="ro", use_worktree=True))
+
+            # RO without worktree skips RO candidates that carry a worktree.
+            d_ro_wt = _save(
+                "ro_rejects_wt_without_use",
+                mode="ro",
+                status="completed",
+                worktree_path=wt,
+            )
+            self.assertIsNone(_resolve(d_ro_wt, mode="ro", use_worktree=False))
+            # RO without worktree accepts plain RO candidates.
+            d_ro_plain = _save(
+                "ro_accepts_plain",
+                mode="ro",
+                status="completed",
+                worktree_path=None,
+            )
+            self.assertEqual(
+                _resolve(d_ro_plain, mode="ro", use_worktree=False),
+                "ses_ro_accepts_plain",
+            )
+            # RO with worktree accepts RO worktree candidates.
+            self.assertEqual(
+                _resolve(d_ro_wt, mode="ro", use_worktree=True),
+                "ses_ro_rejects_wt_without_use",
+            )
+
+            # RW with worktree rejects unapplied RW and accepts applied RW.
+            d_rw_unapplied = _save(
+                "rw_rejects_completed",
+                mode="rw",
+                status="completed",
+                worktree_path=wt,
+            )
+            self.assertIsNone(
+                _resolve(d_rw_unapplied, mode="rw", use_worktree=True)
+            )
+            d_rw_applied_ok = _save(
+                "rw_accepts_applied",
+                mode="rw",
+                status="applied",
+                worktree_path=wt,
+            )
+            self.assertEqual(
+                _resolve(d_rw_applied_ok, mode="rw", use_worktree=True),
+                "ses_rw_accepts_applied",
+            )
+            # RW with worktree may reuse an RO worktree-backed candidate.
+            self.assertEqual(
+                _resolve(d_ro_wt, mode="rw", use_worktree=True),
+                "ses_ro_rejects_wt_without_use",
+            )
+
+    def test_queued_auto_preserves_auto_and_resolves_freshest_on_launch(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            work = base / "work"
+            work.mkdir()
+            self._write_cfg(
+                data,
+                swarm={"intensity": "light", "max_concurrency": 1, "strict_file_lock": True},
+            )
+            now = time.time()
+            self._save_warm_job(
+                data,
+                job_id="job_queue_old",
+                session_id="ses_queue_old",
+                created_at=now - 120,
+                finished_at=now - 60,
+            )
+            jobs.save_job(
+                {
+                    "job_id": "job_queue_blocker",
+                    "status": "running",
+                    "backend": "dsh",
+                    "backend_type": "dsh",
+                    "model": "m1",
+                    "mode": "ro",
+                    "session_id": "ses_blocker",
+                    "cwd": str(work),
+                    "run_cwd": str(work),
+                    "repo_root": str(work),
+                    "created_at": now,
+                    "finished_at": None,
+                    "worktree_base": "head",
+                    "log_path": str(data / "logs" / "job_queue_blocker.log"),
+                },
+                data_dir=data,
+            )
+            res = jobs.start_job(
+                str(work),
+                "queued auto",
+                mode="ro",
+                session_id="auto",
+                files=["hello.txt"],
+                wait_sec=0,
+                data_dir=data,
+            )
+            self.assertEqual(res["status"], "queued")
+            queued = jobs.load_job(res["job_id"], data_dir=data)
+            self.assertEqual(queued["launch_spec"]["session_id"], "auto")
+            self.assertEqual(queued.get("session_id"), "auto")
+
+            blocker = jobs.load_job("job_queue_blocker", data_dir=data)
+            blocker["status"] = "stopped"
+            blocker["finished_at"] = time.time()
+            jobs.save_job(blocker, data_dir=data)
+            self._save_warm_job(
+                data,
+                job_id="job_queue_new",
+                session_id="ses_queue_new",
+                created_at=now - 30,
+                finished_at=now - 10,
+            )
+            seen: list[object] = []
+
+            def _fake_build_command(*args, **kwargs):
+                seen.append(kwargs.get("session_id"))
+                return adapters.CommandPlan(
+                    backend="dsh",
+                    backend_type="dsh",
+                    model="",
+                    argv=[sys.executable, "-c", "print('done')"],
+                    resolved_command=sys.executable,
+                )
+
+            with mock.patch("server.jobs.build_command", side_effect=_fake_build_command):
+                with mock.patch(
+                    "server.jobs.select_backend",
+                    return_value=("dsh", {"env_passthrough": []}),
+                ):
+                    launched = jobs.dispatch_next_queued_jobs(data_dir=data)
+                    self.assertEqual(launched, [res["job_id"]])
+                    jobs.await_jobs([res["job_id"]], timeout_sec=10, data_dir=data)
+            final = jobs.load_job(res["job_id"], data_dir=data)
+            self.assertEqual(final["status"], "completed", final.get("error"))
+            self.assertEqual(final.get("session_id"), "ses_queue_new")
+            self.assertEqual(final.get("session_reuse"), "auto")
+            self.assertEqual(seen, ["ses_queue_new"])
+
+    def test_launch_failure_after_sync_attempt_releases_worktree_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            repo = base / "repo"
+            self._write_cfg(data)
+            self._init_git_repo(repo)
+            first = self._run_script_job(
+                repo,
+                data,
+                "rw prior for handoff release",
+                "print('done')",
+                mode="rw",
+                session_id="ses_handoff_release",
+            )
+            self.assertEqual(first["status"], "completed", first.get("error"))
+            prior = jobs.load_job(first["job_id"], data_dir=data)
+            self.assertTrue(prior.get("worktree_path"))
+            self.assertFalse(prior.get("worktree_handed_off_to"))
+
+            fake_plan = adapters.CommandPlan(
+                backend="dsh",
+                backend_type="dsh",
+                model="",
+                argv=[sys.executable, "-c", "print('should not run')"],
+                resolved_command=sys.executable,
+            )
+            with mock.patch("server.jobs.build_command", return_value=fake_plan):
+                with mock.patch(
+                    "server.jobs.select_backend",
+                    return_value=("dsh", {"env_passthrough": []}),
+                ):
+                    with mock.patch(
+                        "server.jobs.sync_worktree_to_base",
+                        side_effect=TurnoutError("WORKTREE_ERROR", "sync boom"),
+                    ):
+                        with self.assertRaises(TurnoutError) as ctx:
+                            jobs.start_job(
+                                str(repo),
+                                "rw reuse with failing sync",
+                                mode="rw",
+                                session_id="ses_handoff_release",
+                                wait_sec=10,
+                                data_dir=data,
+                            )
+            self.assertEqual(ctx.exception.code, "WORKTREE_ERROR")
+            after = jobs.load_job(first["job_id"], data_dir=data)
+            self.assertFalse(after.get("worktree_handed_off_to"))
 
 
 if __name__ == "__main__":

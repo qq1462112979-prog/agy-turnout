@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.4.2 已落地 —— 完成调用架构全面升级：零轮询事件唤醒（`turnoutctl await` 配合原生后台任务自动唤醒主控 + `wait_sec` 上限 300s + 批量 `turnout_status`）、Antigravity 生命周期 `hooks.json`（`PreInvocation` 动态状态去重注入 + `PreToolUse` 手动模式确认门禁与 `conversation_id` 自动补全）、零 LLM 依赖的隐式工作区 Worktree 基底（多波次自动继承主工作区未提交改动且保留 SHA-256 冲突保护与无损撤回）、`turnout_run` 服务端结构化 Brief 装配（`task_type`/`files`/`context`/`verify`）以及与主控/原生 `research` 正交无冲突的调度优先级（216 个单元测试与 953.3 KB 单文件离线面板构建全通过）。
+> **当前状态**：v1.5.0 已发布 —— 完成 Swarm 4 档并行编排（`off`/`light`/`standard`/`turbo`、背压队列、严格文件锁守卫、批量零 Token 控制）、Live Operations & Swarm Watchtower 监控视图（`任务 | 监控`、45s 静默停滞告警、吸底日志）、`session_id="auto"` 确定性暖会话复用与每后端 `warm_session_ttl_min`（默认 20 分钟）、Diff-First `review` 协议、`RO->RW`/`RW->RW` Worktree 复用、MCP 重启 Worker 接管，以及 Hook `/compact` 注入去重与 `[Turnout State]` 载荷瘦身（-56.5%）；284 个单元测试与 1003.1 KB 单文件离线面板构建全通过。
 
 ### 面板预览
 

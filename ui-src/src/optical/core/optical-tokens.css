@@ -623,6 +623,10 @@
     background-color: var(--opt-seg-bg);
   }
 
+  /* Tonal Containment & Ghost-at-Rest
+     - .optical-btn-primary: high-contrast inverted fill reserved for the primary action (e.g. apply/undo).
+     - .optical-btn-tonal: resting tinted surface reserved for standalone untinted-canvas controls or sole interrupt/recovery actions (e.g. stop/retry).
+     - .optical-btn-ghost: mandatory default for secondary/utility buttons inside already-tinted containers (surface-1, surface-2, optical-flat-nav) — transparent text at rest, revealing subtle surface fill only on hover/focus to avoid low-contrast "gray-on-gray" clutter. */
   .optical-btn-primary {
     background-color: var(--opt-btn-primary-bg);
     color: var(--opt-btn-primary-fg);
@@ -954,14 +958,14 @@
 
   /* Fine-Pointer Hover Spotlight Isolation (Zero pigment outside cursor spotlight radius) */
   @media (hover: hover) and (pointer: fine) {
-    html:not([data-prism="apo"]) .optical-prism.prism-hover:hover::before {
+    html:not([data-prism="apo"]) .optical-prism.prism-hover:hover:not(:has(.optical-prism.prism-hover:hover, .optical-luma-item:hover))::before {
       visibility: visible;
       opacity: clamp(0, calc(var(--opt-ca-intensity) * var(--prism-breath)), 1);
       animation: optical-prism-breathe 4.4s ease-in-out infinite;
       transition: opacity 0.22s ease, visibility 0s linear 0s;
     }
 
-    html[data-prism="apo"] .optical-prism.prism-hover:hover::before {
+    html[data-prism="apo"] .optical-prism.prism-hover:hover:not(:has(.optical-prism.prism-hover:hover, .optical-luma-item:hover))::before {
       visibility: visible;
       opacity: 1;
       transition: opacity 0.22s ease, visibility 0s linear 0s;

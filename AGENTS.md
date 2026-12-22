@@ -23,6 +23,7 @@
 - **安全与跨平台**：子进程严禁 `shell=True`；严禁硬编码密钥/本机绝对路径；日志与返回脱敏；文件读写显式 `encoding="utf-8"`；快照哈希严格基于工作区原始字节（兼顾 Windows 行尾）。
 - **适配层强解耦**：外部 CLI 命令构造、`ro` 防写、流事件/步数/相位/日志解析（`inspect_stream_line() -> StreamSignal`、`parse_log_events()`）、用量、模型与选项 100% 收敛在 `server/adapters/`；核心层（`server/*.py`）与前端（`ui-src/`）严禁硬编码具体后端名、私有 CLI 标志或私有 NDJSON 字段。
 - **工程底线**：只改任务相关代码（禁顺手重构无关文件）；严禁空 `try/except` 吞错或 Mock 造假；严禁回退 `docs/PROGRESS.md` 已确认避坑铁律。
+- **UI 视觉红线（`ui-src/`）**：监控模式列表与聚合容器禁圆角；同视图操作按钮必须复用统一高度/内边距 helper；路由/表单单行标签与控件垂直居中且列宽对齐；嵌套卡片使用 `optical-prism prism-hover` 时须保证内层悬停互斥（不同时点亮内外两层流光）；已有灰底容器（surface-1/2、顶栏）内的次级/辅助按钮遵循 Ghost-at-Rest（静止透明纯文字、悬停浮现轮廓，禁用常驻低对比度灰胶囊；高对比反色主按钮与唯一中断/恢复按钮除外）。
 
 ## 5. 高危改动先确认（须先出简短方案获确认再动文件）
 1. 修改 `${PLUGIN_DATA}/config.json` 或快照 `manifest.json` 存储格式。

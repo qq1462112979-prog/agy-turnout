@@ -4,11 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：完成 Swarm 并行编排模式（4 档强度 `off`/`light`/`standard`/`turbo`、并发背压队列、写文件冲突守卫、同对话/同仓库自动分组、共享上下文复用、自适应 Brief 压缩、面板/CLI 批量零 Token 停止/合入/撤回/丢弃），并保持 Phase 1 同 Worktree `RO -> RW` 会话复用与 Phase 2 MCP 重启韧性；既有 249/249 单测基线通过（`CI_ALIGN_OK 1.4.2`）。
+- **当前阶段**：`v1.5.0` 发布就绪 —— 完成 Swarm 4 档并行编排（`off`/`light`/`standard`/`turbo`、背压队列、严格文件锁、批量零 Token 控制）、Live Operations & Swarm Watchtower 监控视图（`任务 | 监控`、45s 静默停滞告警、吸底日志）、`session_id="auto"` 确定性暖会话复用与每后端 `warm_session_ttl_min`（默认 20 分钟）、`task_type="review"` Diff-First 协议、`RO->RW`/`RW->RW` Worktree 复用、MCP 重启 Worker 接管，以及 Hook `/compact` 注入去重与 `[Turnout State]` 载荷瘦身（-56.5%）；`缓存软时限` 单行布局打磨完成。284/284 单元测试通过、`tsc` 0 错误、`ui/panel.html` 1003.1 KB 单文件离线面板构建通过。
 - **下一步动作**：
-  1. 实测验证 Swarm 多任务并发/排队与批量合入/撤回链路；在多对话/多项目并行窗口中确认作用域隔离；按需同步部署插件目录并验证宿主热刷新下 `turnoutctl guard-refresh` 与重启接管链路。
+  1. 用户最终验收并提交 `v1.5.0` 发行；
+  2. 按需复核本机插件部署与文档同步。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：无（已同步部署并推送 `origin/main`）。
+- **待用户决策**：无（`v1.5.0` 发布就绪，等待确认提交/标签）。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -33,7 +34,7 @@
 - [x] Phase 1 同 Worktree `RO -> RW` 会话复用：`use_worktree` 默认仅 `mode == "rw"` 开启，`mode="ro"` 显式 `use_worktree=True` 时创建/保留 Worktree 供同 `session_id` 后续 `rw` 复用（含 `RO -> RO -> RW`）；`reused_worktree_from` / `worktree_handed_off_to` 记录归属转移，并发占用与跨目录复用 fail-fast，`cleanup_expired` 自动清理 24h 过期 `RO` Worktree（`tests/test_ro_rw_worktree_reuse.py`）
 - [x] Phase 2 MCP 重启韧性：子进程 `stdout` 直写 `logs/<job_id>.log`（`"ab"` 追加、父进程关闭句柄）、Windows `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`（不用 `CREATE_BREAKAWAY_FROM_JOB`）、日志文件尾随监控 + `turnout_mcp.main()` 启动 `reattach_live_jobs()` 接管存活 Worker + Windows `ctypes` 精确退出码 + `turnoutctl` `_CAN_REATTACH=False` 防劫持（`tests/test_detached_monitor_reattach.py`）
 - [x] Swarm 并行编排模式（v1.5）：`server/swarm.py` 与核心/面板/CLI 全链路落地——4 档强度 `off`/`light`/`standard`/`turbo`（默认并发 2/4/6）、`max_concurrency` 1–8 背压队列 FIFO 补位、严格文件锁预检 `SWARM_FILE_CONFLICT`、同对话/同仓库活跃任务自动归组与显式 `swarm_id`、共享 `context` 复用、自适应压缩 Brief、`turnout_ui_swarm_action` 与 `turnoutctl swarm`/`await --swarm` 批量零 Token 控制及 `SWARM_APPLY_CONFLICT`/`SWARM_NOT_FOUND` 错误码
-- [x] 自动化测试矩阵（`tests/` 共 249 个测试全部通过，`CI_ALIGN_OK 1.4.2`；含稳定性回归、RO→RW 复用与重启接管专项）
+- [x] 自动化测试矩阵（`tests/` 共 284 个测试全部通过（v1.5.0），`CI_ALIGN_OK 1.5.0`；含稳定性回归、RO→RW 复用、重启接管、Swarm 与监控视图回归专项）
 
 ## 3. 关键踩坑与不可逆决策（铁律）
 | 涉及模块 / 环境 | 踩坑现象或已确认限制 | 已确立的固定方案（禁止改回） |
@@ -78,6 +79,9 @@
 | 宿主 `_meta` 会话键名 | 实测 Antigravity 在每次 `tools/call`（含 `turnout_ui_state` 轮询）中传 `params._meta["antigravity.google/conversation_id"]`，旧版只认 `conversationId` 致 `meta_conv` 恒空；MCP/Hook 均不继承 `ANTIGRAVITY_LS_ADDRESS`/`CSRF_TOKEN` | `_extract_meta_conversation_id()` 优先提取 `antigravity.google/conversation_id`；`hook_runner.py` 将 `conversationId -> workspacePaths[0]/cwd/title_hint` 落盘 `${PLUGIN_DATA}/sessions.json`；`load_conversation_titles()` 仅以只读 SQLite（`?mode=ro` + 5s `mtime` 缓存，仅限 `plugin_data` 邻近目录）读 `conversation_summaries.db` 标题并静默降级；前端固定筛选框宽 `w-[192px]` 并解除轮询自锁 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-22`：完成 Hook `/compact` 重复注入修复与状态载荷瘦身 56.5%（同轮仅注入一次、历史压缩步骤重置后单次重注、`[Turnout State]` 消息压至 <420 字符）；落地 `session_id="auto"` 确定性暖会话复用与每后端 `warm_session_ttl_min`（默认 20 分钟、`0` 关闭，设置页入口 `01 / 子代理与凭据` 的「缓存软时限」，经 `turnout_ui_save_settings` 写入并由 `probe_backends` 投影，严格模式/Worktree 安全校验 + `files` 重叠 >= 50% + 步数 >25/输出 >60000 膨胀守卫 + 失败优雅回落新会话，结果回传 `session_reuse`）；`turnoutctl await` 常规与 `--brief` 任务行追加 `session=<id>` 回显；`task_type="review"` 升级 Diff-First 协议（只读优先 `git diff -- <files>` 审阅变更 hunk）；`MonitorView` 固定 `01 / 活跃泳道（或待机监控）`→`02 / 实时盯盘`→`03 / 待处理与近期完成` 不变量顺序并加固 `min-w-0`/`truncate`/`flex-wrap`/`shrink-0` 右缘溢出守卫。
+- `2026-12-22`：完成监控视图重设计（Live Operations & Swarm Watchtower：`MonitorView.tsx` 活跃泳道与 Swarm 波次分组 + 45s 静默停滞琥珀告警 + 实时检视器 + 可操作/近期 3 条完成缓冲/待机遥测卡；`LogDiffViewer.tsx` 实时日志吸底滚动 + 排队取消与强制恢复头部操作；`App.tsx` 顶栏 `任务 | 监控` 模式切换 + 智能跟随/智能默认标签 + 内联卡片守卫；`tsc` 0 错误、269/269 单测通过、`ui/panel.html` 1001.9 KB 已构建并部署）。
+- `2026-12-22`：完成 `RW -> RW` 就地 Worktree 同步复用、RO/空改动合入防呆与面板深度精修（269/269 单测 + `ui/panel.html` 986.4 KB 全过并已本地部署）：`server/worktree.py` 新增 `sync_worktree_to_base` 支持同 `session_id` 续跑写任务时原位对齐最新基底；`jobs.py`/`swarm.py`/`format.ts` 彻底拦截只读与 0 改动任务的合入/撤回误显；主面板重构为单行只读总控遥测条，策略配置收口至 `02 / 执行策略`（`任务分发` 5 档滑块含 `手动` + `变更合入`，均配 Portal 即时 `?` 对照卡且无常驻副标题挤压）；精简模式卡片头部就地展开 2 行/全文任务指令并移除摘要内重复框（监控模式保留 `任务指令`）；全量对齐 `任务分发`/`变更合入`/`任务指令` 术语与 Tonal Containment & Ghost-at-Rest 视觉铁律。
 - `2026-12-22`：完成 Swarm 并行编排模式（`server/swarm.py` + `jobs.py`/`config.py`/`turnout_mcp.py`/`ctl.py`/`hook_runner.py`/面板/CLI）：4 档强度 `off`/`light`/`standard`/`turbo`（默认并发 2/4/6）、`swarm.max_concurrency` 背压队列 FIFO 补位、严格文件锁预检 `SWARM_FILE_CONFLICT`、同对话/同仓库活跃任务自动归组与显式 `swarm_id`、共享 `context` 复用、自适应压缩 Brief、`turnout_ui_swarm_action`（App 专属工具增至 11 个，LLM 工具仍严格 3 个）及 `turnoutctl swarm <list|status|stop|apply|undo|discard>`/`await --swarm`/`config set-swarm` 零 Token 批量控制，合入失败自动回滚并新增 `SWARM_APPLY_CONFLICT`/`SWARM_NOT_FOUND` 错误码。
 - `2026-12-22`：完成 Phase 1 同 Worktree `RO -> RW` 会话复用与 Phase 2 MCP 重启韧性（`CI_ALIGN_OK 1.4.2`，249/249 单测全过）：`use_worktree` 默认按 `mode == "rw"` 生效，`ro` 显式 `use_worktree=True` 保留隔离 Worktree 供同 `session_id` 后续 `rw`（含 `RO -> RO -> RW`）复用，`reused_worktree_from` / `worktree_handed_off_to` 记录归属转移，并发/跨目录复用 fail-fast，`cleanup_expired` 24h 清理过期 `RO` Worktree，新增 `tests/test_ro_rw_worktree_reuse.py`；子进程 `stdout` 直写 `logs/<job_id>.log`（`"ab"` 追加、父进程关闭句柄），Windows `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`（不依赖 `CREATE_BREAKAWAY_FROM_JOB`），文件尾随监控 + MCP 启动 `reattach_live_jobs()` 接管存活 Worker + `ctypes` 精确退出码，`turnoutctl` `_CAN_REATTACH=False` 防劫持，新增 `tests/test_detached_monitor_reattach.py`。
 - `2026-12-22`：完成 GitHub CI 对齐与 Issue #1/#2 稳定性自洽改造（`CI_ALIGN_OK 1.4.2`，233/233 单测 + `ui/panel.html` 968.8 KB 全过）：对齐 `DEFAULT_CONFIG` 与 `config.example.json`（`priority=[]`、`max_summary_chars=4000`、`idle=300`、`hard=0`、`max_steps=0`）并加 `validate_limits_consistency()` 与前端跨字段冲突拦截；`build_child_env()` 补 Windows `SYSTEMDRIVE`，`worktree.py`/`snapshot.py` 内置忽略字面量 `%SystemDrive%/` 污染路径；`StreamSignal` 增补 `turn_stopped`/`awaiting_background`，`opencode.py` 识别 `background_wait` 并由 `jobs.py` 在 20s 宽限后以 `completed`+warning 优雅收口；`jobs.py` 落地 `usage` 增量落盘、4 条路径（`ORPHANED_JOB`/`TIMEOUT`/监控已死 `stop_job`/`discard_job`）统一日志与 Worktree 回扫、`idle_timeout_sec=0` 真关闭守卫、`has_recoverable_changes` + `ORPHANED_JOB` `apply --force` 恢复、`termination_reason` 与 `cache_hit_rate` 派生；`turnout_mcp.py` 增补 `mcp_lifecycle.log` 黑匣子日志（512KB 截断）；`SKILL.md` 放宽长任务粒度并保留输出节流；`App.tsx`/`InlineJobCard`/`JobListPanel` 透传 `force` 并展示中性命中率与恢复按钮。

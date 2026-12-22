@@ -10,7 +10,10 @@ import { useOpticalContext } from '../optical/react/OpticalProvider';
 import type {
   AdapterOptionSpec,
   AdapterUiSchema,
+  ApplyPolicy,
   BackendSummary,
+  DelegationLevel,
+  DispatchMode,
   LimitsConfig,
   RouteTarget,
   RoutingConfig,
@@ -30,7 +33,9 @@ export interface SettingsDrawerProps {
   routing?: RoutingConfig;
   limits?: LimitsConfig;
   swarm?: SwarmConfig;
-  dispatchMode?: 'auto' | 'manual';
+  dispatchMode?: DispatchMode;
+  delegationLevel?: DelegationLevel;
+  applyPolicy?: ApplyPolicy;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secretSlots?: SecretSlot[];
@@ -41,6 +46,11 @@ export interface SettingsDrawerProps {
   saving: boolean;
   onRefreshModels: (backend: string) => void;
   onSaveSettings: (args: SaveSettingsArgs) => Promise<void>;
+  onSetModes: (params: {
+    dispatch_mode?: DispatchMode;
+    delegation_level?: DelegationLevel;
+    apply_policy?: ApplyPolicy;
+  }) => void | Promise<void>;
 }
 
 const IDLE_TIMEOUT_PRESETS: readonly number[] = [0, 90, 180, 300];
@@ -59,6 +69,78 @@ const SWARM_INTENSITY_OPTIONS: readonly { value: SwarmIntensity; label: string }
   { value: 'standard', label: '标准' },
   { value: 'turbo', label: '高强' },
 ];
+
+type TaskDispatchLevel = 'manual' | DelegationLevel;
+
+const APPLY_POLICY_OPTIONS: readonly { value: ApplyPolicy; label: string }[] = [
+  { value: 'review', label: '审阅合入' },
+  { value: 'auto_apply', label: '自动合入' },
+];
+
+const APPLY_POLICY_HELP_ITEMS: readonly { value: ApplyPolicy; label: string; desc: string }[] = [
+  { value: 'review', label: '审阅合入', desc: '写任务完成后先审阅 Diff，确认后再手动应用' },
+  { value: 'auto_apply', label: '自动合入', desc: '写任务完成即先拍快照并自动合入，可随时撤回' },
+];
+
+export interface DelegationTierMeta {
+  level: DelegationLevel;
+  step: number;
+  label: string;
+  short: string;
+  desc: string;
+}
+
+const DELEGATION_TIERS: readonly DelegationTierMeta[] = [
+  {
+    level: 'conservative',
+    step: 1,
+    label: '保守',
+    short: '保守',
+    desc: '微小改动留给主控，仅外包宽范围探索、文档或独立大模块',
+  },
+  {
+    level: 'balanced',
+    step: 2,
+    label: '均衡',
+    short: '均衡',
+    desc: '常规多文件探索、编码与测试默认外包，主控拆解与终验',
+  },
+  {
+    level: 'aggressive',
+    step: 3,
+    label: '积极',
+    short: '积极',
+    desc: '除极简改动外优先并行外包，最大化节省主控上下文',
+  },
+  {
+    level: 'max',
+    step: 4,
+    label: '全力',
+    short: '全力',
+    desc: '读码、排查、编码与测试全面外包，主控仅保留规划与终验',
+  },
+];
+
+const TASK_DISPATCH_OPTIONS: readonly { value: TaskDispatchLevel; label: string }[] = [
+  { value: 'manual', label: '手动' },
+  ...DELEGATION_TIERS.map((tier) => ({
+    value: tier.level,
+    label: tier.short,
+  })),
+];
+
+const DISPATCH_HELP_ITEMS: readonly { value: TaskDispatchLevel; label: string; desc: string }[] = [
+  { value: 'manual', label: '手动', desc: '仅由主控执行，除非你明确要求外部子代理介入' },
+  ...DELEGATION_TIERS.map((tier) => ({
+    value: tier.level,
+    label: tier.label,
+    desc: tier.desc,
+  })),
+];
+
+export function tierFromLevel(level?: DelegationLevel): DelegationTierMeta {
+  return DELEGATION_TIERS.find((t) => t.level === level) ?? DELEGATION_TIERS[1]!;
+}
 
 function timeoutConflictMessage(idleSec: number, hardSec: number): string | null {
   if (hardSec > 0 && idleSec > hardSec) {
@@ -216,6 +298,10 @@ function sanitizeBackends(raw: unknown): BackendSummary[] {
         strong: typeof modelsRaw.strong === 'string' ? modelsRaw.strong : '',
       },
       default_model: typeof rec.default_model === 'string' ? rec.default_model : undefined,
+      warm_session_ttl_min:
+        typeof rec.warm_session_ttl_min === 'number' && Number.isFinite(rec.warm_session_ttl_min)
+          ? rec.warm_session_ttl_min
+          : 20,
       mode_options: modeOptions,
       env_present: envPresent,
       reason: typeof rec.reason === 'string' ? rec.reason : null,
@@ -339,31 +425,34 @@ function SwitchRow(props: {
 function InlineSegmentedRow<T extends string>(props: {
   label: string;
   hint?: string;
+  footerHint?: string;
   options: readonly { value: T; label: string }[];
   value: T;
   onChange: (next: T) => void;
 }) {
-  const { label, hint, options, value, onChange } = props;
+  const { label, hint, footerHint, options, value, onChange } = props;
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
-      <div className="min-w-0">
-        <div className="text-xs font-medium text-ink-primary truncate" title={label}>
-          {label}
-        </div>
-        {hint ? (
-          <div className="text-[11px] text-ink-muted truncate mt-0.5" title={hint}>
-            {hint}
+    <div className="px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-xs font-medium text-ink-primary truncate" title={label}>
+            {label}
           </div>
-        ) : null}
+          {hint ? (
+            <div className="text-[11px] text-ink-muted truncate mt-0.5" title={hint}>
+              {hint}
+            </div>
+          ) : null}
+        </div>
+        <div className="shrink-0">
+          <OpticalSegmentedControl options={options} value={value} onChange={onChange} ariaLabel={label} />
+        </div>
       </div>
-      <div className="shrink-0">
-        <OpticalSegmentedControl
-          options={options}
-          value={value}
-          onChange={onChange}
-          ariaLabel={label}
-        />
-      </div>
+      {footerHint ? (
+        <div className="mt-1.5 text-[11px] text-ink-muted leading-snug">
+          {footerHint}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -377,6 +466,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     limits,
     swarm: rawSwarm,
     dispatchMode = 'auto',
+    delegationLevel = 'balanced',
+    applyPolicy = 'review',
     backends: rawBackends,
     secrets: rawSecrets,
     secretSlots: rawSecretSlots = [],
@@ -387,10 +478,16 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     saving,
     onRefreshModels,
     onSaveSettings,
+    onSetModes,
   } = props;
 
   const optical = useOpticalContext();
   const { config, updateConfig } = useOpticalConfig();
+  const dispatchValue: TaskDispatchLevel = dispatchMode === 'manual' ? 'manual' : delegationLevel;
+  const activeDispatchDesc =
+    DISPATCH_HELP_ITEMS.find((item) => item.value === dispatchValue)?.desc ?? '';
+  const activeApplyDesc =
+    APPLY_POLICY_HELP_ITEMS.find((item) => item.value === applyPolicy)?.desc ?? '';
 
   const backends = useMemo(() => sanitizeBackends(rawBackends), [rawBackends]);
   const secrets = useMemo(() => sanitizeSecretsMap(rawSecrets), [rawSecrets]);
@@ -512,6 +609,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   effectiveRoutingRef.current = effectiveRouting;
 
   const backend = backends.find((item) => item.name === activeBackend) ?? null;
+  const [warmTtlDraft, setWarmTtlDraft] = useState<string>(() =>
+    String(backend?.warm_session_ttl_min ?? 20),
+  );
+  const [warmTtlError, setWarmTtlError] = useState<string | null>(null);
 
   const activeSchema: AdapterUiSchema | null = useMemo(() => {
     if (!backend) return null;
@@ -581,6 +682,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         backend.name,
         backend.enabled ? '1' : '0',
         backend.default_model ?? '',
+        String(backend.warm_session_ttl_min ?? 20),
         backend.models?.cheap ?? '',
         backend.models?.strong ?? '',
         JSON.stringify(backend.mode_options ?? {}),
@@ -729,6 +831,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       }
     }
     setOptionDraft(nextDraft);
+    setWarmTtlDraft(String(backend.warm_session_ttl_min ?? 20));
+    setWarmTtlError(null);
     setBackendError(null);
     // Re-hydrate draft only when selected backend or persisted config changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -807,6 +911,13 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   const handleSaveBackend = async () => {
     if (!backend) return;
+    const warmTtlRaw = warmTtlDraft.trim();
+    const parsedWarmTtl = /^\d+$/.test(warmTtlRaw) ? Number(warmTtlRaw) : NaN;
+    if (!Number.isInteger(parsedWarmTtl) || parsedWarmTtl < 0 || parsedWarmTtl > 1440) {
+      setWarmTtlError('请输入 0–1440 之间的整数分钟');
+      return;
+    }
+    setWarmTtlError(null);
     const persisted = backend.mode_options ?? {};
     const modeOptions: Record<string, unknown> = {};
     for (const spec of schemaOptions) {
@@ -831,6 +942,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         backend: backend.name,
         enabled,
         default_model: defaultModel.trim(),
+        warm_session_ttl_min: parsedWarmTtl,
         ...(Object.keys(modeOptions).length > 0 ? { mode_options: modeOptions } : {}),
       });
     } catch (err) {
@@ -991,7 +1103,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     } catch (err) {
       setSwarmDraft({ ...effectiveSwarm });
       setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
-      setSwarmError(`保存蜂群设置失败：${errorMessage(err)}`);
+      setSwarmError(`保存 Swarm 设置失败：${errorMessage(err)}`);
     }
   };
 
@@ -1388,7 +1500,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <div className="text-[10px] font-mono uppercase tracking-wider text-ink-subtle">
               TURNOUT CONFIG
             </div>
-            <h2 className="text-sm font-medium text-ink-primary mt-0.5">子代理与外观</h2>
+            <h2 className="text-sm font-medium text-ink-primary mt-0.5">全局配置</h2>
           </div>
           <button
             ref={closeButtonRef}
@@ -1491,6 +1603,42 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                     />
                   </div>
 
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-ink-primary">缓存软时限</div>
+                      {warmTtlError ? (
+                        <div
+                          role="alert"
+                          className="mt-0.5 text-[11px] text-status-danger truncate"
+                        >
+                          {warmTtlError}
+                        </div>
+                      ) : (
+                        <div className="mt-0.5 text-[11px] text-ink-muted truncate">
+                          自动续写旧会话的时间窗；填 0 关闭，默认 20 分钟
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="optical-prism prism-focus-within rounded-opt-md">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          placeholder="20"
+                          value={warmTtlDraft}
+                          onChange={(e) => {
+                            setWarmTtlDraft(e.target.value);
+                            if (warmTtlError) setWarmTtlError(null);
+                          }}
+                          aria-label="缓存软时限分钟数"
+                          className="w-[56px] rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
+                        />
+                      </div>
+                      <span className="text-[11px] text-ink-muted">分钟</span>
+                    </div>
+                  </div>
+
                   {!activeSchema ? (
                     <div className="px-3.5 py-2.5 text-[11px] text-ink-subtle leading-relaxed">
                       未获取到该后端的适配器选项元数据，暂不展示或猜测其私有选项。
@@ -1536,7 +1684,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                               resetSecretDrafts();
                             }
                           }}
-                          className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          className="optical-btn-ghost rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                         >
                           {addingSecret ? '收起' : '+ 添加密钥'}
                         </button>
@@ -1693,7 +1841,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                                       type="button"
                                       disabled={isBusy}
                                       onClick={() => void handleActivateSecretSlot(slot.id)}
-                                      className="optical-btn-tonal rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                                      className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
                                     >
                                       启用
                                     </button>
@@ -1824,15 +1972,46 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             ) : null}
           </SectionBlock>
 
-          {/* 02 // Task Routing Table & Dual-Clock Watchdog */}
-          <SectionBlock eyebrow="02 / 任务路由与超时">
+          {/* 02 // Execution Policy */}
+          <SectionBlock eyebrow="02 / 执行策略">
+            <div>
+              <InlineSegmentedRow
+                label="任务分发"
+                footerHint={activeDispatchDesc}
+                options={TASK_DISPATCH_OPTIONS}
+                value={dispatchValue}
+                onChange={(next) => {
+                  if (next === 'manual') {
+                    void onSetModes({ dispatch_mode: 'manual' });
+                  } else {
+                    void onSetModes({ dispatch_mode: 'auto', delegation_level: next });
+                  }
+                }}
+              />
+
+              <div className="border-t border-divider">
+                <InlineSegmentedRow
+                  label="变更合入"
+                  footerHint={activeApplyDesc}
+                  options={APPLY_POLICY_OPTIONS}
+                  value={applyPolicy}
+                  onChange={(next) => {
+                    void onSetModes({ apply_policy: next });
+                  }}
+                />
+              </div>
+            </div>
+          </SectionBlock>
+
+          {/* 03 // Task Routing Table & Dual-Clock Watchdog */}
+          <SectionBlock eyebrow="03 / 任务路由与超时">
             {(
               [
-                { slot: 'cheap', label: '轻任务', sub: '日常/批量' },
-                { slot: 'strong', label: '重任务', sub: '复杂架构' },
-                { slot: 'ro', label: '只读调研', sub: '读码检索' },
+                { slot: 'cheap', label: '轻任务' },
+                { slot: 'strong', label: '重任务' },
+                { slot: 'ro', label: '只读调研' },
               ] as const
-            ).map(({ slot, label, sub }) => {
+            ).map(({ slot, label }) => {
               const committedEntry = effectiveRouting[slot];
               const entry = routingDraft[slot] ?? committedEntry;
               const isFollowCheap = slot === 'ro' && entry.backend === 'follow_cheap';
@@ -1842,11 +2021,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   : fallbackBackendName;
               const slotModelOptions = modelTargetBackend ? buildModelOptions(modelTargetBackend) : [];
               return (
-                <div key={slot} className="px-3.5 py-2.5 space-y-2">
+                <div key={slot} className="px-3.5 py-3 space-y-2">
                   <div className="flex items-center gap-3">
-                    <div className="w-[72px] shrink-0">
-                      <div className="text-xs font-medium text-ink-primary">{label}</div>
-                      <div className="text-[10px] text-ink-subtle">{sub}</div>
+                    <div className="w-[76px] shrink-0 text-xs font-medium text-ink-primary">
+                      {label}
                     </div>
                     <OpticalCombobox
                       value={entry.backend}
@@ -1857,9 +2035,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                     />
                   </div>
                   <OpticalCollapse open={!isFollowCheap} allowOverflowWhenSettled>
-                    <div className="flex items-center gap-3 pt-0.5">
-                      <div className="w-[72px] shrink-0 text-[10px] text-ink-subtle pl-0.5">
-                        指定模型
+                    <div className="flex items-center gap-3">
+                      <div className="w-[76px] shrink-0 text-[11px] text-ink-muted">
+                        模型
                       </div>
                       <OpticalCombobox
                         value={entry.model}
@@ -1884,17 +2062,16 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               );
             })}
 
-            <div className="flex items-center gap-3 px-3.5 py-2.5">
-              <div className="w-[72px] shrink-0">
-                <div className="text-xs font-medium text-ink-primary">默认兜底</div>
-                <div className="text-[10px] text-ink-subtle">自动/降级</div>
+            <div className="flex items-center gap-3 px-3.5 py-3">
+              <div className="w-[76px] shrink-0 text-xs font-medium text-ink-primary">
+                兜底代理
               </div>
               <OpticalCombobox
                 value={defaultBackendDraft}
                 onChange={handleDefaultBackendDraftChange}
                 onCommit={(value) => void commitDefaultBackend(value)}
                 options={defaultBackendOptions}
-                ariaLabel="默认兜底后端"
+                ariaLabel="兜底代理后端"
               />
             </div>
 
@@ -2029,37 +2206,36 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 {timeoutConflict}
               </div>
             ) : null}
+          </SectionBlock>
 
-            <div className="px-3.5 pt-3 pb-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-              蜂群协同（Swarm）
-            </div>
-
+          {/* 04 // Swarm Coordination */}
+          <SectionBlock eyebrow="04 / Swarm 协同">
             {dispatchMode === 'manual' ? (
               <div className="px-3.5 py-2 text-[11px] text-ink-subtle leading-relaxed">
-                当前为手动派活模式，切回自动派活后蜂群协同生效
+                当前为手动分发模式，切换至自动档位后 Swarm 协同生效
               </div>
             ) : null}
 
             <InlineSegmentedRow
-              label="蜂群强度"
-              hint="自动派活时并行拆解并执行子任务"
+              label="Swarm 强度"
+              hint="自动分发时并行拆解并执行子任务"
               options={SWARM_INTENSITY_OPTIONS}
               value={swarmDraft.intensity}
               onChange={(next) => handleSwarmIntensityChange(next)}
             />
 
             <div className="px-3.5 py-2.5">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-xs font-medium text-ink-primary">最大并发</div>
                   <div className="text-[10px] text-ink-subtle truncate">
                     {swarmDraft.intensity === 'off'
-                      ? '关闭蜂群后可开启并调整（1–8）'
-                      : '同时运行的蜂群子任务上限（1–8）'}
+                      ? '关闭 Swarm 后可开启并调整（1–8）'
+                      : '同时运行的 Swarm 子任务上限（1–8）'}
                   </div>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <div className="optical-prism prism-focus-within rounded-opt-md w-[58px]">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="optical-prism prism-focus-within rounded-opt-md w-[52px]">
                     <input
                       type="text"
                       inputMode="numeric"
@@ -2076,7 +2252,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                           e.currentTarget.blur();
                         }
                       }}
-                      aria-label="蜂群最大并发"
+                      aria-label="Swarm 最大并发"
                       className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none disabled:opacity-50"
                     />
                   </div>
@@ -2086,8 +2262,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             </div>
 
             <SwitchRow
-              label="开工前防撞车保护"
-              hint="拦截同时改写同一文件的并行任务，避免冲突白耗额度"
+              label="写文件冲突保护"
+              hint="执行前校验并行任务的修改目标，拦截重叠写操作以避免冲突"
               checked={swarmDraft.strict_file_lock}
               onChange={(next) => handleSwarmStrictLockChange(next)}
             />
@@ -2102,8 +2278,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             ) : null}
           </SectionBlock>
 
-          {/* 03 // 4D Optical Appearance */}
-          <SectionBlock eyebrow="03 / 外观">
+          {/* 05 // 4D Optical Appearance */}
+          <SectionBlock eyebrow="05 / 外观">
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
               <div className="shrink-0 text-xs font-medium text-ink-primary whitespace-nowrap">主题色板</div>
               <OpticalSegmentedControl

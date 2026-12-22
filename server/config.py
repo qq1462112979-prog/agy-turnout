@@ -31,7 +31,7 @@ MANUAL_DISPATCH_POLICY = "Manual mode: do NOT auto-delegate; keep tasks in main 
 TASK_TYPE_OUTPUT_PROTOCOLS: dict[str, str] = {
     "edit": "Task type: EDIT. Edit ONLY the listed target files. Do not modify unrelated files or run git commit/push. Return <= 10 lines: changed files, key edits, verification result.",
     "explore": "Task type: EXPLORE (read-only). Do NOT edit any file. Return <= 2500 chars formatted as: file_path:line_range | symbol | finding.",
-    "review": "Task type: REVIEW (read-only). Do NOT edit any file. Return structured findings: [severity] file_path:line | issue | fix.",
+    "review": "Task type: REVIEW (read-only). Do NOT edit any file. Start with git diff -- <files> (read full file only for brand-new untracked files); inspect surrounding lines only where needed to verify changed hunks—do NOT read untouched sections of large files. Return only concrete findings: [BLOCKER|MINOR] file_path:line | issue | fix.",
     "test": "Task type: TEST. Add/run targeted tests for the listed scope. Do not run git commit/push. Return <= 10 lines: command run, pass/fail counts, failure root cause if any.",
 }
 RECURSION_DEPTH_ENV = "AGY_TURNOUT_DEPTH"
@@ -45,6 +45,9 @@ DELEGATION_LEVEL_POLICIES: dict[str, str] = {
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
 DEFAULT_IDLE_TIMEOUT_SEC = 300
+DEFAULT_WARM_SESSION_TTL_MIN = 20
+MIN_WARM_SESSION_TTL_MIN = 0
+MAX_WARM_SESSION_TTL_MIN = 1440
 DEFAULT_HARD_TIMEOUT_SEC = 0
 DEFAULT_MAX_STEPS = 0
 DEFAULT_HEADLESS_PREAMBLE = True
@@ -104,6 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "models": {"cheap": "", "strong": ""},
             "env_passthrough": [],
             "extra_args": [],
+            "warm_session_ttl_min": DEFAULT_WARM_SESSION_TTL_MIN,
         },
         "dsh": {
             "enabled": False,
@@ -117,6 +121,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "models": {"cheap": "", "strong": ""},
             "env_passthrough": ["DEEPSEEK_API_KEY"],
             "extra_args": [],
+            "warm_session_ttl_min": DEFAULT_WARM_SESSION_TTL_MIN,
         },
     },
 }
@@ -403,6 +408,20 @@ def validate_limits_consistency(limits: Any) -> list[str]:
     return []
 
 
+def get_backend_warm_session_ttl_min(cfg: dict[str, Any], backend_name: str | None) -> int:
+    """Return the configured warm-session TTL (minutes) for a backend, with safe fallback."""
+    backends = cfg.get("backends") if isinstance(cfg, dict) else None
+    if not isinstance(backends, dict):
+        return DEFAULT_WARM_SESSION_TTL_MIN
+    bcfg = backends.get(backend_name or "")
+    if not isinstance(bcfg, dict):
+        return DEFAULT_WARM_SESSION_TTL_MIN
+    ttl = bcfg.get("warm_session_ttl_min")
+    if isinstance(ttl, bool) or not isinstance(ttl, int) or not (MIN_WARM_SESSION_TTL_MIN <= ttl <= MAX_WARM_SESSION_TTL_MIN):
+        return DEFAULT_WARM_SESSION_TTL_MIN
+    return ttl
+
+
 def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Path]:
     """Return (config, exists, path). Falls back safely to defaults if missing."""
     path = config_path(data_dir)
@@ -422,6 +441,11 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     if not isinstance(backends, dict):
         backends = {}
     cfg["backends"] = {name: bcfg for name, bcfg in backends.items() if isinstance(bcfg, dict)}
+    for bcfg in cfg["backends"].values():
+        ttl = bcfg.get("warm_session_ttl_min")
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or not (MIN_WARM_SESSION_TTL_MIN <= ttl <= MAX_WARM_SESSION_TTL_MIN):
+            ttl = DEFAULT_WARM_SESSION_TTL_MIN
+        bcfg["warm_session_ttl_min"] = ttl
     cfg["priority"] = _resolve_priority(raw.get("priority"), cfg["backends"])
     limits = cfg.get("limits")
     if not isinstance(limits, dict):
@@ -600,6 +624,7 @@ def save_backend_settings(
     default_model: str | None = None,
     limits: dict[str, Any] | None = None,
     swarm: dict[str, Any] | None = None,
+    warm_session_ttl_min: int | None = None,
 ) -> dict[str, Any]:
     """Update non-secret backend settings in config.json under the config lock."""
     ddir = data_dir or get_data_dir()
@@ -616,6 +641,7 @@ def save_backend_settings(
             default_model=default_model,
             limits=limits,
             swarm=swarm,
+            warm_session_ttl_min=warm_session_ttl_min,
         )
 
 
@@ -631,6 +657,7 @@ def _save_backend_settings_locked(
     default_model: str | None = None,
     limits: dict[str, Any] | None = None,
     swarm: dict[str, Any] | None = None,
+    warm_session_ttl_min: int | None = None,
 ) -> dict[str, Any]:
     cfg, _, path = load_config(data_dir)
     backends = cfg.setdefault("backends", {})
@@ -745,6 +772,17 @@ def _save_backend_settings_locked(
             models["cheap"] = str(cheap_model).strip()
         if strong_model is not None:
             models["strong"] = str(strong_model).strip()
+        if warm_session_ttl_min is not None:
+            if (
+                isinstance(warm_session_ttl_min, bool)
+                or not isinstance(warm_session_ttl_min, int)
+                or not (MIN_WARM_SESSION_TTL_MIN <= warm_session_ttl_min <= MAX_WARM_SESSION_TTL_MIN)
+            ):
+                raise TurnoutError(
+                    "INVALID_ARGUMENT",
+                    f"warm_session_ttl_min must be an integer between {MIN_WARM_SESSION_TTL_MIN} and {MAX_WARM_SESSION_TTL_MIN}",
+                )
+            bcfg["warm_session_ttl_min"] = int(warm_session_ttl_min)
         if mode_options:
             from server.adapters import get_allowed_mode_options
 
@@ -866,6 +904,7 @@ def probe_backends(cfg: dict[str, Any], data_dir: Path | None = None) -> list[di
                 },
                 "default_model": str(bcfg.get("default_model") or models.get("cheap") or models.get("strong") or "").strip(),
                 "mode_options": {k: bcfg[k] for k in option_keys if k in bcfg},
+                "warm_session_ttl_min": get_backend_warm_session_ttl_min(cfg, name),
                 "env_present": env_present,
                 "reason": reason,
             }

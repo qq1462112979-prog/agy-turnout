@@ -86,15 +86,15 @@ export function InlineJobCard({
         <div
           className="rounded-opt-lg bg-surface-1 p-3.5 space-y-2"
           aria-busy="true"
-          aria-label="正在加载委派任务详情"
+          aria-label="正在加载子任务详情"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="min-w-0 truncate text-xs text-ink-muted">正在加载委派任务…</span>
+            <span className="min-w-0 truncate text-xs text-ink-muted">正在加载子任务…</span>
             {onOpenFullPanel ? (
               <button
                 type="button"
                 onClick={onOpenFullPanel}
-                className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+                className="optical-btn-ghost rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
               >
                 总控面板
               </button>
@@ -107,12 +107,12 @@ export function InlineJobCard({
     }
     return (
       <div className="rounded-opt-lg bg-surface-1 p-3.5 flex items-center justify-between gap-2 text-xs text-ink-muted">
-        <span className="min-w-0 truncate">未找到该委派任务记录</span>
+        <span className="min-w-0 truncate">未找到该子任务记录</span>
         {onOpenFullPanel ? (
           <button
             type="button"
             onClick={onOpenFullPanel}
-            className="optical-btn-tonal rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+            className="optical-btn-ghost rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
           >
             总控面板
           </button>
@@ -209,7 +209,7 @@ export function InlineJobCard({
               <button
                 type="button"
                 onClick={onOpenFullPanel}
-                className="optical-btn-tonal rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+                className="optical-btn-ghost rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
               >
                 总控面板
               </button>

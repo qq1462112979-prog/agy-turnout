@@ -242,6 +242,8 @@ def _cmd_await(args: argparse.Namespace) -> int:
             and not j.get("partial_changes")
         )
         recoverable_suffix = " recoverable=true" if j.get("has_recoverable_changes") else ""
+        sess = str(j.get("session_id") or "").strip()
+        sess_suffix = f" session={sess}" if sess else ""
         if brief and healthy:
             duration_ms = j.get("duration_ms") or 0
             try:
@@ -251,7 +253,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
             line = (
                 f"job={j.get('job_id')} status={status} backend={j.get('backend')} "
                 f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
-                f"changed={len(changed)} dur={dur_s:.1f}s{recoverable_suffix}"
+                f"changed={len(changed)} dur={dur_s:.1f}s{sess_suffix}{recoverable_suffix}"
             )
             print(line)
             if changed:
@@ -260,7 +262,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
         print(
             f"job={j.get('job_id')} status={j.get('status')} backend={j.get('backend')} "
             f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
-            f"changed={len(changed)} duration_ms={j.get('duration_ms')}{recoverable_suffix}"
+            f"changed={len(changed)} duration_ms={j.get('duration_ms')}{sess_suffix}{recoverable_suffix}"
         )
         if changed:
             print(f"changed_files: {', '.join(str(x) for x in changed)}")

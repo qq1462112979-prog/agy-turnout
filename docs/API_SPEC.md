@@ -1,7 +1,7 @@
 # agy-turnout 契约规范（MCP / App UI / CLI / Config / Snapshot）
 
 > 本文件是跨模块联调与协议实现的唯一事实来源（SSOT）。任何工具名、参数、返回结构、字段名或错误码变更必须同步更新本文件。
-> **状态**：v1.4.2 生效基线 + Swarm 并行编排模式增量（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / App UI / CLI / 双后端契约均已完成实测验证，并加固跨进程文件锁与错误码契约）。
+> **状态**：v1.5.0 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / Swarm 并行编排 / 监控视图 Watchtower / App UI / CLI / 双后端契约均已完成实测验证，并加固跨进程文件锁与错误码契约）。
 
 ---
 
@@ -27,7 +27,7 @@
 {
   "name": "agy-turnout",
   "displayName": "agy-turnout",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback.",
   "logo": "assets/logo.svg"
 }
@@ -105,13 +105,17 @@
 | `tier` | `"cheap" \| "strong"` | 否 | `"cheap"` | 抽象档位，映射为后端具体模型。 |
 | `mode` | `"ro" \| "rw"` | 否 | `"ro"` | 默认只读；写入需显式传入 `"rw"`。 |
 | `use_worktree` | boolean | 否 | `true`（`rw`）/ `false`（`ro`） | 默认仅 `mode="rw"` 开启隔离 Git Worktree（`limits.worktree_base="workspace"` 时基于主工作区临时隐式提交，多波次自动可见未提交改动）；`mode="ro"` 显式传 `use_worktree=true` 时创建/保留隔离 Worktree，供后续同 `session_id` 的 `rw` 任务同目录升级复用（`RO -> RO -> RW`）。 |
-| `session_id` | string \| null | 否 | `null` | 多轮续接的外部 CLI 会话 ID。 |
+| `session_id` | string \| null | 否 | `null` | 多轮续接的外部 CLI 会话 ID；传 `"auto"` 时启用确定性暖会话自动复用（需同时提供 `files`）。 |
 | `conversation_id` | string \| null | 否 | `null` | 宿主对话 ID（缺省时由 `PreToolUse` Hook 自动 `overwrite` 注入或提取 MCP `params._meta.conversationId`；续接会话自动继承）。 |
 | `swarm_id` | string \| null | 否 | `null` | 显式指定所属 Swarm（匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,47}$`）；缺省且 `swarm.intensity != "off"` 时自动并入同对话/同仓库活跃 Swarm，无匹配时自动新建。 |
 | `wait_sec` | integer | 否 | `10` | 最多同步等待秒数（`0..300`；并行批量派发建议 `0` 并配合 `turnoutctl await` 后台自动唤醒）。 |
 
 - **超时策略（用户所有）**：`turnout_run` **不接受 `timeout_sec` 参数**；执行超时完全由用户在 Settings / `config.json` 中配置的 `limits.default_timeout_sec`（`0` = 关闭总时长硬杀/不限，或 `30–3600` 秒）与 `limits.idle_timeout_sec`（静默卡死看门狗）决定。
-- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`has_full_prompt`、`current_activity`、`recent_activities`、`conversation_id`、`repo_root`、`swarm_id`（可选，所属 Swarm）、`worktree_path`、`reused_worktree_from`（可选，复用既有 Worktree 的原 `job_id`）、`worktree_handed_off_to`（可选，当前 Worktree 已移交的同 `session_id` 新 `job_id`）、`session_id`、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`（结算时附 `output_tps = (output_tokens + reasoning_tokens) / (duration_ms / 1000)`）、`cache_hit_rate`（可选 `float | None`，缓存命中率 = `cache_read / (input + cache_read)`）、`has_recoverable_changes`（可选 `bool`）、`termination_reason`（可选 `str | None`，如 `background_wait_grace_exit` / `monitor_restart` / `idle_timeout` / `hard_timeout` / `max_steps` / `stop_requested` / `rate_limit`）、`changed_files`、`summary`（运行中为空、完成后按边界保留头尾截断）、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`；选中任务详情（`include_details=True`）额外返回 `prompt`、`assembled_prompt`、`prompt_files`、`prompt_context`、`prompt_verify`。
+- **`structuredContent` 字段**：`job_id`、`status`、`backend`、`model`、`mode`、`task_type`、`prompt_preview`、`has_full_prompt`、`current_activity`、`recent_activities`、`conversation_id`、`repo_root`、`swarm_id`（可选，所属 Swarm）、`worktree_path`、`reused_worktree_from`（可选，复用既有 Worktree 的原 `job_id`）、`worktree_handed_off_to`（可选，当前 Worktree 已移交的同 `session_id` 新 `job_id`）、`session_id`、`session_reuse`（可选，`"auto"` = `session_id="auto"` 命中暖会话，`"explicit"` = 显式传入 `session_id`）、`created_at`、`finished_at`、`exit_code`、`duration_ms`、`usage`（结算时附 `output_tps = (output_tokens + reasoning_tokens) / (duration_ms / 1000)`）、`cache_hit_rate`（可选 `float | None`，缓存命中率 = `cache_read / (input + cache_read)`）、`has_recoverable_changes`（可选 `bool`）、`termination_reason`（可选 `str | None`，如 `background_wait_grace_exit` / `monitor_restart` / `idle_timeout` / `hard_timeout` / `max_steps` / `stop_requested` / `rate_limit`）、`changed_files`、`summary`（运行中为空、完成后按边界保留头尾截断）、`log_path`、`ctl_hint`、`warning`、`auto_applied`、`partial_changes`、`steps_count`、`last_activity_at`、`timeout_reason`、`error`、`can_apply`、`can_undo`、`can_discard`；选中任务详情（`include_details=True`）额外返回 `prompt`、`assembled_prompt`、`prompt_files`、`prompt_context`、`prompt_verify`。
+- **确定性暖会话自动复用（`session_id="auto"`）**：
+  - 仅当本次提供 `files` 时匹配：按同对话、同仓库、同目标后端（`backend="auto"` 先解析路由）与模型筛选已完成健康暖会话（`completed`/`applied`，排除运行/排队占用与已移交 Worktree），要求规范化相对路径后目标 `files` 与候选 `prompt_files`/`changed_files` 重叠率 `>= 50%`（目标为候选子集优先，其次重叠率与最近完成时间）。
+  - 严格模式与 Worktree 安全：`ro` 仅复用 `ro`（目标 `use_worktree=false` 时跳过带 Worktree 的候选）；`rw` + Worktree 仅复用带 Worktree 的 `ro` 或已 `applied` 的 `rw`；与显式 `session_id` 共用同目录/归属校验，校验失败不报错并优雅回落全新会话（结果省略 `session_reuse`）。队列中的 `auto` 任务在真正派发时按最新暖会话解析。
+  - 软时限与膨胀守卫：受目标后端 `backends.<name>.warm_session_ttl_min`（默认 `20` 分钟，`0` 禁用；按候选 `finished_at`/`created_at`）约束；步数 `> 25` 或 `output_tokens + reasoning_tokens > 60000` 的候选视为上下文膨胀并跳过。
 - **`content`**：仅回传精简状态（自动合入时含 `auto_applied=true`）、`job_id`、改动文件数、`swarm=<swarm_id>`（当归属 Swarm 时）、`session=<id>`（当存在外部会话 ID 时）、`usage`（含 `tps` 与 `cache_hit`）、`summary`（<= 4000 字符，默认由 `limits.max_summary_chars` 控制）与必要提示（CLI 下含 `ctl_hint`；若存在 `termination_reason` 或 `has_recoverable_changes` 一并回传；出现 `failed`/`timed_out`/`stopped`/`warning` 时附 `report_required:` 提示强制要求向用户说明成因与处置）。
 - **会话续接与嵌套防护（v1.1）**：
   - 传入 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
@@ -150,7 +154,7 @@
 | `turnout_ui_discard` | `job_id` | 清理未合入或已放弃的临时 Worktree 目录并标记 `discarded`。 |
 | `turnout_ui_set_modes` | `dispatch_mode?`, `delegation_level?`, `apply_policy?`, `view_mode?`, `swarm_intensity?` | 原子更新 `${PLUGIN_DATA}/config.json`（`delegation_level` 支持 `conservative`/`balanced`/`aggressive`/`max`，`apply_policy` 支持 `review`/`auto_apply`，`swarm_intensity` 支持 `off`/`light`/`standard`/`turbo` 并在非 `off` 时同步默认并发上限 2/4/6，随 `turnout_list` 输出策略提示）。 |
 | `turnout_ui_models` | `backend?` | 动态探测后端可用模型列表（如 `opencode models`）及凭据就绪态 / `secret_slots`（不返回密钥明文）。 |
-| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `limits?`, `swarm?`, `backend?`, `enabled?`, `default_model?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置（含兜底模型 `default_model`）、统一任务路由表（`routing.{cheap,strong,ro}` 支持 `{backend, model}` 原子绑定与旧字符串兼容）、`swarm`（`intensity`/`max_concurrency` 1–8/`strict_file_lock`，切换强度且未显式给并发时应用 2/4/6 默认值）及双时钟看门狗/交接上限（`limits.{idle_timeout_sec,default_timeout_sec,max_steps,headless_preamble,worktree_base}`，其中 `worktree_base` 支持 `workspace`（默认）/`head`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（零回显）。 |
+| `turnout_ui_save_settings` | `default_backend?`, `routing?`, `limits?`, `swarm?`, `warm_session_ttl_min?`, `backend?`, `enabled?`, `default_model?`, `cheap_model?`, `strong_model?`, `mode_options?`, `secret_action?` (`add`/`update`/`activate`/`delete`), `secret_id?`, `secret_backend?`, `secret_label?`, `secret_key?`, `secret_value?`, `clear_secret_key?` | 保存非敏感后端设置（含兜底模型 `default_model` 与目标后端 `warm_session_ttl_min`：可选整数 `0..1440` 分钟，默认 `20`，`0` 禁用 `session_id="auto"` 暖会话复用，非整数/越界报 `INVALID_ARGUMENT`）、统一任务路由表（`routing.{cheap,strong,ro}` 支持 `{backend, model}` 原子绑定与旧字符串兼容）、`swarm`（`intensity`/`max_concurrency` 1–8/`strict_file_lock`，切换强度且未显式给并发时应用 2/4/6 默认值）及双时钟看门狗/交接上限（`limits.{idle_timeout_sec,default_timeout_sec,max_steps,headless_preamble,worktree_base}`，其中 `worktree_base` 支持 `workspace`（默认）/`head`）到 `config.json`，并由独立模块 `server/secret_vault.py` 管理 `${PLUGIN_DATA}/secrets_vault.json`（零回显）。 |
 | `turnout_ui_swarm_action` | `swarm_id`, `action` (`stop`/`apply`/`undo`/`discard`), `force?` | 零 Token 批量控制指定 Swarm：`stop` 停止全部运行中/排队中任务；`apply` 在无活跃成员时按序合入已完成 `rw` 任务（成员改动重叠时返回 `SWARM_APPLY_CONFLICT`，非 `force` 拒绝，失败自动回滚已合入成员）；`undo` 逆序撤回已合入成员；`discard` 先停后丢弃可丢弃成员。 |
 
 ---
@@ -196,6 +200,7 @@ turnoutctl doctor                        # 环境自检（Python、Git、配置�
 
 - **`apply_job` / `turnoutctl apply --force` 恢复合入**：仅当 `force=True` 且任务 `status=="failed"`、`error.code=="ORPHANED_JOB"` 且存在可恢复改动（`has_recoverable_changes` 为真，或 Worktree 存在且 `changed_files` 非空）时允许恢复应用；仍保留路径安全校验与 `max_snapshot_file_bytes` 文件大小护栏。
 - **`turnoutctl await` 退出码**：`0` 无等待超时且全部任务到达终态均为 `completed`/`applied`（或 `--any`/未全部终结时提前返回且未超时）；`1` 全部任务到达终态且任一为 `failed`/`timed_out`/`stopped`/`discarded`/`reverted` 等非成功终态；`124` 等待超时（仍有任务未结束）。
+- **`turnoutctl await` 会话回显**：常规与 `--brief` 任务行在任务存在外部 `session_id` 时追加 `session=<id>`（无则不追加），便于显式固定后续 `session_id` 续接。
 - **`turnoutctl watch` 退出码**：`0` 任务以 `completed`/`applied` 结束，或用户 `Ctrl+C` 主动退出跟踪（不影响后台任务）；`1` 任务以 `failed`/`timed_out`/`stopped` 等其他终态结束。
 - **通用错误退出码**：`INVALID_ARGUMENT`、`LOCK_TIMEOUT` 等 `TurnoutError` 以 JSON 输出到 stderr 并返回 `1`；argparse 参数错误返回 `2`。
 
@@ -246,7 +251,8 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
       "default_model": "",
       "models": { "cheap": "", "strong": "" },
       "env_passthrough": [],
-      "extra_args": []
+      "extra_args": [],
+      "warm_session_ttl_min": 20
     },
     "dsh": {
       "enabled": false,
@@ -259,13 +265,14 @@ v1.0 首期收窄为 `opencode`（OpenCode Go 通道）与 `dsh`（DeepSeek Harn
       "default_model": "",
       "models": { "cheap": "", "strong": "" },
       "env_passthrough": ["DEEPSEEK_API_KEY"],
-      "extra_args": []
+      "extra_args": [],
+      "warm_session_ttl_min": 20
     }
   }
 }
 ```
 
-**默认配置与跨字段校验**：`priority` 默认 `[]`；`limits.max_summary_chars` 默认 `4000`、`limits.idle_timeout_sec` 默认 `300`、`limits.default_timeout_sec` 默认 `0`（关闭总时长硬上限）、`limits.max_steps` 默认 `0`。当 `default_timeout_sec > 0` 且 `idle_timeout_sec > default_timeout_sec`（静默看门狗阈值超过总时长硬上限）时，配置校验报错 `CONFIG_INVALID`。`swarm` 默认 `{"intensity": "off", "max_concurrency": 4, "strict_file_lock": true}`：`intensity` 取 `off`/`light`/`standard`/`turbo`（默认并发上限 1/2/4/6），`max_concurrency` 为 `1..8` 整数，`strict_file_lock` 为布尔值；非法值在 `config.json` 加载时回落默认、在写入工具/CLI 校验时报 `INVALID_ARGUMENT`。
+**默认配置与跨字段校验**：`priority` 默认 `[]`；`limits.max_summary_chars` 默认 `4000`、`limits.idle_timeout_sec` 默认 `300`、`limits.default_timeout_sec` 默认 `0`（关闭总时长硬上限）、`limits.max_steps` 默认 `0`。当 `default_timeout_sec > 0` 且 `idle_timeout_sec > default_timeout_sec`（静默看门狗阈值超过总时长硬上限）时，配置校验报错 `CONFIG_INVALID`。`backends.<name>.warm_session_ttl_min` 为可选整数（默认 `20`，范围 `0..1440`，`0` 禁用 `session_id="auto"` 暖会话复用）；加载时非法值静默回落 `20`，经 `turnout_ui_save_settings` 写入非法值返回 `INVALID_ARGUMENT`；`probe_backends()`（`turnout_list` 与 `turnout_ui_state` 的后端摘要条目）投影该字段。`swarm` 默认 `{"intensity": "off", "max_concurrency": 4, "strict_file_lock": true}`：`intensity` 取 `off`/`light`/`standard`/`turbo`（默认并发上限 1/2/4/6），`max_concurrency` 为 `1..8` 整数，`strict_file_lock` 为布尔值；非法值在 `config.json` 加载时回落默认、在写入工具/CLI 校验时报 `INVALID_ARGUMENT`。
 
 **MCP 生命周期日志**：`${PLUGIN_DATA}/logs/mcp_lifecycle.log` 为 MCP 服务生命周期黑匣子日志，记录启动（`start`）、正常退出（`exit`）、`atexit` 与未捕获异常（`uncaught_exception`）等事件（脱敏且不含环境变量/密钥）；文件超过 512KB 时自动截断保留尾部最新内容。
 

@@ -438,6 +438,74 @@ class TestConfig(unittest.TestCase):
             cfg3, _, _ = config.load_config(data)
             self.assertIn("custom", cfg3["priority"])
 
+    def test_warm_session_ttl_min_defaults_and_fallback(self) -> None:
+        self.assertEqual(config.DEFAULT_WARM_SESSION_TTL_MIN, 20)
+        self.assertEqual(config.MIN_WARM_SESSION_TTL_MIN, 0)
+        self.assertEqual(config.MAX_WARM_SESSION_TTL_MIN, 1440)
+        self.assertEqual(config.DEFAULT_CONFIG["backends"]["opencode"]["warm_session_ttl_min"], 20)
+        self.assertEqual(config.DEFAULT_CONFIG["backends"]["dsh"]["warm_session_ttl_min"], 20)
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            cfg, exists, _ = config.load_config(data)
+            self.assertFalse(exists)
+            self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, "opencode"), 20)
+            self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, "missing"), 20)
+            self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, None), 20)
+
+            # Old config without field + custom backend gets fallback 20
+            (data / "config.json").write_text(
+                json.dumps(
+                    {
+                        "backends": {
+                            "legacy": {"enabled": False, "type": "custom"},
+                            "weird": {"enabled": False, "type": "custom", "warm_session_ttl_min": True},
+                            "bad": {"enabled": False, "type": "custom", "warm_session_ttl_min": 99999},
+                            "custom5": {"enabled": False, "type": "custom", "warm_session_ttl_min": 5},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg2, _, _ = config.load_config(data)
+            self.assertEqual(cfg2["backends"]["legacy"]["warm_session_ttl_min"], 20)
+            self.assertEqual(cfg2["backends"]["weird"]["warm_session_ttl_min"], 20)
+            self.assertEqual(cfg2["backends"]["bad"]["warm_session_ttl_min"], 20)
+            self.assertEqual(cfg2["backends"]["custom5"]["warm_session_ttl_min"], 5)
+            # Default backends missing from raw still get 20 via merge/normalization
+            self.assertEqual(cfg2["backends"]["opencode"]["warm_session_ttl_min"], 20)
+
+    def test_warm_session_ttl_min_save_valid_and_reject_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            for value in (0, 5, 60, 1440):
+                res = config.save_backend_settings(
+                    backend="opencode", warm_session_ttl_min=value, data_dir=data
+                )
+                self.assertEqual(res["backends"][0]["warm_session_ttl_min"], value)
+                cfg, _, _ = config.load_config(data)
+                self.assertEqual(cfg["backends"]["opencode"]["warm_session_ttl_min"], value)
+                self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, "opencode"), value)
+            for bad in (-1, 1441, True, "20", 20.5):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    config.save_backend_settings(
+                        backend="opencode", warm_session_ttl_min=bad, data_dir=data  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+            cfg_after, _, _ = config.load_config(data)
+            self.assertEqual(cfg_after["backends"]["opencode"]["warm_session_ttl_min"], 1440)
+
+    def test_probe_backends_includes_warm_session_ttl_min(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "backends": {
+                    "a": {"enabled": False, "type": "custom", "command": "nonexistent-xyz", "warm_session_ttl_min": 7},
+                    "b": {"enabled": False, "type": "custom", "command": "nonexistent-xyz"},
+                }
+            }
+            probed = {item["name"]: item for item in config.probe_backends(cfg, data_dir=Path(td))}
+            self.assertEqual(probed["a"]["warm_session_ttl_min"], 7)
+            self.assertEqual(probed["b"]["warm_session_ttl_min"], 20)
+
     def test_validate_cli_token_blocks_injection_payloads(self) -> None:
         from server.adapters.base import normalize_exe_prefix, validate_cli_token
 

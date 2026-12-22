@@ -293,6 +293,7 @@ TOOLS: list[dict[str, Any]] = [
                     },
                     "additionalProperties": False,
                 },
+                "warm_session_ttl_min": {"type": "integer", "minimum": 0, "maximum": 1440},
                 "secret_action": {"type": "string", "enum": ["add", "update", "activate", "delete"]},
                 "secret_id": {"type": "string"},
                 "secret_backend": {"type": "string"},
@@ -1088,6 +1089,7 @@ def handle_tool_call(
                     routing=params.get("routing"),
                     limits=params.get("limits"),
                     swarm=params.get("swarm"),
+                    warm_session_ttl_min=params.get("warm_session_ttl_min"),
                 )
                 if secret_action == "add":
                     secret_result = add_secret_slot(
