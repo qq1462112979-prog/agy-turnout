@@ -789,6 +789,8 @@ export interface MonitorViewProps {
   onSwitchToTasksView: () => void;
   onRefreshLogs: (jobId: string) => void;
   onRefreshDiff: (jobId: string) => void;
+  onRefreshSummary?: () => void;
+  summaryLoading?: boolean;
   onToast: LogDiffViewerProps['onToast'];
   onStop: (jobId: string) => void;
   onApply: (jobId: string, force?: boolean) => void;
@@ -823,6 +825,8 @@ export function MonitorView({
   onSwitchToTasksView,
   onRefreshLogs,
   onRefreshDiff,
+  onRefreshSummary,
+  summaryLoading,
   onToast,
   onStop,
   onApply,
@@ -857,6 +861,8 @@ export function MonitorView({
       onRefreshDiff={() => {
         if (selectedJob) onRefreshDiff(selectedJob.job_id);
       }}
+      onRefreshSummary={onRefreshSummary}
+      summaryLoading={summaryLoading}
       onToast={onToast}
       busy={Boolean(selectedJob && busyJobId === selectedJob.job_id)}
       onStop={onStop}

@@ -185,6 +185,7 @@ export function App() {
   const [logLoadingId, setLogLoadingId] = useState<string | null>(null);
   const [diffsByJob, setDiffsByJob] = useState<Record<string, DiffResponse>>({});
   const [diffLoadingId, setDiffLoadingId] = useState<string | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
 
   const [modelChoices, setModelChoices] = useState<Record<string, string[]>>({});
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -357,6 +358,18 @@ export function App() {
       }
     },
     [pushToast],
+  );
+
+  const handleRefreshSummary = useCallback(
+    async (overrideJobId?: string | null) => {
+      setSummaryLoading(true);
+      try {
+        await refreshState(overrideJobId, false);
+      } finally {
+        setSummaryLoading(false);
+      }
+    },
+    [refreshState],
   );
 
   const enterFullPanel = useCallback((focusJobId?: string | null) => {
@@ -1347,6 +1360,10 @@ export function App() {
             onRefreshDiff={() => {
               if (inlineJob) void loadDiff(inlineJob.job_id);
             }}
+            onRefreshSummary={() => {
+              if (inlineJob) void handleRefreshSummary(inlineJob.job_id);
+            }}
+            summaryLoading={summaryLoading}
             onToast={pushToast}
             busy={Boolean(inlineJob && busyJobId === inlineJob.job_id)}
             onStop={(id) => void handleStopJob(id)}
@@ -1567,6 +1584,8 @@ export function App() {
                             diffLoading={diffLoadingId === job.job_id}
                             onRefreshLogs={() => void loadLogs(job.job_id, false)}
                             onRefreshDiff={() => void loadDiff(job.job_id)}
+                            onRefreshSummary={() => void handleRefreshSummary(job.job_id)}
+                            summaryLoading={summaryLoading}
                             onToast={pushToast}
                             busy={busyJobId === job.job_id}
                             nowMs={nowMs}
@@ -1638,6 +1657,10 @@ export function App() {
                       const targetId = jobId ?? monitorSelectedJob?.job_id;
                       if (targetId) void loadDiff(targetId);
                     }}
+                    onRefreshSummary={() => {
+                      void handleRefreshSummary(monitorSelectedJob?.job_id ?? undefined);
+                    }}
+                    summaryLoading={summaryLoading}
                     onToast={pushToast}
                     onStop={(id) => void handleStopJob(id)}
                     onApply={(id: string, force?: boolean) => void handleApplyJob(id, force)}

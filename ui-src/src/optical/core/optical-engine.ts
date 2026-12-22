@@ -409,6 +409,18 @@ function isFinePointerEvent(e: PointerEvent): boolean {
   return e.pointerType !== 'touch';
 }
 
+function applyPrismSpotlightVars(el: HTMLElement, clientX: number, clientY: number): void {
+  const rect = el.getBoundingClientRect();
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+  const nx = rect.width > 0 ? Math.max(0, Math.min(1, x / rect.width)) : 0.5;
+  const ny = rect.height > 0 ? Math.max(0, Math.min(1, y / rect.height)) : 0.5;
+  const spatialDeg = (nx - 0.5) * 240 + (ny - 0.5) * 90;
+  el.style.setProperty('--mx', `${x.toFixed(1)}px`);
+  el.style.setProperty('--my', `${y.toFixed(1)}px`);
+  el.style.setProperty('--prism-spatial-angle', `${spatialDeg.toFixed(1)}deg`);
+}
+
 /**
  * Binds rAF-throttled pointer tracking (`--mx`, `--my`) to an `.optical-prism.prism-hover` element.
  * Ignores touch pointers dynamically so 2-in-1 devices hot-plugging a mouse work seamlessly.
@@ -422,9 +434,7 @@ export function bindPrismSpotlight(el: HTMLElement): () => void {
 
   const flush = () => {
     rafId = null;
-    const rect = el.getBoundingClientRect();
-    el.style.setProperty('--mx', `${(lastX - rect.left).toFixed(1)}px`);
-    el.style.setProperty('--my', `${(lastY - rect.top).toFixed(1)}px`);
+    applyPrismSpotlightVars(el, lastX, lastY);
   };
 
   const onPointer = (e: PointerEvent) => {
@@ -453,6 +463,7 @@ export function resetPrismSpotlight(el: HTMLElement | null): void {
   if (!el) return;
   el.style.setProperty('--mx', '-999px');
   el.style.setProperty('--my', '-999px');
+  el.style.removeProperty('--prism-spatial-angle');
 }
 
 /**
@@ -473,9 +484,7 @@ export function bindDelegatedPrismSpotlights(
   const flush = () => {
     rafId = null;
     if (!pendingHost) return;
-    const rect = pendingHost.getBoundingClientRect();
-    pendingHost.style.setProperty('--mx', `${(lastX - rect.left).toFixed(1)}px`);
-    pendingHost.style.setProperty('--my', `${(lastY - rect.top).toFixed(1)}px`);
+    applyPrismSpotlightVars(pendingHost, lastX, lastY);
     pendingHost = null;
   };
 
@@ -849,10 +858,11 @@ export function createToastStackController(
 export function initOpticalScrollArea(rootEl: HTMLElement): OpticalScrollController | null {
   if (!isBrowser()) return null;
 
-  const viewport = rootEl.querySelector<HTMLElement>('.optical-scroll-viewport');
-  const track = rootEl.querySelector<HTMLElement>('.optical-scrollbar');
-  const thumb = rootEl.querySelector<HTMLElement>('.optical-scrollbar-thumb');
-  const melt = rootEl.querySelector<HTMLElement>('.optical-scroll-melt');
+  const viewport = rootEl.querySelector<HTMLElement>(':scope > .optical-scroll-viewport');
+  const track = rootEl.querySelector<HTMLElement>(':scope > .optical-scrollbar');
+  const thumb = rootEl.querySelector<HTMLElement>(
+    ':scope > .optical-scrollbar > .optical-scrollbar-thumb'
+  );
   if (!viewport || !track || !thumb) return null;
 
   const vp: HTMLElement = viewport;
@@ -878,10 +888,13 @@ export function initOpticalScrollArea(rootEl: HTMLElement): OpticalScrollControl
   function update() {
     const scrollH = vp.scrollHeight;
     const clientH = vp.clientHeight;
-    const maxScroll = scrollH - clientH;
+    const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    const meltBottom = rootEl.querySelector<HTMLElement>(':scope > .optical-scroll-melt');
+    const meltTop = rootEl.querySelector<HTMLElement>(':scope > .optical-scroll-melt-top');
+    if (meltBottom) meltBottom.style.opacity = maxScroll > 1 && maxScroll - vp.scrollTop > 6 ? '1' : '0';
+    if (meltTop) meltTop.style.opacity = maxScroll > 1 && vp.scrollTop > 6 ? '1' : '0';
     if (clientH <= 0 || maxScroll <= 1) {
       rootEl.setAttribute('data-scrollable', 'false');
-      if (melt) melt.style.opacity = '0';
       return;
     }
 
@@ -893,9 +906,6 @@ export function initOpticalScrollArea(rootEl: HTMLElement): OpticalScrollControl
 
     th.style.height = `${thumbH}px`;
     th.style.transform = `translate3d(0, ${(ratio * maxThumbY).toFixed(1)}px, 0)`;
-    if (melt) {
-      melt.style.opacity = maxScroll - vp.scrollTop > 6 ? '1' : '0';
-    }
   }
 
   function scheduleUpdate() {
@@ -974,6 +984,7 @@ export function initOpticalScrollArea(rootEl: HTMLElement): OpticalScrollControl
 
   let ro: ResizeObserver | null = null;
   let mo: MutationObserver | null = null;
+  let rootMo: MutationObserver | null = null;
   if (typeof ResizeObserver !== 'undefined') {
     ro = new ResizeObserver(scheduleUpdate);
     ro.observe(vp);
@@ -981,6 +992,8 @@ export function initOpticalScrollArea(rootEl: HTMLElement): OpticalScrollControl
   if (typeof MutationObserver !== 'undefined') {
     mo = new MutationObserver(scheduleUpdate);
     mo.observe(vp, { childList: true, subtree: true });
+    rootMo = new MutationObserver(scheduleUpdate);
+    rootMo.observe(rootEl, { childList: true });
   }
 
   update();
@@ -1000,6 +1013,7 @@ export function initOpticalScrollArea(rootEl: HTMLElement): OpticalScrollControl
       tr.removeEventListener('pointerdown', onTrackDown);
       ro?.disconnect();
       mo?.disconnect();
+      rootMo?.disconnect();
     },
   };
 }

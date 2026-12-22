@@ -32,6 +32,8 @@ export interface LogDiffViewerProps {
   diffLoading: boolean;
   onRefreshLogs: () => void;
   onRefreshDiff: () => void;
+  onRefreshSummary?: () => void;
+  summaryLoading?: boolean;
   onToast: (type: 'info' | 'success' | 'warning' | 'error', title: string, desc?: string) => void;
   embedded?: boolean;
   busy?: boolean;
@@ -45,7 +47,9 @@ export interface LogDiffViewerProps {
 
 const RAW_LOG_VISIBLE_LINES = 400;
 const TIMELINE_PAGE_SIZE = 100;
-const STICK_TO_BOTTOM_THRESHOLD_PX = 48;
+const PIN_TOP_THRESHOLD_PX = 24;
+const TOOLBAR_BUTTON_CLASS =
+  'optical-btn-ghost inline-flex items-center justify-center rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
 
 type HeaderButtonVariant = 'primary' | 'tonal' | 'ghost';
 
@@ -235,6 +239,8 @@ export function LogDiffViewer({
   diffLoading,
   onRefreshLogs,
   onRefreshDiff,
+  onRefreshSummary,
+  summaryLoading = false,
   onToast,
   embedded = false,
   busy = false,
@@ -248,14 +254,13 @@ export function LogDiffViewer({
   const [copied, setCopied] = useState(false);
   const [expandedCode, setExpandedCode] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string>('__all__');
-  const [showRawLogs, setShowRawLogs] = useState(false);
   const [showAllRawLogs, setShowAllRawLogs] = useState(false);
   const [timelineLimit, setTimelineLimit] = useState(TIMELINE_PAGE_SIZE);
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [promptMode, setPromptMode] = useState<'business' | 'assembled'>('business');
   const fileRailRef = useRef<HTMLDivElement | null>(null);
   const logsScrollRef = useRef<HTMLDivElement | null>(null);
-  const shouldAutoFollowRef = useRef(true);
+  const pinnedTopRef = useRef(true);
   const copyResetTimerRef = useRef<number | null>(null);
 
   const clearCopyResetTimer = () => {
@@ -269,43 +274,45 @@ export function LogDiffViewer({
     clearCopyResetTimer();
     setCopied(false);
     setSelectedFile('__all__');
-    setShowRawLogs(false);
     setShowAllRawLogs(false);
     setTimelineLimit(TIMELINE_PAGE_SIZE);
     setPromptExpanded(false);
     setPromptMode('business');
-    shouldAutoFollowRef.current = true;
+    pinnedTopRef.current = true;
   }, [job?.job_id]);
 
   useEffect(() => {
-    if (activeTab === 'logs') shouldAutoFollowRef.current = true;
-  }, [activeTab]);
+    pinnedTopRef.current = true;
+    if (activeTab !== 'logs') return;
+    const viewport = logsScrollRef.current?.querySelector<HTMLElement>('.optical-scroll-viewport');
+    if (viewport) viewport.scrollTop = 0;
+  }, [job?.job_id, activeTab]);
 
   useEffect(() => {
-    shouldAutoFollowRef.current = true;
-  }, [showRawLogs]);
+    if (activeTab !== 'logs') return;
+    const viewport = logsScrollRef.current?.querySelector<HTMLElement>('.optical-scroll-viewport');
+    if (!viewport) return;
+    const handleScroll = () => {
+      pinnedTopRef.current = viewport.scrollTop <= PIN_TOP_THRESHOLD_PX;
+    };
+    viewport.addEventListener('scroll', handleScroll, { passive: true });
+    return () => viewport.removeEventListener('scroll', handleScroll);
+  }, [activeTab, job?.job_id, logText, logEvents]);
 
   useEffect(() => {
     if (activeTab !== 'logs') return;
     if (!job || (job.status !== 'running' && job.status !== 'queued')) return;
     const viewport = logsScrollRef.current?.querySelector<HTMLElement>('.optical-scroll-viewport');
     if (!viewport) return;
-    const handleScroll = () => {
-      const distanceToBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
-      shouldAutoFollowRef.current = distanceToBottom <= STICK_TO_BOTTOM_THRESHOLD_PX;
-    };
-    viewport.addEventListener('scroll', handleScroll, { passive: true });
-    if (shouldAutoFollowRef.current) {
-      viewport.scrollTop = viewport.scrollHeight;
+    if (pinnedTopRef.current) {
+      viewport.scrollTop = 0;
     }
-    return () => viewport.removeEventListener('scroll', handleScroll);
   }, [
     activeTab,
     job,
     job?.job_id,
     job?.status,
     job?.recent_activities,
-    showRawLogs,
     logText,
     logEvents,
   ]);
@@ -353,16 +360,18 @@ export function LogDiffViewer({
     return () => el.removeEventListener('wheel', handleWheel);
   }, [hasFileRail, job?.job_id]);
 
+  const getCopyPayload = (): string =>
+    activeTab === 'logs'
+      ? logText
+      : activeTab === 'diff'
+        ? selectedFile === '__all__'
+          ? (diffData?.diff ?? '')
+          : (visibleDiffFiles.map((f) => f.lines.join('\n')).join('\n') || diffData?.diff || '')
+        : job?.summary ?? '';
+
   const handleCopy = async () => {
-    const payload =
-      activeTab === 'logs'
-        ? logText
-        : activeTab === 'diff'
-          ? selectedFile === '__all__'
-            ? (diffData?.diff ?? '')
-            : (visibleDiffFiles.map((f) => f.lines.join('\n')).join('\n') || diffData?.diff || '')
-          : job?.summary ?? '';
-    if (!payload) return;
+    const payload = getCopyPayload();
+    if (!payload || !payload.trim()) return;
     const ok = await copyTextSafe(payload);
     if (ok) {
       clearCopyResetTimer();
@@ -436,6 +445,20 @@ export function LogDiffViewer({
     timelineEvents.length > timelineLimit ? timelineEvents.slice(-timelineLimit) : timelineEvents;
   const hiddenTimelineCount = timelineEvents.length - visibleTimelineEvents.length;
   const timelineSliceOffset = hiddenTimelineCount;
+  const reversedTimelineEvents = [...visibleTimelineEvents].reverse();
+  const showRawFallback =
+    !logLoading && visibleTimelineEvents.length === 0 && logText.trim().length > 0;
+  const copyPayload = getCopyPayload();
+  const canCopy = copyPayload.trim().length > 0;
+  const isRefreshing =
+    activeTab === 'summary' ? summaryLoading : activeTab === 'diff' ? diffLoading : logLoading;
+  const refreshDisabled = activeTab === 'summary' && !onRefreshSummary;
+  const handleRefreshActive = () => {
+    if (isRefreshing) return;
+    if (activeTab === 'summary') onRefreshSummary?.();
+    else if (activeTab === 'diff') onRefreshDiff();
+    else onRefreshLogs();
+  };
 
   const handleCopyPrompt = async () => {
     if (!activePromptText) return;
@@ -454,13 +477,14 @@ export function LogDiffViewer({
   const chipSurface = embedded ? 'bg-surface-1' : 'bg-surface-2';
   const fileHeaderSurface = embedded ? 'bg-surface-1' : 'bg-surface-2';
   const meltSurface = embedded ? 'surface-2' : 'surface-1';
+  const summaryMeltSurface = embedded ? 'surface-2' : 'surface-1';
   const codeHeight = embedded
     ? expandedCode
-      ? 'h-[480px]'
-      : 'h-72'
+      ? 'h-[540px]'
+      : 'h-[320px]'
     : expandedCode
-      ? 'h-[580px]'
-      : 'h-80 sm:h-96';
+      ? 'h-[600px]'
+      : 'h-[360px] sm:h-[400px]';
 
   return (
     <section
@@ -579,7 +603,7 @@ export function LogDiffViewer({
             onClick={() => onTabChange('diff')}
             className="optical-file-tab px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
           >
-            <span>变更 Diff</span>
+            <span className="tracking-wide">DIFF</span>
             {changedCount > 0 ? (
               <span
                 className={`rounded-full ${chipSurface} px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular`}
@@ -601,52 +625,26 @@ export function LogDiffViewer({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {activeTab === 'logs' || activeTab === 'diff' ? (
-            <button
-              type="button"
-              onClick={() => setExpandedCode((prev) => !prev)}
-              className="optical-btn-ghost rounded-full px-2 py-1 text-[11px] min-w-[54px] whitespace-nowrap cursor-pointer"
-            >
-              {expandedCode ? '收起高度' : '展开高度'}
-            </button>
-          ) : null}
-          {activeTab === 'logs' ? (
-            <>
-              <button
-                type="button"
-                aria-pressed={showRawLogs}
-                title="显示或隐藏原始 NDJSON 日志"
-                onClick={() => setShowRawLogs((prev) => !prev)}
-                className={`rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer ${
-                  showRawLogs ? 'optical-btn-tonal font-medium' : 'optical-btn-ghost'
-                }`}
-              >
-                原始日志
-              </button>
-              <button
-                type="button"
-                onClick={onRefreshLogs}
-                disabled={logLoading}
-                className="optical-btn-ghost rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer"
-              >
-                {logLoading ? '拉取中' : '刷新'}
-              </button>
-            </>
-          ) : null}
-          {activeTab === 'diff' ? (
-            <button
-              type="button"
-              onClick={onRefreshDiff}
-              disabled={diffLoading}
-              className="optical-btn-ghost rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer"
-            >
-              {diffLoading ? '计算中' : '刷新'}
-            </button>
-          ) : null}
+          <button
+            type="button"
+            onClick={() => setExpandedCode((prev) => !prev)}
+            className={TOOLBAR_BUTTON_CLASS}
+          >
+            {expandedCode ? '收起高度' : '展开高度'}
+          </button>
+          <button
+            type="button"
+            onClick={handleRefreshActive}
+            disabled={refreshDisabled}
+            className={TOOLBAR_BUTTON_CLASS}
+          >
+            刷新
+          </button>
           <button
             type="button"
             onClick={handleCopy}
-            className="optical-btn-ghost rounded-full px-2 py-1 text-[11px] min-w-[44px] whitespace-nowrap cursor-pointer"
+            disabled={!canCopy}
+            className={TOOLBAR_BUTTON_CLASS}
           >
             {copied ? '已复制' : '复制'}
           </button>
@@ -656,10 +654,10 @@ export function LogDiffViewer({
       {/* Smooth Measured-Height Morph across Summary / Diff / Logs tabs (Zero-CLS) */}
       <OpticalCollapse open contentKey={`${job.job_id}:${activeTab}`}>
         {activeTab === 'summary' ? (
-          <div className="px-3.5 pt-1.5 pb-3.5">
+          <div className={`flex flex-col ${codeHeight} px-3.5 pt-1.5 pb-3 transition-[height] duration-300 overflow-hidden`}>
             {/* Collapsible task prompt block (Monitor mode only; embedded accordion renders it in-place in header) */}
             {!embedded && hasPromptBlock ? (
-              <div className={`rounded-opt-md ${chipSurface} px-3 py-2`}>
+              <div className={`shrink-0 rounded-opt-md ${chipSurface} px-3 py-2`}>
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="text-[11px] font-medium text-ink-muted">任务指令</span>
@@ -775,16 +773,51 @@ export function LogDiffViewer({
 
             {job.model ? (
               <div
-                className={`${!embedded && hasPromptBlock ? 'pt-2' : ''} text-[10px] font-mono text-ink-subtle truncate`}
+                className={`shrink-0 ${!embedded && hasPromptBlock ? 'pt-2' : ''} text-[10px] font-mono text-ink-subtle truncate`}
               >
                 {job.model}
               </div>
             ) : null}
 
-            {/* Execution summary area: live status while active, error banner + summary when settled */}
-            <div className="pt-3">
+            {errorBadge || job.error || job.warning ? (
+              <div
+                className={`shrink-0 mt-2.5 rounded-opt-md ${chipSurface} p-3 space-y-1 max-h-24 overflow-y-auto`}
+              >
+                {errorBadge || job.error ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {errorBadge ? (
+                      <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-status-danger">
+                        {errorBadge}
+                      </span>
+                    ) : null}
+                    {job.error?.code ? (
+                      <span className="text-[11px] font-mono text-status-danger">{job.error.code}</span>
+                    ) : null}
+                  </div>
+                ) : null}
+                {job.error?.message ? (
+                  <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
+                    {job.error.message}
+                  </p>
+                ) : null}
+                {job.warning ? (
+                  <p className="text-xs text-status-warning leading-relaxed whitespace-pre-wrap break-words">
+                    {job.warning}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Execution summary area: live status while active, summary when settled */}
+            <div className="min-h-0 flex-1 flex flex-col pt-2.5">
               {isActiveJob ? (
-                <div className={`rounded-opt-md ${chipSurface} px-3 py-2.5`}>
+                <OpticalScrollArea
+                  meltSurface={summaryMeltSurface}
+                  meltEdges="both"
+                  className="min-h-0 flex-1"
+                  viewportClassName="h-full pr-2 pb-1"
+                >
+                  <div className={`rounded-opt-md ${chipSurface} px-3 py-2.5`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
@@ -834,84 +867,63 @@ export function LogDiffViewer({
                       ))}
                     </div>
                   ) : null}
-                </div>
+                  </div>
+                </OpticalScrollArea>
               ) : (
-                <div className="space-y-2">
-                  {errorBadge || job.error || job.warning ? (
-                    <div className={`rounded-opt-md ${chipSurface} p-3 space-y-1`}>
-                      {errorBadge || job.error ? (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {errorBadge ? (
-                            <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-status-danger">
-                              {errorBadge}
-                            </span>
-                          ) : null}
-                          {job.error?.code ? (
-                            <span className="text-[11px] font-mono text-status-danger">{job.error.code}</span>
-                          ) : null}
-                        </div>
-                      ) : null}
-                      {job.error?.message ? (
-                        <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
-                          {job.error.message}
-                        </p>
-                      ) : null}
-                      {job.warning ? (
-                        <p className="text-xs text-status-warning leading-relaxed whitespace-pre-wrap break-words">
-                          {job.warning}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-medium text-ink-muted">执行摘要</div>
+                <>
+                  <div className="shrink-0 text-[11px] font-medium text-ink-muted mb-1">执行摘要</div>
+                  <OpticalScrollArea
+                    meltSurface={summaryMeltSurface}
+                    meltEdges="both"
+                    className="min-h-0 flex-1"
+                    viewportClassName="h-full pr-2 pb-1"
+                  >
                     <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
                       {job.summary || '暂无摘要输出，可切至「执行过程」查看过程。'}
                     </p>
-                  </div>
-                </div>
+                  </OpticalScrollArea>
+                </>
               )}
             </div>
 
             {showUsageGrid ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-3">
-                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
-                  <div className="text-[10px] text-ink-muted">输入</div>
-                  <div className="text-xs font-medium text-ink-primary optical-tabular">
+              <div className="shrink-0 grid grid-cols-3 gap-2 pt-3">
+                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 min-w-0`}>
+                  <div className="text-[10px] text-ink-muted truncate">输入</div>
+                  <div className="text-xs font-medium text-ink-primary optical-tabular truncate">
                     {formatTokens(usage?.input_tokens)}
                   </div>
                 </div>
-                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
-                  <div className="text-[10px] text-ink-muted">输出</div>
-                  <div className="text-xs font-medium text-ink-primary optical-tabular">
+                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 min-w-0`}>
+                  <div className="text-[10px] text-ink-muted truncate">输出</div>
+                  <div className="text-xs font-medium text-ink-primary optical-tabular truncate">
                     {formatTokens(usage?.output_tokens)}
                   </div>
                 </div>
-                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
-                  <div className="text-[10px] text-ink-muted">思考</div>
-                  <div className="text-xs font-medium text-ink-primary optical-tabular">
+                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 min-w-0`}>
+                  <div className="text-[10px] text-ink-muted truncate">思考</div>
+                  <div className="text-xs font-medium text-ink-primary optical-tabular truncate">
                     {formatTokens(usage?.reasoning_tokens)}
                   </div>
                 </div>
-                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
-                  <div className="text-[10px] text-ink-muted">缓存命中</div>
-                  <div className="text-xs font-medium text-accent-fg optical-tabular">
+                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 min-w-0`}>
+                  <div className="text-[10px] text-ink-muted truncate">缓存命中</div>
+                  <div className="text-xs font-medium text-accent-fg optical-tabular truncate">
                     {formatTokens(usage?.cache_read_tokens)}
                   </div>
                 </div>
-                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}>
-                  <div className="text-[10px] text-ink-muted">总耗时</div>
-                  <div className="text-xs font-medium text-ink-primary optical-tabular">
+                <div className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 min-w-0`}>
+                  <div className="text-[10px] text-ink-muted truncate">总耗时</div>
+                  <div className="text-xs font-medium text-ink-primary optical-tabular truncate">
                     {formatDuration(job.duration_ms)}
                   </div>
                 </div>
                 <div
-                  className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5`}
+                  className={`rounded-opt-sm ${chipSurface} px-2.5 py-1.5 min-w-0`}
                   title="结算均速 = (输出 + 思考) / 总耗时"
                 >
-                  <div className="text-[10px] text-ink-muted">均速</div>
-                  <div className="text-xs font-medium text-ink-primary optical-tabular">
+                  <div className="text-[10px] text-ink-muted truncate">均速</div>
+                  <div className="text-xs font-medium text-ink-primary optical-tabular truncate">
                     {formatTps(usage?.output_tps)}
                   </div>
                 </div>
@@ -919,7 +931,7 @@ export function LogDiffViewer({
             ) : null}
 
             {fileList.length > 0 ? (
-              <div className="space-y-1.5 pt-3">
+              <div className="shrink-0 pt-2.5 space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-ink-muted">变更文件</span>
                   {parsedDiff.totalAdded > 0 || parsedDiff.totalDeleted > 0 ? (
@@ -930,7 +942,11 @@ export function LogDiffViewer({
                   ) : null}
                 </div>
 
-                <div className={`rounded-opt-md ${chipSurface} divide-y divide-divider overflow-hidden`}>
+                <OpticalScrollArea
+                  meltSurface={embedded ? 'surface-1' : 'surface-2'}
+                  className={`rounded-opt-md ${chipSurface} overflow-hidden`}
+                  viewportClassName={`${expandedCode ? 'max-h-[140px]' : 'max-h-[82px]'} divide-y divide-divider`}
+                >
                   {fileList.map((filePath) => {
                     const stats = parsedDiff.byPath[filePath];
                     const kind = stats ? kindLabel(stats.kind) : null;
@@ -971,7 +987,7 @@ export function LogDiffViewer({
                       </button>
                     );
                   })}
-                </div>
+                </OpticalScrollArea>
               </div>
             ) : null}
           </div>
@@ -979,80 +995,71 @@ export function LogDiffViewer({
 
         {activeTab === 'logs' ? (
           <div ref={logsScrollRef}>
-            {showRawLogs ? (
-              <OpticalScrollArea
-                meltSurface={meltSurface}
-                className={`${codeHeight} transition-[height] duration-300`}
-                viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 font-mono text-[11px] text-ink-secondary leading-relaxed`}
-              >
-                {logText ? (
-                  <>
-                    {rawLogTail.hidden ? (
-                      <div className="pb-2 flex flex-wrap items-center justify-between gap-2 font-sans text-[10px] text-ink-muted">
-                        <span>
-                          {showAllRawLogs
-                            ? '已显示全部原始日志'
-                            : `仅显示最近 ${RAW_LOG_VISIBLE_LINES} 行原始日志`}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowAllRawLogs((prev) => !prev)}
-                          className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] whitespace-nowrap cursor-pointer"
-                        >
-                          {showAllRawLogs ? `仅看最近 ${RAW_LOG_VISIBLE_LINES} 行` : '显示全部原始日志'}
-                        </button>
-                      </div>
-                    ) : null}
-                    <pre className="whitespace-pre-wrap break-all m-0">
-                      {showAllRawLogs ? logText : rawLogTail.content}
-                    </pre>
-                  </>
-                ) : (
-                  <div className="text-ink-muted py-6 text-center">
-                    {logLoading ? '正在加载日志流…' : '暂无日志输出'}
+            <OpticalScrollArea
+              meltSurface={meltSurface}
+              className={`${codeHeight} transition-[height] duration-300`}
+              viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 text-[11px] ${
+                showRawFallback ? 'font-mono text-ink-secondary leading-relaxed' : ''
+              }`}
+            >
+              {visibleTimelineEvents.length > 0 ? (
+                <div className="space-y-1.5 pb-4">
+                  {reversedTimelineEvents.map((ev, reversedIdx) => {
+                    const absoluteIdx =
+                      timelineSliceOffset + (visibleTimelineEvents.length - 1 - reversedIdx);
+                    return (
+                      <ActivityEventRow
+                        key={`${ev.index ?? absoluteIdx}-${absoluteIdx}`}
+                        event={ev}
+                        embedded={embedded}
+                      />
+                    );
+                  })}
+                  {hiddenTimelineCount > 0 ? (
+                    <div className="flex justify-center pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTimelineLimit((prev) => prev + TIMELINE_PAGE_SIZE);
+                        }}
+                        className="optical-btn-ghost rounded-full px-2.5 py-1 text-[10px] whitespace-nowrap cursor-pointer"
+                      >
+                        显示更早的 {Math.min(TIMELINE_PAGE_SIZE, hiddenTimelineCount)} 条（剩余 {hiddenTimelineCount} 条更早）
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : showRawFallback ? (
+                <>
+                  <div className="font-sans text-[11px] text-ink-subtle mb-2">
+                    未解析到结构化步骤，以下为原始输出
                   </div>
-                )}
-              </OpticalScrollArea>
-            ) : (
-              <OpticalScrollArea
-                meltSurface={meltSurface}
-                className={`${codeHeight} transition-[height] duration-300`}
-                viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 text-[11px]`}
-              >
-                {timelineEvents.length > 0 ? (
-                  <div className="space-y-1.5 pb-1">
-                    {hiddenTimelineCount > 0 ? (
-                      <div className="flex justify-center pb-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            shouldAutoFollowRef.current = false;
-                            setTimelineLimit((prev) => prev + TIMELINE_PAGE_SIZE);
-                          }}
-                          className="optical-btn-ghost rounded-full px-2.5 py-1 text-[10px] whitespace-nowrap cursor-pointer"
-                        >
-                          显示更早的 {Math.min(TIMELINE_PAGE_SIZE, hiddenTimelineCount)} 条（剩余 {hiddenTimelineCount} 条更早）
-                        </button>
-                      </div>
-                    ) : null}
-                    {visibleTimelineEvents.map((ev, idx) => {
-                      const absoluteIdx = timelineSliceOffset + idx;
-                      return (
-                        <ActivityEventRow
-                          key={`${ev.index ?? absoluteIdx}-${absoluteIdx}`}
-                          event={ev}
-                          embedded={embedded}
-                        />
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="text-ink-muted py-6 text-center font-sans text-xs">
-                    {logLoading ? '正在加载执行过程…' : '暂无执行过程事件'}
-                  </div>
-                )}
-              </OpticalScrollArea>
-            )}
+                  {rawLogTail.hidden ? (
+                    <div className="pb-2 flex flex-wrap items-center justify-between gap-2 font-sans text-[10px] text-ink-muted">
+                      <span>
+                        {showAllRawLogs
+                          ? '已显示全部原始日志'
+                          : `仅显示最近 ${RAW_LOG_VISIBLE_LINES} 行原始日志`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllRawLogs((prev) => !prev)}
+                        className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] whitespace-nowrap cursor-pointer"
+                      >
+                        {showAllRawLogs ? `仅看最近 ${RAW_LOG_VISIBLE_LINES} 行` : '显示全部原始日志'}
+                      </button>
+                    </div>
+                  ) : null}
+                  <pre className="whitespace-pre-wrap break-all m-0">
+                    {showAllRawLogs ? logText : rawLogTail.content}
+                  </pre>
+                </>
+              ) : (
+                <div className="text-ink-muted py-6 text-center font-sans text-xs">
+                  {logLoading ? '正在加载执行过程…' : '暂无执行过程事件'}
+                </div>
+              )}
+            </OpticalScrollArea>
           </div>
         ) : null}
 

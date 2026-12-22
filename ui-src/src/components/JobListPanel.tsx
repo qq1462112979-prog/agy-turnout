@@ -352,7 +352,7 @@ function AccordionJobCard({
             handleToggle();
           }
         }}
-        className="cursor-pointer px-3.5 py-2.5 space-y-1.5"
+        className="cursor-pointer px-3.5 py-2"
       >
         {/* Row 1: Status + Backend + Timestamp + Spatial Dock Anchor + Chevron */}
         <div className="flex items-center justify-between gap-2">
@@ -455,7 +455,7 @@ function AccordionJobCard({
         </div>
 
         {/* Row 2: invariant prompt headline / preview / in-place full prompt + fixed right metadata cluster */}
-        <div className="flex items-start justify-between gap-2">
+        <div className="mt-1.5 flex items-start justify-between gap-2">
           {!isExpanded || !hasPromptBlock ? (
             <p
               className="min-w-0 flex-1 pr-2 text-[11px] text-ink-muted leading-[18px] truncate"
@@ -475,12 +475,16 @@ function AccordionJobCard({
             >
               <OpticalScrollArea
                 meltSurface={promptExpanded ? 'surface-1' : 'none'}
+                meltEdges="both"
                 className="h-full"
                 viewportClassName={`h-full pr-2 text-[11px] text-ink-muted leading-[18px] ${
                   promptExpanded ? '' : '!overflow-y-hidden'
                 }`}
               >
-                <div ref={promptContentRef} className="whitespace-pre-wrap break-words">
+                <div
+                  ref={promptContentRef}
+                  className={promptExpanded ? 'whitespace-pre-wrap break-words pb-1' : 'whitespace-pre-wrap break-words'}
+                >
                   {promptText}
                 </div>
               </OpticalScrollArea>

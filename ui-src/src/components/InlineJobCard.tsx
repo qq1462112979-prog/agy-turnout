@@ -32,6 +32,8 @@ export interface InlineJobCardProps {
   diffLoading: boolean;
   onRefreshLogs: () => void;
   onRefreshDiff: () => void;
+  onRefreshSummary?: () => void;
+  summaryLoading?: boolean;
   onToast: (type: 'info' | 'success' | 'warning' | 'error', title: string, desc?: string) => void;
   busy: boolean;
   onStop: (jobId: string) => void;
@@ -70,6 +72,8 @@ export function InlineJobCard({
   diffLoading,
   onRefreshLogs,
   onRefreshDiff,
+  onRefreshSummary,
+  summaryLoading,
   onToast,
   busy,
   onStop,
@@ -236,6 +240,8 @@ export function InlineJobCard({
           diffLoading={diffLoading}
           onRefreshLogs={onRefreshLogs}
           onRefreshDiff={onRefreshDiff}
+          onRefreshSummary={onRefreshSummary}
+          summaryLoading={summaryLoading}
           onToast={onToast}
           busy={busy}
           onStop={onStop}

@@ -1,14 +1,19 @@
 'use client';
 
 import { useEffect, useRef, type ReactNode } from 'react';
-import { initOpticalScrollArea } from '../core/optical-engine.js';
+import {
+  initOpticalScrollArea,
+  type OpticalScrollController,
+} from '../core/optical-engine.js';
 
 export interface OpticalScrollAreaProps {
   children: ReactNode;
   className?: string;
   viewportClassName?: string;
-  /** Optional bottom same-color melt gradient matching the container's surface tone */
+  /** Optional same-color melt gradient matching the container's surface tone */
   meltSurface?: 'none' | 'surface-1' | 'surface-2';
+  /** Active melt edges: bottom-only (default) or conditional top + bottom */
+  meltEdges?: 'bottom' | 'both';
 }
 
 /**
@@ -19,17 +24,26 @@ export function OpticalScrollArea({
   className = '',
   viewportClassName = '',
   meltSurface = 'none',
+  meltEdges = 'bottom',
 }: OpticalScrollAreaProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const ctrlRef = useRef<OpticalScrollController | null>(null);
 
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
     const ctrl = initOpticalScrollArea(root);
+    ctrlRef.current = ctrl;
     return () => {
+      ctrlRef.current = null;
       ctrl?.destroy();
     };
   }, []);
+
+  // Sync melt overlay visibility when melt configuration changes after mount.
+  useEffect(() => {
+    ctrlRef.current?.update();
+  }, [meltSurface, meltEdges]);
 
   const meltClass =
     meltSurface === 'surface-1'
@@ -39,14 +53,25 @@ export function OpticalScrollArea({
         : '';
 
   return (
-    <div ref={rootRef} className={`optical-scroll-root ${className}`.trim()}>
+    <div
+      ref={rootRef}
+      className={`optical-scroll-root ${className}`.trim()}
+      data-melt-edges={meltEdges}
+    >
       <div className={`optical-scroll-viewport overflow-y-auto ${viewportClassName}`.trim()}>
         {children}
       </div>
       <div className="optical-scrollbar" aria-hidden="true">
         <div className="optical-scrollbar-thumb" />
       </div>
-      {meltClass ? <div className={`optical-scroll-melt ${meltClass}`} aria-hidden="true" /> : null}
+      {meltClass ? (
+        <>
+          <div className={`optical-scroll-melt ${meltClass}`} aria-hidden="true" />
+          {meltEdges === 'both' ? (
+            <div className={`optical-scroll-melt-top ${meltClass}`} aria-hidden="true" />
+          ) : null}
+        </>
+      ) : null}
     </div>
   );
 }

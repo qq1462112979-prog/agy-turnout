@@ -30,9 +30,95 @@
   inherits: false;
 }
 
+@property --prism-hover-orbit {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@property --prism-s1 {
+  syntax: '<color>';
+  initial-value: transparent;
+  inherits: false;
+}
+
+@property --prism-s2 {
+  syntax: '<color>';
+  initial-value: transparent;
+  inherits: false;
+}
+
+@property --prism-s3 {
+  syntax: '<color>';
+  initial-value: transparent;
+  inherits: false;
+}
+
+@property --prism-s4 {
+  syntax: '<color>';
+  initial-value: transparent;
+  inherits: false;
+}
+
+@property --prism-s5 {
+  syntax: '<color>';
+  initial-value: transparent;
+  inherits: false;
+}
+
 @keyframes optical-prism-flow {
   from { --prism-angle: 0deg; }
   to   { --prism-angle: 360deg; }
+}
+
+@keyframes optical-prism-hover-orbit {
+  from { --prism-hover-orbit: 0deg; }
+  to   { --prism-hover-orbit: 360deg; }
+}
+
+@keyframes optical-prism-spectrum {
+  0%, 100% {
+    --prism-s1: var(--opt-prism-c1);
+    --prism-s2: var(--opt-prism-c2);
+    --prism-s3: var(--opt-prism-c3);
+    --prism-s4: var(--opt-prism-c4);
+    --prism-s5: var(--opt-prism-c5);
+  }
+  16.667% {
+    --prism-s1: var(--opt-prism-c2);
+    --prism-s2: var(--opt-prism-c3);
+    --prism-s3: var(--opt-prism-c4);
+    --prism-s4: var(--opt-prism-c5);
+    --prism-s5: var(--opt-prism-c6, var(--opt-prism-c2));
+  }
+  33.333% {
+    --prism-s1: var(--opt-prism-c3);
+    --prism-s2: var(--opt-prism-c4);
+    --prism-s3: var(--opt-prism-c5);
+    --prism-s4: var(--opt-prism-c6, var(--opt-prism-c2));
+    --prism-s5: var(--opt-prism-c1);
+  }
+  50% {
+    --prism-s1: var(--opt-prism-c4);
+    --prism-s2: var(--opt-prism-c5);
+    --prism-s3: var(--opt-prism-c6, var(--opt-prism-c2));
+    --prism-s4: var(--opt-prism-c1);
+    --prism-s5: var(--opt-prism-c2);
+  }
+  66.667% {
+    --prism-s1: var(--opt-prism-c5);
+    --prism-s2: var(--opt-prism-c6, var(--opt-prism-c2));
+    --prism-s3: var(--opt-prism-c1);
+    --prism-s4: var(--opt-prism-c2);
+    --prism-s5: var(--opt-prism-c3);
+  }
+  83.333% {
+    --prism-s1: var(--opt-prism-c6, var(--opt-prism-c2));
+    --prism-s2: var(--opt-prism-c1);
+    --prism-s3: var(--opt-prism-c2);
+    --prism-s4: var(--opt-prism-c3);
+    --prism-s5: var(--opt-prism-c4);
+  }
 }
 
 @keyframes optical-prism-breathe {
@@ -174,15 +260,16 @@
     --opt-eclipse-core: #000000;
 
     /* Z3 Chromatic Spectrum & APO Monochrome Tokens */
-    --opt-prism-c1: rgba(0, 240, 255, 0.90);
-    --opt-prism-c2: rgba(255, 255, 255, 0.92);
-    --opt-prism-c3: rgba(139, 92, 246, 0.82);
-    --opt-prism-c4: rgba(255, 42, 109, 0.88);
-    --opt-prism-c5: rgba(52, 211, 153, 0.72);
-    --opt-ca-cyan: rgba(0, 240, 255, 0.45);
-    --opt-ca-red: rgba(255, 42, 109, 0.45);
+    --opt-prism-c1: rgba(52, 211, 153, 0.88);
+    --opt-prism-c2: rgba(0, 240, 255, 0.94);
+    --opt-prism-c3: rgba(139, 92, 246, 0.92);
+    --opt-prism-c4: rgba(255, 42, 109, 0.92);
+    --opt-prism-c5: rgba(192, 72, 232, 0.90);
+    --opt-prism-c6: rgba(56, 189, 248, 0.90);
+    --opt-ca-cyan: rgba(0, 240, 255, 0.48);
+    --opt-ca-red: rgba(255, 42, 109, 0.48);
     --opt-ca-intensity: 0.86;
-    --opt-ca-ambient-mult: 0.44;
+    --opt-ca-ambient-mult: 0.56;
     --opt-ca-offset: 0.8px;
     --opt-ca-neg-offset: -0.8px;
     --opt-apo-spot: rgba(255, 255, 255, 0.46);
@@ -268,15 +355,16 @@
     --opt-eclipse-halo: radial-gradient(circle, rgba(15, 23, 42, 0.24) 0%, rgba(15, 23, 42, 0.08) 50%, transparent 75%);
     --opt-eclipse-core: #ffffff;
 
-    --opt-prism-c1: rgba(2, 132, 199, 0.94);
-    --opt-prism-c2: rgba(56, 189, 248, 0.86);
-    --opt-prism-c3: rgba(124, 58, 237, 0.90);
-    --opt-prism-c4: rgba(225, 29, 72, 0.88);
-    --opt-prism-c5: rgba(5, 150, 105, 0.82);
+    --opt-prism-c1: rgba(5, 150, 105, 0.90);
+    --opt-prism-c2: rgba(2, 132, 199, 0.94);
+    --opt-prism-c3: rgba(124, 58, 237, 0.92);
+    --opt-prism-c4: rgba(225, 29, 72, 0.92);
+    --opt-prism-c5: rgba(162, 28, 175, 0.90);
+    --opt-prism-c6: rgba(14, 116, 144, 0.92);
     --opt-ca-cyan: rgba(2, 132, 199, 0.52);
     --opt-ca-red: rgba(225, 29, 72, 0.48);
     --opt-ca-intensity: 0.96;
-    --opt-ca-ambient-mult: 0.50;
+    --opt-ca-ambient-mult: 0.60;
     --opt-apo-spot: rgba(15, 23, 42, 0.34);
     --opt-apo-ambient: rgba(15, 23, 42, 0.16);
 
@@ -357,15 +445,16 @@
     --opt-eclipse-halo: radial-gradient(circle, rgba(165, 243, 252, 0.64) 0%, rgba(34, 211, 238, 0.20) 50%, transparent 74%);
     --opt-eclipse-core: #020305;
 
-    --opt-prism-c1: rgba(34, 211, 238, 0.94);
-    --opt-prism-c2: rgba(240, 250, 255, 0.96);
-    --opt-prism-c3: rgba(129, 140, 248, 0.82);
-    --opt-prism-c4: rgba(45, 212, 191, 0.88);
-    --opt-prism-c5: rgba(56, 189, 248, 0.80);
-    --opt-ca-cyan: rgba(34, 211, 238, 0.52);
-    --opt-ca-red: rgba(129, 140, 248, 0.45);
+    --opt-prism-c1: rgba(138, 92, 245, 0.92);
+    --opt-prism-c2: rgba(59, 158, 255, 0.92);
+    --opt-prism-c3: rgba(34, 211, 238, 0.95);
+    --opt-prism-c4: rgba(125, 245, 255, 0.92);
+    --opt-prism-c5: rgba(20, 230, 184, 0.92);
+    --opt-prism-c6: rgba(56, 189, 248, 0.90);
+    --opt-ca-cyan: rgba(20, 230, 184, 0.52);
+    --opt-ca-red: rgba(138, 92, 245, 0.52);
     --opt-ca-intensity: 0.88;
-    --opt-ca-ambient-mult: 0.44;
+    --opt-ca-ambient-mult: 0.56;
     --opt-apo-spot: rgba(186, 230, 253, 0.46);
     --opt-apo-ambient: rgba(186, 230, 253, 0.20);
 
@@ -446,15 +535,16 @@
     --opt-eclipse-halo: radial-gradient(circle, rgba(251, 113, 133, 0.72) 0%, rgba(244, 63, 94, 0.24) 50%, transparent 74%);
     --opt-eclipse-core: #030202;
 
-    --opt-prism-c1: rgba(244, 63, 94, 0.96);
-    --opt-prism-c2: rgba(255, 241, 242, 0.96);
-    --opt-prism-c3: rgba(251, 146, 60, 0.88);
+    --opt-prism-c1: rgba(244, 63, 94, 0.95);
+    --opt-prism-c2: rgba(251, 122, 56, 0.94);
+    --opt-prism-c3: rgba(255, 199, 130, 0.92);
     --opt-prism-c4: rgba(251, 113, 133, 0.92);
-    --opt-prism-c5: rgba(192, 132, 252, 0.78);
-    --opt-ca-cyan: rgba(251, 146, 60, 0.52);
-    --opt-ca-red: rgba(244, 63, 94, 0.56);
+    --opt-prism-c5: rgba(198, 62, 168, 0.90);
+    --opt-prism-c6: rgba(225, 45, 108, 0.92);
+    --opt-ca-cyan: rgba(251, 146, 60, 0.56);
+    --opt-ca-red: rgba(198, 62, 168, 0.54);
     --opt-ca-intensity: 0.90;
-    --opt-ca-ambient-mult: 0.46;
+    --opt-ca-ambient-mult: 0.58;
     --opt-apo-spot: rgba(254, 215, 220, 0.46);
     --opt-apo-ambient: rgba(254, 215, 220, 0.20);
 
@@ -902,10 +992,16 @@
     border-radius: inherit;
     pointer-events: none;
     z-index: 4;
+    --prism-s1: var(--opt-prism-c1);
+    --prism-s2: var(--opt-prism-c2);
+    --prism-s3: var(--opt-prism-c3);
+    --prism-s4: var(--opt-prism-c4);
+    --prism-s5: var(--opt-prism-c5);
     background-image:
-      radial-gradient(148px circle at calc(var(--mx, -999px) - 22px) calc(var(--my, -999px) - 10px), var(--opt-prism-c1) 0%, transparent 66%),
-      radial-gradient(148px circle at calc(var(--mx, -999px) + 22px) calc(var(--my, -999px) + 10px), var(--opt-prism-c4) 0%, transparent 66%),
-      radial-gradient(164px circle at var(--mx, -999px) var(--my, -999px), var(--opt-prism-c3) 0%, transparent 70%);
+      radial-gradient(132px circle at calc(var(--mx, -999px) + cos(var(--prism-hover-orbit) + var(--prism-spatial-angle, 0deg)) * 38px) calc(var(--my, -999px) + sin(var(--prism-hover-orbit) + var(--prism-spatial-angle, 0deg)) * 22px), var(--prism-s1) 0%, transparent 66%),
+      radial-gradient(132px circle at calc(var(--mx, -999px) + cos(var(--prism-hover-orbit) + var(--prism-spatial-angle, 0deg) + 120deg) * 38px) calc(var(--my, -999px) + sin(var(--prism-hover-orbit) + var(--prism-spatial-angle, 0deg) + 120deg) * 22px), var(--prism-s3) 0%, transparent 66%),
+      radial-gradient(132px circle at calc(var(--mx, -999px) + cos(var(--prism-hover-orbit) + var(--prism-spatial-angle, 0deg) + 240deg) * 38px) calc(var(--my, -999px) + sin(var(--prism-hover-orbit) + var(--prism-spatial-angle, 0deg) + 240deg) * 22px), var(--prism-s5) 0%, transparent 66%),
+      radial-gradient(146px circle at var(--mx, -999px) var(--my, -999px), var(--prism-s2) 0%, transparent 68%);
     background-origin: border-box;
     background-clip: border-box;
     background-repeat: no-repeat;
@@ -930,6 +1026,11 @@
     border-radius: inherit;
     pointer-events: none;
     z-index: 3;
+    --prism-s1: var(--opt-prism-c1);
+    --prism-s2: var(--opt-prism-c2);
+    --prism-s3: var(--opt-prism-c3);
+    --prism-s4: var(--opt-prism-c4);
+    --prism-s5: var(--opt-prism-c5);
     background-color: transparent;
     background-image: none;
     background-origin: border-box;
@@ -961,7 +1062,10 @@
     html:not([data-prism="apo"]) .optical-prism.prism-hover:hover:not(:has(.optical-prism.prism-hover:hover, .optical-luma-item:hover))::before {
       visibility: visible;
       opacity: clamp(0, calc(var(--opt-ca-intensity) * var(--prism-breath)), 1);
-      animation: optical-prism-breathe 4.4s ease-in-out infinite;
+      animation:
+        optical-prism-hover-orbit 14s linear infinite,
+        optical-prism-spectrum 10s linear infinite,
+        optical-prism-breathe 4.4s ease-in-out infinite;
       transition: opacity 0.22s ease, visibility 0s linear 0s;
     }
 
@@ -987,16 +1091,17 @@
     visibility: visible;
     background-image: conic-gradient(
       from var(--prism-angle),
-      transparent 0deg, transparent 46deg,
-      var(--opt-prism-c1) 78deg, var(--opt-prism-c2) 94deg, var(--opt-prism-c3) 112deg,
-      transparent 144deg, transparent 226deg,
-      var(--opt-prism-c4) 258deg, var(--opt-prism-c5) 280deg,
-      transparent 312deg, transparent 360deg
+      transparent 0deg, transparent 34deg,
+      var(--prism-s1) 64deg, var(--prism-s2) 94deg, var(--prism-s3) 124deg,
+      transparent 156deg, transparent 214deg,
+      var(--prism-s4) 244deg, var(--prism-s5) 274deg, var(--prism-s1) 304deg,
+      transparent 336deg, transparent 360deg
     );
-    opacity: clamp(0, calc(var(--opt-ca-intensity) * var(--opt-ca-ambient-mult) * var(--prism-breath)), 0.62);
+    opacity: clamp(0, calc(var(--opt-ca-intensity) * var(--opt-ca-ambient-mult) * var(--prism-breath)), 0.72);
     animation:
-      optical-prism-flow 10s linear infinite,
-      optical-prism-breathe 5.2s ease-in-out infinite;
+      optical-prism-flow 9.5s linear infinite,
+      optical-prism-spectrum 15s linear infinite,
+      optical-prism-breathe 5.4s ease-in-out infinite;
     transition: opacity 0.28s ease, visibility 0s linear 0s;
   }
 
@@ -1650,7 +1755,23 @@
     height: 36px;
     z-index: 15;
     pointer-events: none;
+    opacity: 0;
     transition: opacity 0.2s ease;
+  }
+  .optical-scroll-root[data-melt-edges="both"] .optical-scroll-melt {
+    height: 20px;
+  }
+  .optical-scroll-melt-top {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 20px;
+    z-index: 15;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+    transform: scaleY(-1);
   }
 }
 
