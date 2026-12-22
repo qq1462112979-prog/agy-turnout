@@ -25,9 +25,11 @@ class TestMcpProtocol(unittest.TestCase):
             t for t in tools if (t.get("_meta", {}).get("ui", {}).get("visibility") == ["app"])
         ]
         self.assertEqual([t["name"] for t in model_visible], ["turnout_list", "turnout_run", "turnout_status"])
-        self.assertEqual(len(app_only), 10)
+        self.assertEqual(len(app_only), 11)
         for t in app_only:
             self.assertTrue(t["name"].startswith("turnout_ui_"))
+        self.assertIn("turnout_ui_swarm_action", [t["name"] for t in app_only])
+        self.assertEqual(len(model_visible), 3)
 
     def test_ui_resource_mime_and_content(self) -> None:
         resp = turnout_mcp.handle_request(

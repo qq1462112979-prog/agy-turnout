@@ -28,6 +28,20 @@ export function getStatusMeta(status: string): StatusMeta {
   );
 }
 
+export function formatSwarmIntensity(intensity?: string): string {
+  switch (intensity) {
+    case 'light':
+      return '轻度';
+    case 'standard':
+      return '标准';
+    case 'turbo':
+      return '高强';
+    case 'off':
+    default:
+      return '关闭';
+  }
+}
+
 export function formatDuration(ms?: number | null): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
   if (ms < 1000) return `${Math.round(ms)}ms`;

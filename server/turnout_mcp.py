@@ -2,7 +2,7 @@
 
 Exposes:
 - Exactly 3 LLM-visible tools: turnout_list, turnout_run, turnout_status
-- 8 App-only tools (`_meta.ui.visibility: ["app"]`): turnout_ui_*
+- 11 App-only tools (`_meta.ui.visibility: ["app"]`): turnout_ui_*
 - 1 UI resource: ui://agy-turnout/panel.html (MIME: text/html;profile=mcp-app)
 """
 
@@ -24,7 +24,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from server import __version__, jobs  # noqa: E402
+from server import __version__, jobs, swarm  # noqa: E402
 from server.adapters import get_adapter_ui_schemas, get_secret_specs
 from server.config import (  # noqa: E402
     TurnoutError,
@@ -36,6 +36,7 @@ from server.config import (  # noqa: E402
     list_backend_models,
     list_secret_slots,
     list_summary,
+    load_config,
     logs_dir,
     plugin_root,
     redact_secrets,
@@ -118,6 +119,7 @@ TOOLS: list[dict[str, Any]] = [
                 "use_worktree": {"type": "boolean", "description": "Default: rw=true, ro=false"},
                 "session_id": {"type": ["string", "null"]},
                 "conversation_id": {"type": ["string", "null"]},
+                "swarm_id": {"type": ["string", "null"]},
                 "wait_sec": {"type": "integer", "minimum": 0, "maximum": 300, "default": 10},
                 "task_type": {"type": "string", "enum": ["edit", "explore", "review", "test"]},
                 "files": {"type": "array", "items": {"type": "string"}},
@@ -145,7 +147,7 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": MONITOR_TOOL_META,
     },
-    # --- 10 App-only zero-token tools (hidden from LLM by host) ---
+    # --- 11 App-only zero-token tools (hidden from LLM by host) ---
     {
         "name": "turnout_ui_state",
         "description": "Return modes, job list, and optional selected job metadata.",
@@ -251,6 +253,7 @@ TOOLS: list[dict[str, Any]] = [
                 "delegation_level": {"type": "string", "enum": ["conservative", "balanced", "aggressive", "max"]},
                 "view_mode": {"type": "string", "enum": ["minimal", "monitor"]},
                 "apply_policy": {"type": "string", "enum": ["review", "auto_apply"]},
+                "swarm_intensity": {"type": "string", "enum": ["off", "light", "standard", "turbo"]},
             },
             "additionalProperties": False,
         },
@@ -281,6 +284,15 @@ TOOLS: list[dict[str, Any]] = [
                 "mode_options": {"type": "object"},
                 "routing": {"type": "object"},
                 "limits": {"type": "object"},
+                "swarm": {
+                    "type": "object",
+                    "properties": {
+                        "intensity": {"type": "string", "enum": ["off", "light", "standard", "turbo"]},
+                        "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 8},
+                        "strict_file_lock": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
                 "secret_action": {"type": "string", "enum": ["add", "update", "activate", "delete"]},
                 "secret_id": {"type": "string"},
                 "secret_backend": {"type": "string"},
@@ -289,6 +301,21 @@ TOOLS: list[dict[str, Any]] = [
                 "secret_value": {"type": "string"},
                 "clear_secret_key": {"type": "string"},
             },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "turnout_ui_swarm_action",
+        "description": "Stop, apply, undo, or discard all jobs in a swarm.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["stop", "apply", "undo", "discard"]},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["swarm_id", "action"],
             "additionalProperties": False,
         },
         "_meta": APP_ONLY_META,
@@ -315,8 +342,13 @@ def _compact_list_text(summary: dict[str, Any]) -> str:
     level = summary.get("delegation_level", "balanced")
     default_backend = summary.get("default_backend", "auto")
     apply_policy = summary.get("apply_policy", "review")
+    swarm_cfg = summary.get("swarm") if isinstance(summary.get("swarm"), dict) else {}
+    intensity = str(swarm_cfg.get("intensity") or "off")
+    swarm_token = ""
+    if intensity != "off":
+        swarm_token = f" swarm={intensity}(max={swarm_cfg.get('max_concurrency', 4)})"
     lines = [
-        f"modes: dispatch={summary['dispatch_mode']} delegation={level} apply={apply_policy} view={summary['view_mode']} default={default_backend}",
+        f"modes: dispatch={summary['dispatch_mode']} delegation={level} apply={apply_policy} view={summary['view_mode']} default={default_backend}{swarm_token}",
         f"ready: {', '.join(ready) if ready else 'none'}",
     ]
     routing = summary.get("routing") if isinstance(summary.get("routing"), dict) else {}
@@ -350,6 +382,8 @@ def _compact_job_text(result: dict[str, Any]) -> str:
     )
     if result.get("auto_applied"):
         line1 += " auto_applied=true"
+    if result.get("swarm_id"):
+        line1 += f" swarm={result['swarm_id']}"
     line2 = f"changed={len(changed)} exit={result.get('exit_code')} duration_ms={result.get('duration_ms')}"
     if result.get("session_id"):
         line2 += f" session={result['session_id']}"
@@ -736,12 +770,79 @@ def _ui_state(
             selected = get_job_status(preferred["job_id"], tail_chars=12000, include_details=True)
     elif jobs:
         selected = get_job_status(jobs[0]["job_id"], tail_chars=12000, include_details=True)
+
+    cfg, _, _ = load_config()
+    cfg_swarm = (
+        cfg.get("swarm")
+        if isinstance(cfg.get("swarm"), dict)
+        else {"intensity": "off", "max_concurrency": 4, "strict_file_lock": True}
+    )
+    job_by_id: dict[str, dict[str, Any]] = {
+        str(j.get("job_id")): j for j in jobs if j.get("job_id")
+    }
+    repo_key = normalize_path_key(active_repo_root) if active_repo_root else ""
+    swarm_summaries: list[dict[str, Any]] = []
+    for record in swarm.list_swarms(limit=50):
+        if not isinstance(record, dict):
+            continue
+        sid = str(record.get("swarm_id") or "")
+        if not sid:
+            continue
+        member_ids: list[str] = []
+        seen_member_ids: set[str] = set()
+        for raw_id in record.get("job_ids") or []:
+            if isinstance(raw_id, str) and raw_id and raw_id not in seen_member_ids:
+                seen_member_ids.add(raw_id)
+                member_ids.append(raw_id)
+        for jid, job in job_by_id.items():
+            if str(job.get("swarm_id") or "") == sid and jid not in seen_member_ids:
+                seen_member_ids.add(jid)
+                member_ids.append(jid)
+        rec_conv = record.get("conversation_id")
+        rec_repo = record.get("repo_root")
+        if effective_cid:
+            scope_match = (
+                isinstance(rec_conv, str) and rec_conv.strip() == effective_cid
+            ) or any(
+                str(job_by_id[jid].get("conversation_id") or "").strip() == effective_cid
+                for jid in member_ids
+                if jid in job_by_id
+            )
+        elif repo_key:
+            scope_match = (
+                isinstance(rec_repo, str) and normalize_path_key(rec_repo) == repo_key
+            ) or any(
+                normalize_path_key(
+                    str(job_by_id[jid].get("repo_root") or job_by_id[jid].get("cwd") or "")
+                )
+                == repo_key
+                for jid in member_ids
+                if jid in job_by_id
+            )
+        else:
+            scope_match = True
+        if not scope_match:
+            continue
+        member_jobs: list[dict[str, Any]] = []
+        for jid in member_ids:
+            job = job_by_id.get(jid)
+            if job is None:
+                try:
+                    job = jobs.load_job(jid)
+                except TurnoutError:
+                    continue
+            if isinstance(job, dict):
+                member_jobs.append(job)
+        swarm_summaries.append(swarm.compute_swarm_summary(record, member_jobs))
+
     return {
         "server_now": time.time(),
         "dispatch_mode": summary["dispatch_mode"],
         "delegation_level": summary.get("delegation_level", "balanced"),
         "view_mode": summary["view_mode"],
         "apply_policy": summary.get("apply_policy", "review"),
+        "swarm": cfg_swarm,
+        "swarms": swarm_summaries,
         "routing": summary.get(
             "routing",
             {
@@ -836,6 +937,7 @@ def handle_tool_call(
                 files=files,
                 context=params.get("context"),
                 verify=params.get("verify"),
+                swarm_id=params.get("swarm_id"),
             )
             return _ok_result(_compact_job_text(res), res)
 
@@ -942,6 +1044,7 @@ def handle_tool_call(
                 view_mode=params.get("view_mode"),
                 delegation_level=params.get("delegation_level"),
                 apply_policy=params.get("apply_policy"),
+                swarm_intensity=params.get("swarm_intensity"),
             )
             return _ok_result("ok", res)
 
@@ -984,6 +1087,7 @@ def handle_tool_call(
                     mode_options=params.get("mode_options"),
                     routing=params.get("routing"),
                     limits=params.get("limits"),
+                    swarm=params.get("swarm"),
                 )
                 if secret_action == "add":
                     secret_result = add_secret_slot(
@@ -1021,6 +1125,28 @@ def handle_tool_call(
                 res["secrets"] = secret_status()
                 res["secret_slots"] = list_secret_slots()
             return _ok_result("saved", res)
+
+        if name == "turnout_ui_swarm_action":
+            swarm_id = _require_non_empty_str(params, "swarm_id")
+            action = params.get("action")
+            if action not in ("stop", "apply", "undo", "discard"):
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm action：{action!r}")
+            force = _parse_bool(params.get("force"), "force", default=False, allow_strings=True)
+            if action == "stop":
+                res = swarm.stop_swarm(swarm_id)
+            elif action == "apply":
+                res = swarm.apply_swarm(swarm_id, force=force)
+            elif action == "undo":
+                res = swarm.undo_swarm(swarm_id, force=force)
+            else:
+                res = swarm.discard_swarm(swarm_id)
+            summary = res.get("summary") if isinstance(res, dict) else None
+            text = f"swarm={swarm_id} action={action}"
+            if isinstance(res, dict) and res.get("status"):
+                text += f" status={res['status']}"
+            if isinstance(summary, dict):
+                text += f" total={summary.get('total_jobs', 0)}"
+            return _ok_result(text, res)
 
         raise TurnoutError("INVALID_ARGUMENT", f"未知工具：{name}")
     except TurnoutError as exc:

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from server import swarm
 from server.adapters import (
     StreamSignal,
     build_command,
@@ -74,6 +75,7 @@ _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _MONITOR_THREADS: dict[str, threading.Thread] = {}
 _STOP_REQUESTED: set[str] = set()
 _LOCK = threading.Lock()
+_QUEUE_LOCK = threading.RLock()
 _JOB_IO_LOCK = threading.Lock()
 _CAN_REATTACH: bool = False
 
@@ -191,7 +193,7 @@ def list_active_job_ids(
     conversation_id: str | None = None,
     data_dir: Path | None = None,
 ) -> list[str]:
-    """Return IDs of currently running jobs sorted by created_at ascending."""
+    """Return IDs of currently running/queued jobs sorted by created_at ascending."""
     filter_raw = conversation_id
     if filter_raw is None:
         env_conv = os.environ.get("AGY_CONVERSATION_ID")
@@ -207,7 +209,7 @@ def list_active_job_ids(
             job = read_json_with_retry(p)
         except (OSError, json.JSONDecodeError, ValueError):
             continue
-        if not isinstance(job, dict) or job.get("status") != "running":
+        if not isinstance(job, dict) or job.get("status") not in ("running", "queued"):
             continue
         if filter_conv is not None and job.get("conversation_id") != filter_conv:
             continue
@@ -221,7 +223,11 @@ def list_active_job_ids(
     return [jid for _, jid in active]
 
 
-def _find_latest_job_by_session(session_id: str, data_dir: Path) -> dict[str, Any] | None:
+def _find_latest_job_by_session(
+    session_id: str,
+    data_dir: Path,
+    exclude_job_id: str | None = None,
+) -> dict[str, Any] | None:
     jdir = jobs_dir(data_dir)
     if not jdir.exists():
         return None
@@ -234,6 +240,8 @@ def _find_latest_job_by_session(session_id: str, data_dir: Path) -> dict[str, An
             except (OSError, json.JSONDecodeError, ValueError):
                 continue
             if not isinstance(data, dict) or data.get("session_id") != session_id:
+                continue
+            if exclude_job_id and str(data.get("job_id") or "") == exclude_job_id:
                 continue
             try:
                 created = float(data.get("created_at") or 0.0)
@@ -374,12 +382,20 @@ def list_jobs(
             summary = job.get("summary")
             if isinstance(summary, str) and len(summary) > 4000:
                 job["summary"] = _truncate_summary(summary, 4000)
-            if job.get("status") == "running":
+            if job.get("status") in ("running", "queued"):
                 job["summary"] = ""
             has_full_prompt = bool(job.get("prompt") or job.get("assembled_prompt"))
             job["has_full_prompt"] = has_full_prompt
-            for heavy_field in ("prompt", "assembled_prompt", "prompt_files", "prompt_context", "prompt_verify"):
+            for heavy_field in (
+                "prompt",
+                "assembled_prompt",
+                "prompt_files",
+                "prompt_context",
+                "prompt_verify",
+                "launch_spec",
+            ):
                 job.pop(heavy_field, None)
+            job["swarm_id"] = job.get("swarm_id")
             job["current_activity"] = str(job.get("current_activity") or "")
             job["recent_activities"] = list(job.get("recent_activities") or [])
             job["usage"] = _attach_usage_tps(job.get("usage"), job.get("duration_ms"))
@@ -404,6 +420,33 @@ def list_jobs(
             items.append(job)
     items.sort(key=lambda x: float(x.get("created_at", 0.0)), reverse=True)
     return items[:limit]
+
+
+def list_swarm_jobs(swarm_id: str, data_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Return public job dicts belonging to a swarm, stripping internal launch_spec."""
+    ddir = Path(data_dir) if data_dir is not None else get_data_dir()
+    record = swarm.load_swarm(swarm_id, ddir)
+    record_ids = [
+        str(job_id)
+        for job_id in (record.get("job_ids") or [])
+        if isinstance(job_id, str) and job_id
+    ]
+    all_public = list_jobs(limit=100000, data_dir=ddir)
+    by_id = {str(job.get("job_id")): job for job in all_public if job.get("job_id")}
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for job_id in record_ids:
+        job = by_id.get(job_id)
+        if job is not None and job_id not in seen:
+            items.append(job)
+            seen.add(job_id)
+    for job in all_public:
+        job_id = str(job.get("job_id") or "")
+        if job.get("swarm_id") == swarm_id and job_id not in seen:
+            items.append(job)
+            seen.add(job_id)
+    items.sort(key=lambda item: float(item.get("created_at") or 0.0), reverse=True)
+    return items
 
 
 _LIMIT_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -796,6 +839,7 @@ def _format_job_result(
         "worktree_path": job.get("worktree_path"),
         "session_id": job.get("session_id"),
         "conversation_id": job.get("conversation_id"),
+        "swarm_id": job.get("swarm_id"),
         "repo_root": job.get("repo_root"),
         "created_at": job.get("created_at"),
         "finished_at": job.get("finished_at"),
@@ -837,65 +881,75 @@ def _format_job_result(
     return result
 
 
-def start_job(
-    cwd: str,
-    prompt: str,
-    backend: str = "auto",
-    tier: str = "cheap",
-    mode: str = "ro",
-    use_worktree: bool | None = None,
-    session_id: str | None = None,
-    timeout_sec: int | None = None,
-    idle_timeout_sec: int | None = None,
-    wait_sec: int = 10,
-    data_dir: Path | None = None,
-    conversation_id: str | None = None,
-    task_type: str | None = None,
-    files: list[str] | None = None,
-    context: str | None = None,
-    verify: str | None = None,
-) -> dict[str, Any]:
-    ddir = data_dir or get_data_dir()
-    cfg, _, _ = load_config(ddir)
-    depth = get_recursion_depth()
-    limits = cfg.get("limits", {}) if isinstance(cfg.get("limits"), dict) else {}
-    max_depth = max(0, int(limits.get("max_recursion_depth", DEFAULT_MAX_RECURSION_DEPTH)))
-    if depth >= max_depth:
-        raise TurnoutError(
-            "RECURSION_LIMIT",
-            f"检测到嵌套委派深度 {depth} 已达到上限 {max_depth}，已拦截以防无限递归。",
-        )
-    target_cwd = validate_cwd(cwd)
+def _load_raw_jobs(data_dir: Path) -> list[dict[str, Any]]:
+    jdir = jobs_dir(data_dir)
+    if not jdir.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    with _JOB_IO_LOCK:
+        for p in jdir.glob("job_*.json"):
+            try:
+                job = read_json_with_retry(p)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(job, dict):
+                items.append(job)
+    return items
 
-    if timeout_sec is None:
-        timeout_sec = int(limits.get("default_timeout_sec", 300))
-    if int(timeout_sec) <= 0:
-        timeout_sec = 0
-    else:
-        timeout_sec = max(1, min(int(timeout_sec), 3600))
-    if idle_timeout_sec is None:
-        idle_timeout_sec = int(limits.get("idle_timeout_sec", 90))
-    if int(idle_timeout_sec) <= 0:
-        idle_timeout_sec = 0
-    else:
-        idle_timeout_sec = max(1, min(int(idle_timeout_sec), 600))
-    max_steps = max(0, int(limits.get("max_steps", 0)))
-    wait_sec = max(0, min(int(wait_sec), 300))
+
+def _effective_worktree_base(limits: dict[str, Any]) -> str:
     worktree_base = str(limits.get("worktree_base", DEFAULT_WORKTREE_BASE))
     if worktree_base not in VALID_WORKTREE_BASES:
         worktree_base = DEFAULT_WORKTREE_BASE
-    max_summary = int(limits.get("max_summary_chars", 4000))
-    effective_use_worktree = (mode == "rw") if use_worktree is None else bool(use_worktree)
+    return worktree_base
 
+
+def _backfill_swarm_jobs(
+    resolved_swarm_id: str,
+    backfill_job_ids: list[str],
+    cfg: dict[str, Any],
+    existing_jobs: list[dict[str, Any]],
+    data_dir: Path,
+) -> None:
+    """Atomically assign swarm_id to existing active jobs and register them in the swarm."""
+    for jid in backfill_job_ids:
+        if not isinstance(jid, str) or not jid:
+            continue
+        latest: dict[str, Any] | None = None
+        with interprocess_file_lock(_job_lock_path(jid, data_dir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{jid}")
+            try:
+                latest = load_job(jid, data_dir)
+            except TurnoutError as exc:
+                if exc.code == "JOB_NOT_FOUND":
+                    continue
+                raise
+            latest["swarm_id"] = resolved_swarm_id
+            save_job(latest, data_dir)
+        for item in existing_jobs:
+            if isinstance(item, dict) and str(item.get("job_id") or "") == jid:
+                item["swarm_id"] = resolved_swarm_id
+        swarm.register_job_in_swarm(resolved_swarm_id, latest, cfg, data_dir=data_dir)
+
+
+def _resolve_session_reuse(
+    session_id: str | None,
+    *,
+    target_cwd: Path,
+    mode: str,
+    effective_use_worktree: bool,
+    worktree_base: str,
+    effective_backend: str,
+    initial_warning: str | None,
+    ddir: Path,
+    exclude_job_id: str | None = None,
+    allow_ro_reuse: bool = True,
+) -> dict[str, Any]:
     prior: dict[str, Any] | None = None
     if isinstance(session_id, str) and session_id.strip():
         session_id = session_id.strip()
-        prior = _find_latest_job_by_session(session_id, ddir)
-    conv_id = _sanitize_conversation_id(conversation_id)
-    if conv_id is None and prior and prior.get("conversation_id"):
-        conv_id = _sanitize_conversation_id(prior.get("conversation_id"))
-    effective_backend = backend
-    initial_warning: str | None = None
+        prior = _find_latest_job_by_session(session_id, ddir, exclude_job_id=exclude_job_id)
     reuse_prior_job_id: str | None = None
     reuse_wt_path: Path | None = None
     reuse_base_commit: str | None = None
@@ -986,7 +1040,7 @@ def start_job(
                     target_repo_root is not None
                     and _same_path_any(prior.get("repo_root"), target_repo_root)
                 )
-            if prior_wt_reusable and repo_matches and use_worktree is not False:
+            if prior_wt_reusable and repo_matches and allow_ro_reuse:
                 if (
                     prior.get("status") == "running"
                     or _find_running_job_using_worktree(prior_wt, ddir) is not None
@@ -1005,8 +1059,71 @@ def start_job(
                     "INVALID_STATE",
                     "无法将无 Worktree 的会话续接到新 Worktree；请保持同目录或新开会话。",
                 )
+    return {
+        "session_id": session_id,
+        "prior": prior,
+        "effective_backend": effective_backend,
+        "initial_warning": initial_warning,
+        "reuse_prior_job_id": reuse_prior_job_id,
+        "reuse_wt_path": reuse_wt_path,
+        "reuse_base_commit": reuse_base_commit,
+        "reuse_repo_root": reuse_repo_root,
+        "reuse_run_cwd": reuse_run_cwd,
+    }
 
-    job_id = new_job_id()
+
+def _launch_job_process(
+    job_id: str,
+    spec: dict[str, Any],
+    cfg: dict[str, Any],
+    ddir: Path,
+    *,
+    reuse_info: dict[str, Any] | None = None,
+    base_job: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], threading.Thread]:
+    """Shared worktree/command/Popen/monitor launch path for fresh and queued jobs."""
+    ddir = Path(ddir)
+    target_cwd = validate_cwd(str(spec.get("cwd") or ""))
+    prompt = spec.get("prompt")
+    tier = str(spec.get("tier") or "cheap")
+    mode = str(spec.get("mode") or "ro")
+    raw_use_worktree = spec.get("use_worktree")
+    effective_use_worktree = (mode == "rw") if raw_use_worktree is None else bool(raw_use_worktree)
+    allow_ro_reuse = raw_use_worktree is not False
+    timeout_sec = int(spec.get("timeout_sec") or 0)
+    idle_timeout_sec = int(spec.get("idle_timeout_sec") or 0)
+    raw_context = spec.get("context")
+    verify = spec.get("verify")
+    task_type = spec.get("task_type")
+    files = spec.get("files")
+    session_id = spec.get("session_id")
+    conv_id = _sanitize_conversation_id(spec.get("conversation_id"))
+    effective_backend = str(spec.get("backend") or "auto")
+    resolved_swarm_id = spec.get("swarm_id")
+    limits = cfg.get("limits", {}) if isinstance(cfg.get("limits"), dict) else {}
+    worktree_base = _effective_worktree_base(limits)
+    if reuse_info is None:
+        reuse_info = _resolve_session_reuse(
+            session_id if isinstance(session_id, str) else None,
+            target_cwd=target_cwd,
+            mode=mode,
+            effective_use_worktree=effective_use_worktree,
+            worktree_base=worktree_base,
+            effective_backend=effective_backend,
+            initial_warning=None,
+            ddir=ddir,
+            exclude_job_id=job_id,
+            allow_ro_reuse=allow_ro_reuse,
+        )
+    session_id = reuse_info.get("session_id")
+    effective_backend = str(reuse_info.get("effective_backend") or effective_backend)
+    initial_warning = reuse_info.get("initial_warning")
+    reuse_prior_job_id = reuse_info.get("reuse_prior_job_id")
+    reuse_wt_path = reuse_info.get("reuse_wt_path")
+    reuse_base_commit = reuse_info.get("reuse_base_commit")
+    reuse_repo_root = reuse_info.get("reuse_repo_root")
+    reuse_run_cwd = reuse_info.get("reuse_run_cwd")
+
     resolved_model: str | None = None
     route_warning: str | None = None
     if select_backend is _ORIG_SELECT_BACKEND:
@@ -1017,16 +1134,26 @@ def start_job(
         bname, bcfg = select_backend(cfg, requested=effective_backend, tier=tier, mode=mode)
     if route_warning:
         initial_warning = f"{initial_warning}；{route_warning}" if initial_warning else route_warning
+
     use_preamble = bool(limits.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE))
     raw_prompt = prompt if isinstance(prompt, str) else ""
     norm_files = [str(f).strip() for f in (files or []) if isinstance(f, str) and str(f).strip()]
-    norm_context = context.strip() if isinstance(context, str) else ""
+    raw_context_str = raw_context if isinstance(raw_context, str) else ""
+    effective_context = raw_context_str
+    if resolved_swarm_id:
+        if raw_context_str.strip():
+            swarm.save_shared_context(str(resolved_swarm_id), raw_context_str, data_dir=ddir)
+        else:
+            shared_ctx = swarm.load_shared_context(str(resolved_swarm_id), data_dir=ddir)
+            if isinstance(shared_ctx, str) and shared_ctx.strip():
+                effective_context = shared_ctx
+    norm_context = effective_context.strip() if isinstance(effective_context, str) else ""
     norm_verify = verify.strip() if isinstance(verify, str) else ""
     effective_prompt = assemble_worker_prompt(
         prompt,
         task_type=task_type,
         files=files,
-        context=context,
+        context=effective_context if effective_context else None,
         verify=verify,
         use_preamble=use_preamble,
         is_resumed=bool(session_id),
@@ -1060,7 +1187,13 @@ def start_job(
     wt_warnings: list[str] = []
     run_cwd = target_cwd
     ro_pre_dirty: list[str] | None = None
-    started = time.time()
+    launch_started = time.time()
+    created_at = launch_started
+    if base_job is not None:
+        try:
+            created_at = float(base_job.get("created_at") or launch_started)
+        except (TypeError, ValueError):
+            created_at = launch_started
     lpath = _log_path(job_id, ddir)
     job: dict[str, Any] = {}
     persisted_job = False
@@ -1135,7 +1268,7 @@ def start_job(
             "mode": mode,
             "task_type": task_type,
             "worktree_base": worktree_base,
-            "prompt_preview": _make_prompt_preview(prompt),
+            "prompt_preview": _make_prompt_preview(raw_prompt),
             "prompt": raw_prompt[:65536],
             "assembled_prompt": effective_prompt[:65536],
             "prompt_files": list(norm_files),
@@ -1153,11 +1286,11 @@ def start_job(
             "timeout_sec": timeout_sec,
             "idle_timeout_sec": idle_timeout_sec,
             "steps_count": 0,
-            "last_activity_at": started,
+            "last_activity_at": launch_started,
             "timeout_reason": None,
             "termination_reason": None,
             "has_recoverable_changes": False,
-            "created_at": started,
+            "created_at": created_at,
             "finished_at": None,
             "duration_ms": None,
             "exit_code": None,
@@ -1169,6 +1302,8 @@ def start_job(
             "auto_applied": False,
             "error": None,
             "pid": None,
+            "monitor_pid": None,
+            "swarm_id": resolved_swarm_id,
         }
         if reuse_prior_job_id is not None:
             job["reused_worktree_from"] = reuse_prior_job_id
@@ -1252,9 +1387,351 @@ def start_job(
         stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
         stdin_thread.start()
 
+    return job, monitor_thread
+
+
+def _mark_queued_job_failed(job_id: str, data_dir: Path, error: dict[str, Any]) -> None:
+    try:
+        with interprocess_file_lock(_job_lock_path(job_id, data_dir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                return
+            latest = load_job(job_id, data_dir)
+            if latest.get("status") != "queued":
+                return
+            latest["status"] = "failed"
+            latest["error"] = error
+            latest["launch_spec"] = None
+            finished = time.time()
+            latest["finished_at"] = finished
+            try:
+                created = float(latest.get("created_at") or finished)
+            except (TypeError, ValueError):
+                created = finished
+            latest["duration_ms"] = max(0, int((finished - created) * 1000))
+            latest["pid"] = None
+            latest["monitor_pid"] = None
+            save_job(latest, data_dir)
+    except (OSError, TurnoutError):
+        pass
+
+
+def _launch_queued_job(job_id: str, data_dir: Path) -> bool:
+    """Launch a single queued job, re-checking rw file conflicts first."""
+    ddir = Path(data_dir)
+    with _QUEUE_LOCK:
+        try:
+            job = load_job(job_id, ddir)
+        except TurnoutError:
+            return False
+        if job.get("status") != "queued":
+            return False
+        spec = job.get("launch_spec")
+        if not isinstance(spec, dict):
+            _mark_queued_job_failed(
+                job_id,
+                ddir,
+                {"code": "INVALID_STATE", "message": "排队任务缺少 launch_spec，无法启动。"},
+            )
+            return False
+        try:
+            cfg, _, _ = load_config(ddir)
+        except Exception:
+            cfg = {}
+        if str(spec.get("mode") or "ro") == "rw":
+            other_jobs = [
+                item
+                for item in _load_raw_jobs(ddir)
+                if str(item.get("job_id") or "") != job_id
+            ]
+            repo_root = str(job.get("repo_root") or spec.get("cwd") or "")
+            try:
+                swarm.check_write_file_conflicts(
+                    spec.get("files"),
+                    repo_root,
+                    spec.get("swarm_id"),
+                    other_jobs,
+                    cfg,
+                )
+            except TurnoutError as err:
+                _mark_queued_job_failed(job_id, ddir, err.to_dict())
+                return False
+        try:
+            launched_job, _monitor_thread = _launch_job_process(
+                job_id,
+                spec,
+                cfg,
+                ddir,
+                reuse_info=None,
+                base_job=job,
+            )
+        except Exception as exc:
+            if isinstance(exc, TurnoutError):
+                error = exc.to_dict()
+            else:
+                error = {"code": "ADAPTER_ERROR", "message": f"启动外部 CLI 失败：{exc}"}
+            _mark_queued_job_failed(job_id, ddir, error)
+            return False
+        resolved_swarm_id = spec.get("swarm_id")
+        if resolved_swarm_id:
+            try:
+                swarm.register_job_in_swarm(
+                    str(resolved_swarm_id), launched_job, cfg, data_dir=ddir
+                )
+            except TurnoutError:
+                pass
+        return True
+
+
+def dispatch_next_queued_jobs(data_dir: Path | None = None) -> list[str]:
+    """Launch oldest queued jobs while swarm concurrency slots are available."""
+    ddir = Path(data_dir) if data_dir is not None else get_data_dir()
+    with _QUEUE_LOCK:
+        try:
+            cfg, _, _ = load_config(ddir)
+        except Exception:
+            cfg = {}
+        max_conc = swarm.effective_max_concurrency(cfg)
+        raw_jobs = _load_raw_jobs(ddir)
+        running_count = sum(1 for job in raw_jobs if job.get("status") == "running")
+        if max_conc > 0:
+            slots: int | None = max_conc - running_count
+            if slots <= 0:
+                return []
+        else:
+            slots = None
+        queued = [
+            job
+            for job in raw_jobs
+            if job.get("status") == "queued" and job.get("job_id")
+        ]
+
+        def _created_key(item: dict[str, Any]) -> tuple[float, str]:
+            try:
+                created = float(item.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                created = 0.0
+            return created, str(item.get("job_id") or "")
+
+        queued.sort(key=_created_key)
+        launched: list[str] = []
+        for job in queued:
+            if slots is not None and slots <= 0:
+                break
+            jid = str(job["job_id"])
+            if _launch_queued_job(jid, ddir):
+                launched.append(jid)
+                if slots is not None:
+                    slots -= 1
+        return launched
+
+
+def start_job(
+    cwd: str,
+    prompt: str,
+    backend: str = "auto",
+    tier: str = "cheap",
+    mode: str = "ro",
+    use_worktree: bool | None = None,
+    session_id: str | None = None,
+    timeout_sec: int | None = None,
+    idle_timeout_sec: int | None = None,
+    wait_sec: int = 10,
+    data_dir: Path | None = None,
+    conversation_id: str | None = None,
+    task_type: str | None = None,
+    files: list[str] | None = None,
+    context: str | None = None,
+    verify: str | None = None,
+    swarm_id: str | None = None,
+) -> dict[str, Any]:
+    ddir = data_dir or get_data_dir()
+    cfg, _, _ = load_config(ddir)
+    depth = get_recursion_depth()
+    limits = cfg.get("limits", {}) if isinstance(cfg.get("limits"), dict) else {}
+    max_depth = max(0, int(limits.get("max_recursion_depth", DEFAULT_MAX_RECURSION_DEPTH)))
+    if depth >= max_depth:
+        raise TurnoutError(
+            "RECURSION_LIMIT",
+            f"检测到嵌套委派深度 {depth} 已达到上限 {max_depth}，已拦截以防无限递归。",
+        )
+    target_cwd = validate_cwd(cwd)
+
+    if timeout_sec is None:
+        timeout_sec = int(limits.get("default_timeout_sec", 300))
+    if int(timeout_sec) <= 0:
+        timeout_sec = 0
+    else:
+        timeout_sec = max(1, min(int(timeout_sec), 3600))
+    if idle_timeout_sec is None:
+        idle_timeout_sec = int(limits.get("idle_timeout_sec", 90))
+    if int(idle_timeout_sec) <= 0:
+        idle_timeout_sec = 0
+    else:
+        idle_timeout_sec = max(1, min(int(idle_timeout_sec), 600))
+    wait_sec = max(0, min(int(wait_sec), 300))
+    worktree_base = _effective_worktree_base(limits)
+    max_summary = int(limits.get("max_summary_chars", 4000))
+    effective_use_worktree = (mode == "rw") if use_worktree is None else bool(use_worktree)
+
+    session_info = _resolve_session_reuse(
+        session_id,
+        target_cwd=target_cwd,
+        mode=mode,
+        effective_use_worktree=effective_use_worktree,
+        worktree_base=worktree_base,
+        effective_backend=backend,
+        initial_warning=None,
+        ddir=ddir,
+        allow_ro_reuse=(use_worktree is not False),
+    )
+    prior = session_info["prior"]
+    session_id = session_info["session_id"]
+    conv_id = _sanitize_conversation_id(conversation_id)
+    if conv_id is None and prior and prior.get("conversation_id"):
+        conv_id = _sanitize_conversation_id(prior.get("conversation_id"))
+    effective_backend = session_info["effective_backend"]
+    initial_warning = session_info["initial_warning"]
+
+    try:
+        swarm_repo_root: str | None = str(detect_repo_root(target_cwd))
+    except TurnoutError:
+        swarm_repo_root = str(target_cwd)
+    existing_jobs = _load_raw_jobs(ddir)
+    active_jobs = [
+        job for job in existing_jobs if job.get("status") in ("running", "queued")
+    ]
+    resolved_swarm_id, backfill_job_ids = swarm.resolve_or_create_swarm_id(
+        swarm_id,
+        cfg,
+        conv_id,
+        swarm_repo_root,
+        active_jobs,
+        data_dir=ddir,
+    )
+    if backfill_job_ids and resolved_swarm_id:
+        _backfill_swarm_jobs(
+            resolved_swarm_id, backfill_job_ids, cfg, existing_jobs, ddir
+        )
+    if mode == "rw":
+        swarm.check_write_file_conflicts(
+            files,
+            swarm_repo_root,
+            resolved_swarm_id,
+            existing_jobs,
+            cfg,
+        )
+
+    raw_prompt = prompt if isinstance(prompt, str) else ""
+    raw_context = context if isinstance(context, str) else ""
+    if resolved_swarm_id and raw_context.strip():
+        swarm.save_shared_context(resolved_swarm_id, raw_context, data_dir=ddir)
+    effective_context = raw_context
+    if resolved_swarm_id and not raw_context.strip():
+        shared_ctx = swarm.load_shared_context(resolved_swarm_id, data_dir=ddir)
+        if isinstance(shared_ctx, str) and shared_ctx.strip():
+            effective_context = shared_ctx
+    norm_files = [
+        str(f).strip() for f in (files or []) if isinstance(f, str) and str(f).strip()
+    ]
+    norm_context = effective_context.strip() if isinstance(effective_context, str) else ""
+    norm_verify = verify.strip() if isinstance(verify, str) else ""
+
+    job_id = new_job_id()
+    launch_spec: dict[str, Any] = {
+        "cwd": str(target_cwd),
+        "prompt": raw_prompt,
+        "backend": effective_backend,
+        "tier": tier,
+        "mode": mode,
+        "use_worktree": use_worktree,
+        "session_id": session_id,
+        "timeout_sec": timeout_sec,
+        "idle_timeout_sec": idle_timeout_sec,
+        "conversation_id": conv_id,
+        "task_type": task_type,
+        "files": list(norm_files),
+        "context": context if isinstance(context, str) else None,
+        "verify": verify,
+        "swarm_id": resolved_swarm_id,
+    }
+
+    max_conc = swarm.effective_max_concurrency(cfg)
+    running_count = sum(1 for job in existing_jobs if job.get("status") == "running")
+    if max_conc > 0 and running_count >= max_conc:
+        started = time.time()
+        lpath = _log_path(job_id, ddir)
+        queued_job: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "queued",
+            "backend": None,
+            "backend_type": None,
+            "model": None,
+            "mode": mode,
+            "task_type": task_type,
+            "worktree_base": worktree_base,
+            "prompt_preview": _make_prompt_preview(raw_prompt),
+            "prompt": raw_prompt[:65536],
+            "assembled_prompt": "",
+            "prompt_files": list(norm_files),
+            "prompt_context": norm_context[:16384],
+            "prompt_verify": norm_verify[:4096],
+            "current_activity": "",
+            "recent_activities": [],
+            "cwd": str(target_cwd),
+            "run_cwd": str(target_cwd),
+            "repo_root": swarm_repo_root,
+            "base_commit": None,
+            "worktree_path": None,
+            "session_id": session_id,
+            "conversation_id": conv_id,
+            "timeout_sec": timeout_sec,
+            "idle_timeout_sec": idle_timeout_sec,
+            "steps_count": 0,
+            "last_activity_at": started,
+            "timeout_reason": None,
+            "termination_reason": None,
+            "has_recoverable_changes": False,
+            "created_at": started,
+            "finished_at": None,
+            "duration_ms": None,
+            "exit_code": None,
+            "changed_files": [],
+            "summary": "",
+            "log_path": str(lpath),
+            "warning": initial_warning,
+            "worktree_warnings": [],
+            "auto_applied": False,
+            "error": None,
+            "pid": None,
+            "monitor_pid": None,
+            "swarm_id": resolved_swarm_id,
+            "launch_spec": launch_spec,
+        }
+        save_job(queued_job, ddir)
+        if resolved_swarm_id:
+            swarm.register_job_in_swarm(
+                resolved_swarm_id, queued_job, cfg, data_dir=ddir
+            )
+        if wait_sec > 0:
+            await_jobs([job_id], timeout_sec=wait_sec, data_dir=ddir)
+            return _format_job_result(
+                load_job(job_id, ddir), tail_chars=max_summary, data_dir=ddir
+            )
+        return _format_job_result(
+            queued_job, tail_chars=max_summary, data_dir=ddir
+        )
+
+    job, monitor_thread = _launch_job_process(
+        job_id,
+        launch_spec,
+        cfg,
+        ddir,
+        reuse_info=session_info,
+    )
+    if resolved_swarm_id:
+        swarm.register_job_in_swarm(resolved_swarm_id, job, cfg, data_dir=ddir)
     if wait_sec > 0:
         monitor_thread.join(timeout=wait_sec)
-
     return _format_job_result(load_job(job_id, ddir), tail_chars=max_summary, data_dir=ddir)
 
 
@@ -1947,6 +2424,10 @@ def _start_monitor_thread(
                 with _LOCK:
                     _MONITOR_THREADS.pop(job_id, None)
                 _close_process_handle(handle)
+                try:
+                    dispatch_next_queued_jobs(ddir)
+                except Exception:
+                    pass
 
     monitor_thread = threading.Thread(target=_monitor, daemon=True)
     with _LOCK:
@@ -2142,6 +2623,9 @@ def _try_reconcile_orphaned_job(
     data_dir: Path | None,
 ) -> dict[str, Any]:
     """Mark a stuck 'running' job as failed (ORPHANED_JOB) when its PID is dead past grace window."""
+    if job.get("status") == "queued":
+        dead_since.pop(jid, None)
+        return job
     if job.get("status") != "running":
         dead_since.pop(jid, None)
         return job
@@ -2307,6 +2791,11 @@ def await_jobs(
         elapsed = time.monotonic() - started
         if elapsed >= effective_timeout:
             break
+        if _CAN_REATTACH and any(jobs[jid].get("status") == "queued" for jid in ids):
+            try:
+                dispatch_next_queued_jobs(data_dir)
+            except Exception:
+                pass
         time.sleep(min(poll_interval_sec, max(0.01, effective_timeout - elapsed)))
     formatted = [_format_job_result(jobs[jid], tail_chars=safe_tail, data_dir=data_dir) for jid in ids]
     return {
@@ -2333,6 +2822,31 @@ def get_job_status(
 def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     job = load_job(job_id, ddir)
+    if job["status"] == "queued":
+        with interprocess_file_lock(_job_lock_path(job_id, ddir), timeout_sec=10.0) as acquired:
+            if not acquired:
+                raise TurnoutError("LOCK_TIMEOUT", f"获取任务锁超时：{job_id}")
+            latest = load_job(job_id, ddir)
+            if latest.get("status") != "queued":
+                raise TurnoutError(
+                    "INVALID_STATE", f"任务当前状态为 {latest.get('status')}，无法停止。"
+                )
+            finished = time.time()
+            try:
+                created = float(latest.get("created_at") or finished)
+            except (TypeError, ValueError):
+                created = finished
+            latest["status"] = "stopped"
+            latest["finished_at"] = finished
+            latest["duration_ms"] = max(0, int((finished - created) * 1000))
+            latest["error"] = None
+            latest["termination_reason"] = "stop_requested"
+            latest["launch_spec"] = None
+            latest["pid"] = None
+            latest["monitor_pid"] = None
+            save_job(latest, ddir)
+        dispatch_next_queued_jobs(ddir)
+        return _format_job_result(load_job(job_id, ddir), data_dir=ddir)
     if job["status"] != "running":
         raise TurnoutError("INVALID_STATE", f"任务当前状态为 {job['status']}，无法停止。")
     with _LOCK:
@@ -2344,6 +2858,7 @@ def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
         terminate_process_tree(proc)
         if mon is not None:
             mon.join(timeout=5.0)
+        dispatch_next_queued_jobs(ddir)
         return get_job_status(job_id, data_dir=ddir)
 
     child_pid = job.get("pid")
@@ -2416,6 +2931,7 @@ def stop_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
                         latest["termination_reason"] = "stop_requested"
                         _backfill_job_from_log_and_worktree(latest, parse_usage=True, refresh_changes=True)
                         save_job(latest, ddir)
+    dispatch_next_queued_jobs(ddir)
     return get_job_status(job_id, data_dir=ddir)
 
 
@@ -2585,8 +3101,11 @@ def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
                     Path(wt_now),
                     data_dir=ddir,
                 )
+            was_queued = cur.get("status") == "queued"
             cur["status"] = "discarded"
             cur["worktree_path"] = None
+            if was_queued:
+                cur["launch_spec"] = None
             save_job(cur, ddir)
             return {"job_id": job_id, "status": "discarded"}
 
@@ -2595,8 +3114,11 @@ def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
             repo_lock_path(ddir, lock_repo),
             timeout_sec=30.0,
         ):
-            return _do_discard()
-    return _do_discard()
+            result = _do_discard()
+    else:
+        result = _do_discard()
+    dispatch_next_queued_jobs(ddir)
+    return result
 
 
 def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:

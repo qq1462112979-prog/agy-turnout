@@ -138,6 +138,13 @@ def _compute_state_fp(cfg: dict[str, Any], ready_backends: list[str]) -> str:
     apply_policy = str(cfg.get("apply_policy") or "review")
     default_backend = str(cfg.get("default_backend") or "auto")
     routing = normalize_routing(cfg.get("routing"))
+    raw_swarm = cfg.get("swarm")
+    swarm_cfg = raw_swarm if isinstance(raw_swarm, dict) else {}
+    swarm = {
+        "intensity": str(swarm_cfg.get("intensity") or "off"),
+        "max_concurrency": swarm_cfg.get("max_concurrency", 4),
+        "strict_file_lock": swarm_cfg.get("strict_file_lock", True),
+    }
     return json.dumps(
         {
             "dispatch_mode": dispatch_mode,
@@ -145,6 +152,7 @@ def _compute_state_fp(cfg: dict[str, Any], ready_backends: list[str]) -> str:
             "apply_policy": apply_policy,
             "default_backend": default_backend,
             "routing": routing,
+            "swarm": swarm,
             "ready": ready_backends,
         },
         ensure_ascii=False,
@@ -186,6 +194,34 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
             "Prefer structured task_type/files on turnout_run; for parallel batches pass wait_sec=0 "
             "then run_command 'turnoutctl await <ids>' (WaitMsBeforeAsync=500) to wake automatically."
         )
+        raw_swarm = cfg.get("swarm")
+        swarm_cfg = raw_swarm if isinstance(raw_swarm, dict) else {}
+        swarm_intensity = str(swarm_cfg.get("intensity") or "off").strip().lower()
+        if swarm_intensity != "off":
+            max_c = _as_int(swarm_cfg.get("max_concurrency"))
+            if max_c is None:
+                max_c = 4
+            if swarm_intensity == "light":
+                directive = (
+                    f"Swarm=light(max={max_c}): parallelize independent ro tasks with shared swarm_id; "
+                    "keep rw serial or strictly disjoint files."
+                )
+            elif swarm_intensity == "standard":
+                directive = (
+                    f"Swarm=standard(max={max_c}): split multi-module work into disjoint-file waves sharing "
+                    "swarm_id; prefer Wave1 ro(use_worktree=true)->Wave2 rw(same session_id); declare files on rw; "
+                    "await via turnoutctl await --swarm <id> --brief."
+                )
+            elif swarm_intensity == "turbo":
+                directive = (
+                    f"Swarm=turbo(max={max_c}): aggressively parallelize disjoint ro/rw/test waves sharing "
+                    "swarm_id; always declare files on rw to prevent conflicts; "
+                    "await via turnoutctl await --swarm <id> --brief."
+                )
+            else:
+                directive = ""
+            if directive:
+                system_msg = f"{system_msg} {directive}"
     return fp, system_msg
 
 

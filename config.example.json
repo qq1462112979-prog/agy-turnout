@@ -20,6 +20,11 @@
     }
   },
   "priority": [],
+  "swarm": {
+    "intensity": "off",
+    "max_concurrency": 4,
+    "strict_file_lock": true
+  },
   "limits": {
     "max_summary_chars": 4000,
     "idle_timeout_sec": 300,

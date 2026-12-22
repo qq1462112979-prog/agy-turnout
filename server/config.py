@@ -22,6 +22,10 @@ VALID_APPLY_POLICIES = ("review", "auto_apply")
 VALID_ROUTING_SLOTS = ("cheap", "strong", "ro")
 VALID_WORKTREE_BASES = ("workspace", "head")
 DEFAULT_WORKTREE_BASE = "workspace"
+VALID_SWARM_INTENSITIES = ("off", "light", "standard", "turbo")
+SWARM_INTENSITY_DEFAULTS = {"off": 1, "light": 2, "standard": 4, "turbo": 6}
+SWARM_MAX_CONCURRENCY_MIN = 1
+SWARM_MAX_CONCURRENCY_MAX = 8
 VALID_TASK_TYPES = ("edit", "explore", "review", "test")
 MANUAL_DISPATCH_POLICY = "Manual mode: do NOT auto-delegate; keep tasks in main session or native subagents unless the user explicitly asks to use Turnout."
 TASK_TYPE_OUTPUT_PROTOCOLS: dict[str, str] = {
@@ -72,6 +76,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_backend": "auto",
     "routing": copy.deepcopy(DEFAULT_ROUTING),
     "priority": [],
+    "swarm": {
+        "intensity": "off",
+        "max_concurrency": 4,
+        "strict_file_lock": True,
+    },
     "limits": {
         "max_summary_chars": 4000,
         "idle_timeout_sec": DEFAULT_IDLE_TIMEOUT_SEC,
@@ -299,6 +308,58 @@ def normalize_routing(raw: Any) -> dict[str, dict[str, str]]:
     }
 
 
+def normalize_swarm_config(raw: Any) -> dict[str, Any]:
+    """Normalize swarm config, falling back to defaults for missing/invalid fields."""
+    source = raw if isinstance(raw, dict) else {}
+    default_swarm = DEFAULT_CONFIG["swarm"]
+    intensity = source.get("intensity")
+    if not isinstance(intensity, str) or intensity not in VALID_SWARM_INTENSITIES:
+        intensity = default_swarm["intensity"]
+    max_concurrency = _coerce_int(source.get("max_concurrency"))
+    if max_concurrency is None or not (
+        SWARM_MAX_CONCURRENCY_MIN <= max_concurrency <= SWARM_MAX_CONCURRENCY_MAX
+    ):
+        max_concurrency = default_swarm["max_concurrency"]
+    strict_file_lock = source.get("strict_file_lock")
+    if not isinstance(strict_file_lock, bool):
+        strict_file_lock = default_swarm["strict_file_lock"]
+    return {
+        "intensity": intensity,
+        "max_concurrency": max_concurrency,
+        "strict_file_lock": strict_file_lock,
+    }
+
+
+def validate_swarm_config(raw: Any, strict: bool = True) -> dict[str, Any]:
+    """Validate swarm config strictly (raise TurnoutError) or normalize gracefully."""
+    if not strict:
+        return normalize_swarm_config(raw)
+    if not isinstance(raw, dict):
+        raise TurnoutError("INVALID_ARGUMENT", "swarm 必须为对象。")
+    result = normalize_swarm_config(None)
+    if "intensity" in raw:
+        intensity = raw["intensity"]
+        if not isinstance(intensity, str) or intensity not in VALID_SWARM_INTENSITIES:
+            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm intensity：{intensity!r}")
+        result["intensity"] = intensity
+    if "max_concurrency" in raw:
+        max_concurrency = raw["max_concurrency"]
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int):
+            raise TurnoutError("INVALID_ARGUMENT", "swarm.max_concurrency 必须为整数。")
+        if not (SWARM_MAX_CONCURRENCY_MIN <= max_concurrency <= SWARM_MAX_CONCURRENCY_MAX):
+            raise TurnoutError(
+                "INVALID_ARGUMENT",
+                f"swarm.max_concurrency 必须为 {SWARM_MAX_CONCURRENCY_MIN}..{SWARM_MAX_CONCURRENCY_MAX}。",
+            )
+        result["max_concurrency"] = max_concurrency
+    if "strict_file_lock" in raw:
+        strict_file_lock = raw["strict_file_lock"]
+        if not isinstance(strict_file_lock, bool):
+            raise TurnoutError("INVALID_ARGUMENT", "swarm.strict_file_lock 必须为布尔值。")
+        result["strict_file_lock"] = strict_file_lock
+    return result
+
+
 def _resolve_priority(raw_priority: Any, backends: dict[str, Any]) -> list[str]:
     """Resolve backend priority: keep explicit user lists, else derive dynamically."""
     if isinstance(raw_priority, (list, tuple)):
@@ -403,6 +464,7 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
         cfg["view_mode"] = DEFAULT_CONFIG["view_mode"]
     if cfg.get("apply_policy") not in VALID_APPLY_POLICIES:
         cfg["apply_policy"] = DEFAULT_CONFIG["apply_policy"]
+    cfg["swarm"] = normalize_swarm_config(raw.get("swarm"))
     return cfg, True, path
 
 
@@ -418,6 +480,7 @@ def set_modes(
     delegation_level: str | None = None,
     apply_policy: str | None = None,
     data_dir: Path | None = None,
+    swarm_intensity: str | None = None,
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     with require_file_lock(ddir / "locks" / "config.lock", timeout_sec=10.0, resource_label="config.json"):
@@ -438,12 +501,21 @@ def set_modes(
             if apply_policy not in VALID_APPLY_POLICIES:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 apply_policy：{apply_policy}")
             cfg["apply_policy"] = apply_policy
+        if swarm_intensity is not None:
+            if not isinstance(swarm_intensity, str) or swarm_intensity not in VALID_SWARM_INTENSITIES:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm_intensity：{swarm_intensity}")
+            cur_swarm = normalize_swarm_config(cfg.get("swarm"))
+            cur_swarm["intensity"] = swarm_intensity
+            if swarm_intensity != "off":
+                cur_swarm["max_concurrency"] = SWARM_INTENSITY_DEFAULTS[swarm_intensity]
+            cfg["swarm"] = cur_swarm
         save_config(cfg, ddir)
         return {
             "dispatch_mode": cfg["dispatch_mode"],
             "delegation_level": cfg["delegation_level"],
             "view_mode": cfg["view_mode"],
             "apply_policy": cfg.get("apply_policy", "review"),
+            "swarm": cfg["swarm"],
             "config_path": str(path),
             "rules_sync": "skipped_pending_poc",
         }
@@ -527,6 +599,7 @@ def save_backend_settings(
     data_dir: Path | None = None,
     default_model: str | None = None,
     limits: dict[str, Any] | None = None,
+    swarm: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update non-secret backend settings in config.json under the config lock."""
     ddir = data_dir or get_data_dir()
@@ -542,6 +615,7 @@ def save_backend_settings(
             data_dir=ddir,
             default_model=default_model,
             limits=limits,
+            swarm=swarm,
         )
 
 
@@ -556,6 +630,7 @@ def _save_backend_settings_locked(
     data_dir: Path | None = None,
     default_model: str | None = None,
     limits: dict[str, Any] | None = None,
+    swarm: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg, _, path = load_config(data_dir)
     backends = cfg.setdefault("backends", {})
@@ -638,6 +713,25 @@ def _save_backend_settings_locked(
         if consistency_warnings:
             raise TurnoutError("CONFIG_INVALID", consistency_warnings[0])
 
+    if swarm is not None:
+        if not isinstance(swarm, dict):
+            raise TurnoutError("INVALID_ARGUMENT", "swarm 必须为对象。")
+        allowed_swarm = {"intensity", "max_concurrency", "strict_file_lock"}
+        for key in swarm:
+            if key not in allowed_swarm:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm 项：{key}")
+        cur_swarm = normalize_swarm_config(cfg.get("swarm"))
+        previous_intensity = cur_swarm["intensity"]
+        merged_swarm = {**cur_swarm, **swarm}
+        cfg["swarm"] = validate_swarm_config(merged_swarm, strict=True)
+        if (
+            "intensity" in swarm
+            and cfg["swarm"]["intensity"] != previous_intensity
+            and cfg["swarm"]["intensity"] != "off"
+            and "max_concurrency" not in swarm
+        ):
+            cfg["swarm"]["max_concurrency"] = SWARM_INTENSITY_DEFAULTS[cfg["swarm"]["intensity"]]
+
     if backend is not None:
         bcfg = backends.get(backend)
         if not isinstance(bcfg, dict):
@@ -673,6 +767,7 @@ def _save_backend_settings_locked(
             "headless_preamble": bool(cfg.get("limits", {}).get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE)),
             "worktree_base": str(cfg.get("limits", {}).get("worktree_base", DEFAULT_WORKTREE_BASE)),
         },
+        "swarm": cfg["swarm"],
         "backends": probe_backends(cfg, data_dir=data_dir),
         "secrets": secret_status(data_dir=data_dir),
         "secret_slots": list_secret_slots(data_dir=data_dir),
@@ -864,6 +959,7 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
         "view_mode": cfg["view_mode"],
         "apply_policy": cfg.get("apply_policy", "review"),
         "routing": normalize_routing(cfg.get("routing")),
+        "swarm": normalize_swarm_config(cfg.get("swarm")),
         "limits": {
             "idle_timeout_sec": int(lim.get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
             "default_timeout_sec": int(lim.get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),

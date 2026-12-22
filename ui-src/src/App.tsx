@@ -31,7 +31,12 @@ import type {
   ViewMode,
   WorkspaceSummary,
 } from './types';
-import { formatTokens, getJobCacheReadTokens, getJobNonCacheTokens } from './utils/format';
+import {
+  formatSwarmIntensity,
+  formatTokens,
+  getJobCacheReadTokens,
+  getJobNonCacheTokens,
+} from './utils/format';
 
 const DISPATCH_OPTIONS = [
   { value: 'auto', label: '自动委派' },
@@ -272,6 +277,7 @@ export function App() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [busySwarmId, setBusySwarmId] = useState<string | null>(null);
 
   const [conflictDialog, setConflictDialog] = useState<ConflictDialogState | null>(null);
   const [conflictBusy, setConflictBusy] = useState(false);
@@ -1037,6 +1043,57 @@ export function App() {
     [pushToast, refreshState],
   );
 
+  const handleSwarmAction = useCallback(
+    async (
+      swarmId: string,
+      action: 'stop' | 'apply' | 'undo' | 'discard',
+      force = false,
+    ) => {
+      setBusySwarmId(swarmId);
+      try {
+        await turnoutApi.swarmAction(swarmId, action, force);
+        if (action === 'stop') {
+          pushToast('info', '已停止蜂群批次', '批次内活动任务已终止');
+        } else if (action === 'apply') {
+          pushToast('success', '已合入蜂群批次', '已创建最新 SHA-256 快照，可随时整批撤回');
+        } else if (action === 'undo') {
+          pushToast('success', '已撤回蜂群批次', '原工作树仍保留，可随时重新整批合入');
+        } else {
+          pushToast('info', '已丢弃蜂群批次隔离工作树');
+        }
+        await refreshState(undefined, true);
+      } catch (err) {
+        if (err instanceof TurnoutApiError && err.code === 'SWARM_APPLY_CONFLICT') {
+          const conflicts = err.conflicts ?? [];
+          const conflictDetail =
+            conflicts.length > 0
+              ? `冲突文件：${conflicts.slice(0, 8).join('、')}${
+                  conflicts.length > 8 ? ` 等 ${conflicts.length} 个` : ''
+                }`
+              : '';
+          pushToast(
+            'error',
+            '蜂群批次合入冲突',
+            conflictDetail ? `${err.message}（${conflictDetail}）` : err.message,
+          );
+        } else {
+          const label =
+            action === 'stop'
+              ? '停止蜂群批次失败'
+              : action === 'apply'
+                ? '合入蜂群批次失败'
+                : action === 'undo'
+                  ? '撤回蜂群批次失败'
+                  : '丢弃蜂群批次失败';
+          pushToast('error', label, err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setBusySwarmId(null);
+      }
+    },
+    [pushToast, refreshState],
+  );
+
   const handleConfirmForce = useCallback(async () => {
     if (!conflictDialog) return;
     setConflictBusy(true);
@@ -1342,6 +1399,18 @@ export function App() {
                 onChange={(v) => void handleSetModes({ view_mode: v })}
               />
             ) : null}
+            {state ? (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="optical-btn-ghost rounded-full px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer"
+                title="蜂群并行设置"
+              >
+                {state.swarm && state.swarm.intensity !== 'off'
+                  ? `蜂群 · ${formatSwarmIntensity(state.swarm.intensity)} (${state.swarm.max_concurrency})`
+                  : '蜂群 · 关'}
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => void refreshState(undefined, false)}
@@ -1572,6 +1641,11 @@ export function App() {
                       selectedJobId={selectedJob?.job_id ?? null}
                       expandedJobId={expandedJobId}
                       busyJobId={busyJobId}
+                      swarms={state.swarms}
+                      busySwarmId={busySwarmId}
+                      onSwarmAction={(swarmId, action, force) => {
+                        void handleSwarmAction(swarmId, action, force);
+                      }}
                       nowMs={nowMs}
                       onSelect={(id) => {
                         setSelectedJobId(id);
@@ -1678,6 +1752,11 @@ export function App() {
                         stepSize={PAGE_STEP}
                         selectedJobId={selectedJob?.job_id ?? null}
                         busyJobId={busyJobId}
+                        swarms={state.swarms}
+                        busySwarmId={busySwarmId}
+                        onSwarmAction={(swarmId, action, force) => {
+                          void handleSwarmAction(swarmId, action, force);
+                        }}
                         nowMs={nowMs}
                         onSelect={(id) => {
                           setSelectedJobId(id);
@@ -1738,6 +1817,8 @@ export function App() {
         adapterSchemas={state?.adapter_schemas ?? {}}
         routing={state?.routing}
         limits={state?.limits}
+        swarm={state?.swarm}
+        dispatchMode={state?.dispatch_mode}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}
         saving={savingSettings}

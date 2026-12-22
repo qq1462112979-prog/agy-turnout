@@ -10,6 +10,8 @@ import type {
   RouteTarget,
   RoutingConfig,
   SaveSettingsArgs,
+  SwarmConfig,
+  SwarmIntensity,
   TailChunkResponse,
   UiStateResponse,
   ViewMode,
@@ -47,6 +49,39 @@ export function normalizeRouting(raw: unknown): RoutingConfig {
     cheap: normalizeTarget(src.cheap, defaults.cheap),
     strong: normalizeTarget(src.strong, defaults.strong),
     ro: normalizeTarget(src.ro, defaults.ro),
+  };
+}
+
+const SWARM_INTENSITIES: readonly SwarmIntensity[] = ['off', 'light', 'standard', 'turbo'];
+
+export function normalizeSwarmConfig(raw: unknown): SwarmConfig {
+  const defaults: SwarmConfig = {
+    intensity: 'off',
+    max_concurrency: 4,
+    strict_file_lock: true,
+  };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+  const intensity =
+    typeof obj.intensity === 'string' &&
+    (SWARM_INTENSITIES as readonly string[]).includes(obj.intensity)
+      ? (obj.intensity as SwarmIntensity)
+      : defaults.intensity;
+  const maxConcurrency =
+    typeof obj.max_concurrency === 'number' &&
+    Number.isFinite(obj.max_concurrency) &&
+    obj.max_concurrency >= 1 &&
+    obj.max_concurrency <= 8
+      ? Math.round(obj.max_concurrency)
+      : defaults.max_concurrency;
+  const strictFileLock =
+    typeof obj.strict_file_lock === 'boolean' ? obj.strict_file_lock : defaults.strict_file_lock;
+  return {
+    intensity,
+    max_concurrency: maxConcurrency,
+    strict_file_lock: strictFileLock,
   };
 }
 
@@ -168,6 +203,8 @@ const MOCK_STATE: UiStateResponse = {
     ro: { backend: 'follow_cheap', model: '' },
   },
   limits: { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0, headless_preamble: true },
+  swarm: { intensity: 'off', max_concurrency: 4, strict_file_lock: true },
+  swarms: [],
   view_mode: 'monitor',
   default_backend: 'demo-cli-a',
   active_conversation_id: 'conv_demo_01',
@@ -531,11 +568,19 @@ class TurnoutBridge {
       if (args.apply_policy === 'review' || args.apply_policy === 'auto_apply') {
         MOCK_STATE.apply_policy = args.apply_policy;
       }
+      if (
+        typeof args.swarm_intensity === 'string' &&
+        (SWARM_INTENSITIES as readonly string[]).includes(args.swarm_intensity)
+      ) {
+        const swarm = (MOCK_STATE.swarm ??= normalizeSwarmConfig(undefined));
+        swarm.intensity = args.swarm_intensity as SwarmIntensity;
+      }
       return {
         dispatch_mode: MOCK_STATE.dispatch_mode,
         delegation_level: MOCK_STATE.delegation_level ?? 'balanced',
         apply_policy: MOCK_STATE.apply_policy ?? 'review',
         view_mode: MOCK_STATE.view_mode,
+        ...(MOCK_STATE.swarm ? { swarm_intensity: MOCK_STATE.swarm.intensity } : {}),
       } as T;
     }
     if (name === 'turnout_ui_tail') {
@@ -603,6 +648,15 @@ class TurnoutBridge {
           limits.max_steps = incoming.max_steps;
         }
       }
+      if (args.swarm && typeof args.swarm === 'object') {
+        const current = normalizeSwarmConfig(MOCK_STATE.swarm);
+        const incoming = args.swarm as Record<string, unknown>;
+        MOCK_STATE.swarm = normalizeSwarmConfig({
+          intensity: incoming.intensity ?? current.intensity,
+          max_concurrency: incoming.max_concurrency ?? current.max_concurrency,
+          strict_file_lock: incoming.strict_file_lock ?? current.strict_file_lock,
+        });
+      }
       const slots = (MOCK_STATE.secret_slots ??= []);
       if (args.secret_action === 'add' && typeof args.secret_key === 'string') {
         const envKey = args.secret_key.trim().toUpperCase();
@@ -632,7 +686,20 @@ class TurnoutBridge {
         const idx = slots.findIndex((s) => s.id === args.secret_id);
         if (idx >= 0) slots.splice(idx, 1);
       }
-      return { saved: true, routing: MOCK_STATE.routing } as T;
+      return { saved: true, routing: MOCK_STATE.routing, swarm: MOCK_STATE.swarm } as T;
+    }
+    if (name === 'turnout_ui_swarm_action') {
+      const swarmId = String(args.swarm_id ?? '');
+      const action = String(args.action ?? '');
+      const swarms = MOCK_STATE.swarms ?? [];
+      const target = swarms.find((s) => s.swarm_id === swarmId) ?? null;
+      if (target) {
+        if (action === 'stop') target.can_stop = false;
+        else if (action === 'apply') { target.can_apply = false; target.can_undo = true; }
+        else if (action === 'undo') { target.can_undo = false; target.can_apply = true; }
+        else if (action === 'discard') { target.can_stop = false; target.can_apply = false; target.can_undo = false; }
+      }
+      return { swarm_id: swarmId, action, ok: true, summary: target } as T;
     }
     return { ok: true } as T;
   }
@@ -657,6 +724,8 @@ class TurnoutBridge {
     } else if (typeof res.limits.headless_preamble !== 'boolean') {
       res.limits.headless_preamble = true;
     }
+    res.swarm = normalizeSwarmConfig(res.swarm);
+    res.swarms = Array.isArray(res.swarms) ? res.swarms : [];
     if (res.active_conversation_id !== undefined && typeof res.active_conversation_id !== 'string') {
       res.active_conversation_id = null;
     }
@@ -705,15 +774,29 @@ class TurnoutBridge {
     return this.callTool('turnout_ui_discard', { job_id: jobId });
   }
 
+  swarmAction(
+    swarmId: string,
+    action: 'stop' | 'apply' | 'undo' | 'discard',
+    force?: boolean,
+  ): Promise<Record<string, unknown>> {
+    const args: Record<string, unknown> = { swarm_id: swarmId, action };
+    if (typeof force === 'boolean') {
+      args.force = force;
+    }
+    return this.callTool('turnout_ui_swarm_action', args);
+  }
+
   setModes(params: {
     dispatch_mode?: DispatchMode;
     delegation_level?: DelegationLevel;
     apply_policy?: ApplyPolicy;
+    swarm_intensity?: SwarmIntensity;
     view_mode?: ViewMode;
   }): Promise<{
     dispatch_mode: DispatchMode;
     delegation_level?: DelegationLevel;
     apply_policy?: ApplyPolicy;
+    swarm_intensity?: SwarmIntensity;
     view_mode: ViewMode;
   }> {
     return this.callTool('turnout_ui_set_modes', params);

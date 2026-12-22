@@ -18,6 +18,8 @@ import type {
   SecretSlot,
   SecretSpec,
   SecretStatusItem,
+  SwarmConfig,
+  SwarmIntensity,
 } from '../types';
 import { OpticalCombobox, type ComboboxOption } from './OpticalCombobox';
 
@@ -27,6 +29,8 @@ export interface SettingsDrawerProps {
   defaultBackend: string;
   routing?: RoutingConfig;
   limits?: LimitsConfig;
+  swarm?: SwarmConfig;
+  dispatchMode?: 'auto' | 'manual';
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secretSlots?: SecretSlot[];
@@ -41,6 +45,20 @@ export interface SettingsDrawerProps {
 
 const IDLE_TIMEOUT_PRESETS: readonly number[] = [0, 90, 180, 300];
 const HARD_TIMEOUT_PRESETS: readonly number[] = [0, 300, 1800];
+
+const SWARM_INTENSITY_DEFAULTS: Record<SwarmIntensity, number> = {
+  off: 1,
+  light: 2,
+  standard: 4,
+  turbo: 6,
+};
+
+const SWARM_INTENSITY_OPTIONS: readonly { value: SwarmIntensity; label: string }[] = [
+  { value: 'off', label: '关闭' },
+  { value: 'light', label: '轻度' },
+  { value: 'standard', label: '标准' },
+  { value: 'turbo', label: '高强' },
+];
 
 function timeoutConflictMessage(idleSec: number, hardSec: number): string | null {
   if (hardSec > 0 && idleSec > hardSec) {
@@ -357,6 +375,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     defaultBackend: rawDefaultBackend,
     routing,
     limits,
+    swarm: rawSwarm,
+    dispatchMode = 'auto',
     backends: rawBackends,
     secrets: rawSecrets,
     secretSlots: rawSecretSlots = [],
@@ -399,6 +419,39 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     effectiveRouting.ro.model,
   ].join('\u0000');
 
+  const effectiveSwarm: SwarmConfig = useMemo(() => {
+    const intensity =
+      rawSwarm &&
+      (rawSwarm.intensity === 'off' ||
+        rawSwarm.intensity === 'light' ||
+        rawSwarm.intensity === 'standard' ||
+        rawSwarm.intensity === 'turbo')
+        ? rawSwarm.intensity
+        : 'off';
+    const maxConcurrency =
+      rawSwarm &&
+      typeof rawSwarm.max_concurrency === 'number' &&
+      Number.isFinite(rawSwarm.max_concurrency) &&
+      rawSwarm.max_concurrency >= 1 &&
+      rawSwarm.max_concurrency <= 8
+        ? Math.round(rawSwarm.max_concurrency)
+        : 4;
+    const strictFileLock =
+      rawSwarm && typeof rawSwarm.strict_file_lock === 'boolean'
+        ? rawSwarm.strict_file_lock
+        : true;
+    return {
+      intensity,
+      max_concurrency: maxConcurrency,
+      strict_file_lock: strictFileLock,
+    };
+  }, [rawSwarm]);
+  const effectiveSwarmKey = [
+    effectiveSwarm.intensity,
+    String(effectiveSwarm.max_concurrency),
+    effectiveSwarm.strict_file_lock ? '1' : '0',
+  ].join('\u0000');
+
   const [activeBackend, setActiveBackend] = useState<string>(
     defaultBackend === 'auto' ? (backends[0]?.name ?? '') : defaultBackend,
   );
@@ -409,6 +462,11 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [defaultBackendDraft, setDefaultBackendDraft] = useState<string>(defaultBackend);
   const [routingError, setRoutingError] = useState<string | null>(null);
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [swarmDraft, setSwarmDraft] = useState<SwarmConfig>(() => ({ ...effectiveSwarm }));
+  const [swarmMaxDraft, setSwarmMaxDraft] = useState<string>(
+    String(effectiveSwarm.max_concurrency),
+  );
+  const [swarmError, setSwarmError] = useState<string | null>(null);
 
   const persistedIdleTimeout =
     typeof limits?.idle_timeout_sec === 'number' && Number.isFinite(limits.idle_timeout_sec)
@@ -622,6 +680,14 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     setRoutingError(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeBackend]);
+
+  // Sync swarm drafts with persisted config on open or persisted change.
+  useEffect(() => {
+    setSwarmDraft({ ...effectiveSwarm });
+    setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
+    setSwarmError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, effectiveSwarmKey]);
 
   // Reconcile persisted routing updates without clobbering dirty inputs.
   useEffect(() => {
@@ -916,6 +982,74 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       setDefaultBackendDraft(defaultBackend);
       setRoutingError(`保存默认兜底后端失败：${errorMessage(err)}`);
     }
+  };
+
+  const persistSwarm = async (next: SwarmConfig) => {
+    setSwarmError(null);
+    try {
+      await onSaveSettings({ swarm: next });
+    } catch (err) {
+      setSwarmDraft({ ...effectiveSwarm });
+      setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
+      setSwarmError(`保存蜂群设置失败：${errorMessage(err)}`);
+    }
+  };
+
+  const handleSwarmIntensityChange = (nextIntensity: SwarmIntensity) => {
+    const nextMax = SWARM_INTENSITY_DEFAULTS[nextIntensity];
+    const next: SwarmConfig = {
+      ...swarmDraft,
+      intensity: nextIntensity,
+      max_concurrency: nextMax,
+    };
+    setSwarmDraft(next);
+    setSwarmMaxDraft(String(nextMax));
+    if (
+      nextIntensity === effectiveSwarm.intensity &&
+      nextMax === effectiveSwarm.max_concurrency
+    ) {
+      setSwarmError(null);
+      return;
+    }
+    void persistSwarm(next);
+  };
+
+  const commitSwarmMaxConcurrency = async (raw: string) => {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!/^\d+$/.test(trimmed)) {
+      setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
+      setSwarmError('最大并发需为 1–8 的整数');
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 8) {
+      setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
+      setSwarmError('最大并发需为 1–8 的整数');
+      return;
+    }
+    if (parsed === effectiveSwarm.max_concurrency && parsed === swarmDraft.max_concurrency) {
+      setSwarmMaxDraft(String(parsed));
+      setSwarmError(null);
+      return;
+    }
+    const next: SwarmConfig = { ...swarmDraft, max_concurrency: parsed };
+    setSwarmDraft(next);
+    setSwarmMaxDraft(String(parsed));
+    if (parsed === effectiveSwarm.max_concurrency) {
+      setSwarmError(null);
+      return;
+    }
+    await persistSwarm(next);
+  };
+
+  const handleSwarmStrictLockChange = (nextChecked: boolean) => {
+    const next: SwarmConfig = { ...swarmDraft, strict_file_lock: nextChecked };
+    setSwarmDraft(next);
+    if (nextChecked === effectiveSwarm.strict_file_lock) {
+      setSwarmError(null);
+      return;
+    }
+    void persistSwarm(next);
   };
 
   const parseTimeoutInteger = (raw: string): number | null => {
@@ -1893,6 +2027,77 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 className="px-3.5 py-2.5 text-[11px] text-status-warning leading-relaxed"
               >
                 {timeoutConflict}
+              </div>
+            ) : null}
+
+            <div className="px-3.5 pt-3 pb-1 text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
+              蜂群协同（Swarm）
+            </div>
+
+            {dispatchMode === 'manual' ? (
+              <div className="px-3.5 py-2 text-[11px] text-ink-subtle leading-relaxed">
+                当前为手动派活模式，切回自动派活后蜂群协同生效
+              </div>
+            ) : null}
+
+            <InlineSegmentedRow
+              label="蜂群强度"
+              hint="自动派活时并行拆解并执行子任务"
+              options={SWARM_INTENSITY_OPTIONS}
+              value={swarmDraft.intensity}
+              onChange={(next) => handleSwarmIntensityChange(next)}
+            />
+
+            <div className="px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-ink-primary">最大并发</div>
+                  <div className="text-[10px] text-ink-subtle truncate">
+                    {swarmDraft.intensity === 'off'
+                      ? '关闭蜂群后可开启并调整（1–8）'
+                      : '同时运行的蜂群子任务上限（1–8）'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <div className="optical-prism prism-focus-within rounded-opt-md w-[58px]">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={swarmMaxDraft}
+                      disabled={saving || swarmDraft.intensity === 'off'}
+                      onChange={(e) => {
+                        setSwarmMaxDraft(e.target.value);
+                        if (swarmError) setSwarmError(null);
+                      }}
+                      onBlur={() => void commitSwarmMaxConcurrency(swarmMaxDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      aria-label="蜂群最大并发"
+                      className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none disabled:opacity-50"
+                    />
+                  </div>
+                  <span className="text-[10px] font-mono text-ink-subtle">路</span>
+                </div>
+              </div>
+            </div>
+
+            <SwitchRow
+              label="开工前防撞车保护"
+              hint="拦截同时改写同一文件的并行任务，避免冲突白耗额度"
+              checked={swarmDraft.strict_file_lock}
+              onChange={(next) => handleSwarmStrictLockChange(next)}
+            />
+
+            {swarmError ? (
+              <div
+                role="alert"
+                className="px-3.5 py-2 text-[11px] text-status-danger leading-relaxed"
+              >
+                {swarmError}
               </div>
             ) : null}
           </SectionBlock>

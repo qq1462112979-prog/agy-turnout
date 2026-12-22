@@ -1,4 +1,29 @@
 export type DispatchMode = 'auto' | 'manual';
+export type SwarmIntensity = 'off' | 'light' | 'standard' | 'turbo';
+export interface SwarmConfig {
+  intensity: SwarmIntensity;
+  max_concurrency: number;
+  strict_file_lock: boolean;
+}
+export interface SwarmSummary {
+  swarm_id: string;
+  conversation_id?: string | null;
+  repo_root?: string | null;
+  intensity?: SwarmIntensity;
+  status: string;
+  total_jobs: number;
+  counts: Record<string, number>;
+  job_ids: string[];
+  non_cache_tokens: number;
+  cache_read_tokens: number;
+  changed_files_count: number;
+  can_stop: boolean;
+  can_apply: boolean;
+  can_undo: boolean;
+  can_discard: boolean;
+  created_at?: number | null;
+  updated_at?: number | null;
+}
 export type DelegationLevel = 'conservative' | 'balanced' | 'aggressive' | 'max';
 export type ViewMode = 'minimal' | 'monitor';
 export type ApplyPolicy = 'review' | 'auto_apply';
@@ -137,6 +162,7 @@ export interface JobRecord {
   recent_activities?: JobActivity[];
   session_id?: string | null;
   conversation_id?: string | null;
+  swarm_id?: string | null;
   repo_root?: string | null;
   created_at?: number;
   started_at?: number;
@@ -185,6 +211,8 @@ export interface UiStateResponse {
   apply_policy?: ApplyPolicy;
   routing?: RoutingConfig;
   limits?: LimitsConfig;
+  swarm?: SwarmConfig;
+  swarms?: SwarmSummary[];
   view_mode: ViewMode;
   default_backend: string;
   host_conversation_id?: string | null;
@@ -258,6 +286,7 @@ export interface SaveSettingsArgs {
   mode_options?: Record<string, unknown>;
   routing?: Partial<Record<'cheap' | 'strong' | 'ro', RouteTarget | string>>;
   limits?: Partial<LimitsConfig>;
+  swarm?: Partial<SwarmConfig>;
   secret_action?: 'add' | 'update' | 'activate' | 'delete';
   secret_id?: string;
   secret_backend?: string;
