@@ -576,7 +576,7 @@ class TestHooks(unittest.TestCase):
             ws = Path(tmp) / "ws"
             ws.mkdir()
             research = {"TypeName": "research"}
-            for level in ("balanced", "max"):
+            for level in ("conservative", "balanced", "max"):
                 with self._ready_gate(ddir, level=level):
                     denied = hook_runner.handle_pre_tool_use(
                         self._payload(
@@ -599,17 +599,6 @@ class TestHooks(unittest.TestCase):
                         ddir,
                     )
                     self.assertEqual(browser, {"decision": "allow"}, msg=level)
-            with self._ready_gate(ddir, level="conservative"):
-                allowed = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "invoke_subagent",
-                        research,
-                        conv="c-research-conservative",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(allowed, {"decision": "allow"})
             with self._ready_gate(ddir, level="max", dispatch="manual"):
                 manual = hook_runner.handle_pre_tool_use(
                     self._payload(
@@ -853,7 +842,7 @@ class TestHooks(unittest.TestCase):
                             {
                                 "Path": a_path,
                                 "Target": "old",
-                                "Replacement": "new\n" * 6,
+                                "Replacement": "new\n" * 16,
                             },
                             conv=conv2,
                         ),
@@ -876,7 +865,7 @@ class TestHooks(unittest.TestCase):
                     self._payload(
                         ws,
                         "edit_file",
-                        {"Path": a_path, "Target": "old", "Replacement": "new\n" * 21},
+                        {"Path": a_path, "Target": "old", "Replacement": "new\n" * 31},
                         conv="c-edit-large",
                     ),
                     ddir,
@@ -899,13 +888,13 @@ class TestHooks(unittest.TestCase):
                     self._payload(
                         ws,
                         "edit_file",
-                        {"Path": a_path, "Target": "old", "Replacement": "new\n" * 12},
+                        {"Path": a_path, "Target": "old", "Replacement": "new\n" * 21},
                         conv=conv,
                     ),
                     ddir,
                 )
                 self.assertEqual(cumulative["decision"], "deny")
-                self.assertIn("22/20", cumulative["reason"])
+                self.assertIn("31/30", cumulative["reason"])
                 self.assertIn("turnout_run(mode='rw'", cumulative["reason"])
                 state = json.loads(state_path.read_text(encoding="utf-8"))
                 self.assertEqual(state[conv]["turn_edit_lines"], 10)
@@ -929,8 +918,8 @@ class TestHooks(unittest.TestCase):
                         {
                             "Path": a_path,
                             "Edits": [
-                                {"Target": "a", "Replacement": "r\n" * 11},
-                                {"Target": "b", "Replacement": "s\n" * 10},
+                                {"Target": "a", "Replacement": "r\n" * 16},
+                                {"Target": "b", "Replacement": "s\n" * 15},
                             ],
                         },
                         conv="c-edits",
@@ -962,7 +951,7 @@ class TestHooks(unittest.TestCase):
                         {
                             "TargetFile": r_path,
                             "TargetContent": "old",
-                            "ReplacementContent": "new\n" * 21,
+                            "ReplacementContent": "new\n" * 31,
                         },
                         conv="c-replace",
                     ),
@@ -988,7 +977,7 @@ class TestHooks(unittest.TestCase):
                     self._payload(
                         ws,
                         "write_to_file",
-                        {"TargetFile": w_path, "Content": "x\n" * 21},
+                        {"TargetFile": w_path, "Content": "x\n" * 31},
                         conv="c-write-to",
                     ),
                     ddir,
@@ -1561,7 +1550,7 @@ class TestHooks(unittest.TestCase):
             ws = Path(tmp) / "ws"
             ws.mkdir()
             a_path = str(ws / "src" / "a.py")
-            large_edit = {"Path": a_path, "Target": "old", "Replacement": "new\n" * 21}
+            large_edit = {"Path": a_path, "Target": "old", "Replacement": "new\n" * 31}
             with self._ready_gate(ddir, level="max"):
                 for idx, text in enumerate(
                     ("不要直接改", "别直接改", "不要跳过", "这个函数不用改", "不用改这个文件")
@@ -1633,7 +1622,7 @@ class TestHooks(unittest.TestCase):
         expected_matcher = (
             "(?i).*(mcp|turnout|read_file|view_file|edit_file|write_file|"
             "replace_file_content|multi_replace_file_content|write_to_file|"
-            "invoke_subagent).*"
+            "invoke_subagent|run_command).*"
         )
         matcher = lifecycle["PreToolUse"][0]["matcher"]
         self.assertEqual(matcher, expected_matcher)
@@ -1648,6 +1637,7 @@ class TestHooks(unittest.TestCase):
             "multi_replace_file_content",
             "write_to_file",
             "invoke_subagent",
+            "run_command",
         ):
             self.assertIn(token, matcher)
         self.assertEqual(

@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { OpticalCollapse, OpticalScrollArea } from '../optical/react/index';
-import type { DiffResponse, JobRecord, LogEvent } from '../types';
+import type { DiffResponse, JobActivity, JobRecord, LogEvent } from '../types';
 import { parseUnifiedDiff, type FileChangeKind, type ParsedFileDiff } from '../utils/diff';
 import {
+  type AcceptanceBadgeTone,
   canApplyJob,
   canDiscardJob,
   canUndoJob,
@@ -12,9 +13,11 @@ import {
   formatErrorBadge,
   formatFullTimestamp,
   formatShortId,
+  formatStaticIssueKind,
   formatTimestamp,
   formatTokens,
   formatTps,
+  getAcceptanceBadgeClass,
   getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
@@ -46,7 +49,7 @@ export interface LogDiffViewerProps {
 }
 
 const RAW_LOG_VISIBLE_LINES = 400;
-const TIMELINE_PAGE_SIZE = 100;
+const TIMELINE_PAGE_SIZE = 200;
 const PIN_TOP_THRESHOLD_PX = 24;
 const TOOLBAR_BUTTON_CLASS =
   'optical-btn-ghost inline-flex items-center justify-center rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
@@ -57,6 +60,21 @@ function headerButtonClass(variant: HeaderButtonVariant): string {
   const padding = variant === 'ghost' ? 'px-2' : 'px-2.5';
   return `optical-btn-${variant} inline-flex items-center justify-center whitespace-nowrap rounded-full ${padding} py-1 text-[11px] leading-tight font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed`;
 }
+
+type AcceptanceRowStatus = 'pass' | 'fail' | 'unverified';
+
+const ACCEPTANCE_STATUS_META: Record<AcceptanceRowStatus, { label: string; tone: AcceptanceBadgeTone }> = {
+  pass: { label: '通过', tone: 'success' },
+  fail: { label: '未达标', tone: 'danger' },
+  unverified: { label: '待实测', tone: 'warning' },
+};
+
+const ACCEPTANCE_VERDICT_META: Record<string, { label: string; tone: AcceptanceBadgeTone }> = {
+  pass: { label: '业务通过', tone: 'success' },
+  fail: { label: '业务未达标', tone: 'danger' },
+  needs_verify: { label: '待实测', tone: 'warning' },
+  self_reported: { label: '仅自检', tone: 'neutral' },
+};
 
 const EVENT_KIND_META: Record<string, { label: string; textCls: string }> = {
   step: { label: '步骤', textCls: 'text-status-info' },
@@ -104,8 +122,144 @@ function isEventObject(value: unknown): value is LogEvent {
   return Boolean(value && typeof value === 'object');
 }
 
-function ActivityEventRow({ event, embedded }: { event: LogEvent; embedded: boolean }) {
-  const [thinkingExpanded, setThinkingExpanded] = useState(false);
+function activityToLogEvent(act: JobActivity, index: number): LogEvent {
+  const rawTs = typeof act.ts === 'number' && Number.isFinite(act.ts) ? act.ts : null;
+  return {
+    index,
+    kind: typeof act.kind === 'string' && act.kind ? act.kind : 'status',
+    title: typeof act.title === 'string' ? act.title : '',
+    detail: typeof act.detail === 'string' ? act.detail : '',
+    step: typeof act.step === 'number' && Number.isFinite(act.step) ? act.step : null,
+    timestamp_ms:
+      rawTs === null ? null : rawTs < 1e11 ? Math.round(rawTs * 1000) : Math.round(rawTs),
+    tokens: null,
+  };
+}
+
+function eventDedupKey(ev: LogEvent): string {
+  return `${ev.step ?? ''}|${ev.kind}|${(typeof ev.title === 'string' ? ev.title : '').trim()}|${(typeof ev.detail === 'string' ? ev.detail : '').trim()}`;
+}
+
+function mergeConvergedTimeline(
+  logEvents: LogEvent[] | undefined,
+  recentActivities: JobActivity[] | undefined,
+  isActiveJob: boolean,
+): LogEvent[] {
+  const events = (logEvents ?? []).filter(isEventObject);
+  const activities = (recentActivities ?? []).filter(
+    (act): act is JobActivity => Boolean(act && typeof act === 'object'),
+  );
+  if (events.length === 0) {
+    return activities.map((act, idx) => activityToLogEvent(act, idx));
+  }
+  if (!isActiveJob || activities.length === 0) return events;
+
+  let maxStep: number | null = null;
+  let maxTs: number | null = null;
+  for (const ev of events) {
+    const step = typeof ev.step === 'number' && Number.isFinite(ev.step) ? ev.step : null;
+    if (step !== null) maxStep = maxStep === null ? step : Math.max(maxStep, step);
+    const ts =
+      typeof ev.timestamp_ms === 'number' && Number.isFinite(ev.timestamp_ms)
+        ? ev.timestamp_ms
+        : null;
+    if (ts !== null) maxTs = maxTs === null ? ts : Math.max(maxTs, ts);
+  }
+
+  const seen = new Set<string>();
+  const dedupWindow = Math.max(40, activities.length * 2);
+  for (let i = Math.max(0, events.length - dedupWindow); i < events.length; i += 1) {
+    const ev = events[i];
+    if (ev) seen.add(eventDedupKey(ev));
+  }
+  const appended: LogEvent[] = [];
+  activities.forEach((act, idx) => {
+    const cand = activityToLogEvent(act, -(idx + 1));
+    const key = eventDedupKey(cand);
+    if (seen.has(key)) return;
+    const candStep = cand.step ?? null;
+    const candTs = cand.timestamp_ms ?? null;
+    const newerStep = candStep !== null && (maxStep === null || candStep > maxStep);
+    const newerTs = candTs !== null && maxTs !== null && candTs > maxTs;
+    if (newerStep || newerTs) {
+      seen.add(key);
+      appended.push(cand);
+    }
+  });
+  return appended.length > 0 ? [...events, ...appended] : events;
+}
+
+function orderEventsByNewestStep(events: LogEvent[]): LogEvent[] {
+  if (events.length <= 1) return [...events];
+  const groups: LogEvent[][] = [];
+  let currentStep: number | null = null;
+  for (const ev of events) {
+    const step = typeof ev.step === 'number' && Number.isFinite(ev.step) ? ev.step : null;
+    if (step !== null && groups.length > 0 && currentStep === step) {
+      const lastGroup = groups[groups.length - 1];
+      if (lastGroup) lastGroup.push(ev);
+    } else {
+      groups.push([ev]);
+    }
+    currentStep = step;
+  }
+  const ordered: LogEvent[] = [];
+  for (let i = groups.length - 1; i >= 0; i -= 1) {
+    const group = groups[i];
+    if (group) ordered.push(...group);
+  }
+  return ordered;
+}
+
+function LiveActivityHeader({ job, nowMs }: { job: JobRecord; nowMs?: number }) {
+  const meta = getStatusMeta(job.status);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center gap-2 min-w-0">
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} animate-pulse`}
+          aria-hidden="true"
+        />
+        <span
+          className="text-xs font-medium text-ink-primary truncate"
+          title={job.current_activity || undefined}
+        >
+          {job.current_activity || '正在初始化外部子代理…'}
+        </span>
+      </div>
+      <div className="flex items-center gap-2 shrink-0 text-[11px] text-ink-muted optical-tabular">
+        <span className="font-mono">{formatElapsed(job.created_at, nowMs)}</span>
+        {typeof job.steps_count === 'number' && job.steps_count > 0 ? (
+          <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary">
+            第 {job.steps_count} 步
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+const COLLAPSE_LIMIT_BY_KIND: Record<string, number> = {
+  thinking: 200,
+  tool: 400,
+  wait: 400,
+  status: 400,
+  step: 400,
+  error: 800,
+  text: 1500,
+};
+const DEFAULT_COLLAPSE_LIMIT = 600;
+
+function ActivityEventRow({
+  event,
+  embedded,
+  compact = false,
+}: {
+  event: LogEvent;
+  embedded: boolean;
+  compact?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
   const kind = typeof event?.kind === 'string' && event.kind ? event.kind : 'status';
   const title = typeof event?.title === 'string' ? event.title : '';
   const detail = typeof event?.detail === 'string' ? event.detail : '';
@@ -118,61 +272,81 @@ function ActivityEventRow({ event, embedded }: { event: LogEvent; embedded: bool
   const hasStep = step !== null;
   const pillLabel = kind === 'step' && hasStep ? `第 ${step} 步` : meta.label;
   const pillCls = `shrink-0 rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap optical-tabular ${meta.textCls}`;
-  const tokensSummary = summarizeEventTokens(event?.tokens && typeof event.tokens === 'object' ? event.tokens : null);
+  const tokensSummary = summarizeEventTokens(
+    event?.tokens && typeof event.tokens === 'object' ? event.tokens : null,
+  );
+  const rowCls = compact
+    ? `flex items-start gap-1.5 rounded-opt-sm px-2 py-1 ${isError ? 'bg-status-danger/10' : surface}`
+    : `flex items-start gap-2 rounded-opt-sm px-2.5 py-1.5 ${isError ? 'bg-status-danger/10' : surface}`;
+  const toggleCls =
+    'optical-btn-ghost ml-1 inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-status-info cursor-pointer';
 
-  if (isThinking) {
-    const content = detail || title;
-    const isLong = content.length > 160;
-    const shown = isLong && !thinkingExpanded ? `${content.slice(0, 160)}…` : content;
-    return (
-      <div className={`flex items-start gap-2 rounded-opt-sm px-2.5 py-1.5 ${surface}`}>
-        <span className={pillCls}>{pillLabel}</span>
-        <div className="min-w-0 flex-1">
-          <div className="text-[11px] text-ink-secondary leading-relaxed whitespace-pre-wrap break-words">
-            {shown}
-            {isLong ? (
+  const collapseLimit = COLLAPSE_LIMIT_BY_KIND[kind] ?? DEFAULT_COLLAPSE_LIMIT;
+  const thinkingContent = detail || title;
+  const thinkingLong = isThinking && thinkingContent.length > collapseLimit;
+  const thinkingShown =
+    thinkingLong && !expanded ? `${thinkingContent.slice(0, collapseLimit)}…` : thinkingContent;
+
+  const detailLong = !isThinking && detail.length > collapseLimit;
+  const shownDetail =
+    !isThinking && detailLong && !expanded ? `${detail.slice(0, collapseLimit)}…` : detail;
+
+  return (
+    <div className={rowCls}>
+      <span className={pillCls}>{pillLabel}</span>
+      <div className="min-w-0 flex-1">
+        {isThinking ? (
+          <div className="text-[11px] text-ink-secondary leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {thinkingShown}
+            {thinkingLong ? (
               <button
                 type="button"
-                onClick={() => setThinkingExpanded((prev) => !prev)}
-                className="ml-1 text-[10px] font-medium text-status-info hover:underline cursor-pointer"
+                onClick={() => setExpanded((prev) => !prev)}
+                className={toggleCls}
               >
-                {thinkingExpanded ? '收起' : '展开'}
+                {expanded ? '收起' : '展开全部'}
               </button>
             ) : null}
           </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      className={`flex items-start gap-2 rounded-opt-sm px-2.5 py-1.5 ${
-        isError ? 'bg-status-danger/10' : surface
-      }`}
-    >
-      <span className={pillCls}>{pillLabel}</span>
-      <div className="min-w-0 flex-1">
-        {title ? (
-          <div
-            className={`text-[11px] font-medium leading-snug whitespace-pre-wrap break-words ${
-              isError ? 'text-status-danger' : 'text-ink-primary'
-            }`}
-          >
-            {title}
+        ) : (
+          <>
+            {title ? (
+              <div
+                className={`text-[11px] font-medium leading-snug whitespace-pre-wrap [overflow-wrap:anywhere] ${
+                  isError ? 'text-status-danger' : 'text-ink-primary'
+                }`}
+              >
+                {title}
+              </div>
+            ) : null}
+            {shownDetail ? (
+              <div
+                className={`pt-0.5 text-[11px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] ${
+                  isTool
+                    ? 'font-mono text-ink-secondary'
+                    : isError
+                      ? 'text-status-danger'
+                      : 'text-ink-secondary'
+                }`}
+              >
+                {shownDetail}
+                {detailLong ? (
+                  <button
+                    type="button"
+                    onClick={() => setExpanded((prev) => !prev)}
+                    className={toggleCls}
+                  >
+                    {expanded ? '收起' : '展开全部'}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
+        {tokensSummary && !compact ? (
+          <div className="pt-0.5 font-mono text-[10px] text-ink-muted optical-tabular">
+            {tokensSummary}
           </div>
-        ) : null}
-        {detail ? (
-          <div
-            className={`pt-0.5 text-[11px] leading-relaxed whitespace-pre-wrap break-words ${
-              isTool ? 'font-mono text-ink-secondary' : isError ? 'text-status-danger' : 'text-ink-secondary'
-            }`}
-          >
-            {detail}
-          </div>
-        ) : null}
-        {tokensSummary ? (
-          <div className="pt-0.5 font-mono text-[10px] text-ink-muted optical-tabular">{tokensSummary}</div>
         ) : null}
       </div>
     </div>
@@ -203,6 +377,21 @@ function kindLabel(kind: FileChangeKind): { tag: string; cls: string } {
   if (kind === 'added') return { tag: '新增', cls: 'text-status-success' };
   if (kind === 'deleted') return { tag: '删除', cls: 'text-status-danger' };
   return { tag: '修改', cls: 'text-status-info' };
+}
+
+function normalizeReviewPath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function sortOutOfScopeFirst<T extends { path: string }>(
+  files: T[],
+  outOfScope: Set<string>,
+): T[] {
+  return [...files].sort((a, b) => {
+    const aOut = outOfScope.has(normalizeReviewPath(a.path)) ? 1 : 0;
+    const bOut = outOfScope.has(normalizeReviewPath(b.path)) ? 1 : 0;
+    return bOut - aOut;
+  });
 }
 
 function ChangeMagnitudeBar({ added, deleted }: { added: number; deleted: number }) {
@@ -332,16 +521,32 @@ export function LogDiffViewer({
     [diffData?.diff, diffData?.changed_files, job?.changed_files],
   );
 
+  const outOfScopeSet = useMemo(
+    () =>
+      new Set(
+        (Array.isArray(job?.out_of_scope_files) ? job.out_of_scope_files : [])
+          .filter((filePath): filePath is string => typeof filePath === 'string')
+          .map(normalizeReviewPath)
+          .filter(Boolean),
+      ),
+    [job?.out_of_scope_files],
+  );
+
+  const orderedParsedFiles = useMemo(
+    () => sortOutOfScopeFirst(parsedDiff.files, outOfScopeSet),
+    [parsedDiff.files, outOfScopeSet],
+  );
+
   const rawLogTail = useMemo(
     () => sliceRecentLogLines(logText || '', RAW_LOG_VISIBLE_LINES),
     [logText],
   );
 
   const visibleDiffFiles = useMemo<ParsedFileDiff[]>(() => {
-    if (selectedFile === '__all__') return parsedDiff.files;
-    const hit = parsedDiff.files.find((f) => f.path === selectedFile);
-    return hit ? [hit] : parsedDiff.files;
-  }, [parsedDiff.files, selectedFile]);
+    if (selectedFile === '__all__') return orderedParsedFiles;
+    const hit = orderedParsedFiles.find((f) => f.path === selectedFile);
+    return hit ? [hit] : orderedParsedFiles;
+  }, [orderedParsedFiles, selectedFile]);
 
   const hasFileRail = activeTab === 'diff' && parsedDiff.files.length > 0;
 
@@ -402,6 +607,35 @@ export function LogDiffViewer({
 
   const fileList = diffData?.changed_files?.length ? diffData.changed_files : (job.changed_files ?? []);
   const changedCount = Math.max(fileList.length, parsedDiff.files.length);
+  const outOfScopeFiles = (Array.isArray(job.out_of_scope_files) ? job.out_of_scope_files : []).filter(
+    (filePath): filePath is string => typeof filePath === 'string',
+  );
+  const staticCheck = job.static_check ?? null;
+  const staticCheckIssues = Array.isArray(staticCheck?.issues) ? staticCheck.issues : [];
+  const staticCheckFailed = Boolean(staticCheck && staticCheck.passed === false);
+  const fingerprintByPath = new Map<
+    string,
+    { path: string; op: string; added: number; deleted: number; binary?: boolean }
+  >();
+  const fingerprintFiles = Array.isArray(job.change_fingerprint?.files)
+    ? job.change_fingerprint.files
+    : [];
+  for (const file of fingerprintFiles) {
+    if (!file || typeof file !== 'object' || typeof file.path !== 'string') continue;
+    fingerprintByPath.set(file.path, file);
+    fingerprintByPath.set(normalizeReviewPath(file.path), file);
+  }
+  const sortedFileList = [...fileList].sort((a, b) => {
+    const aOut = outOfScopeSet.has(normalizeReviewPath(a)) ? 1 : 0;
+    const bOut = outOfScopeSet.has(normalizeReviewPath(b)) ? 1 : 0;
+    return bOut - aOut;
+  });
+  const summaryAdded =
+    parsedDiff.totalAdded > 0 ? parsedDiff.totalAdded : (job.change_fingerprint?.total_added ?? 0);
+  const summaryDeleted =
+    parsedDiff.totalDeleted > 0
+      ? parsedDiff.totalDeleted
+      : (job.change_fingerprint?.total_deleted ?? 0);
   const usage = job.usage;
   const meta = getStatusMeta(job.status);
   const showStop = (job.status === 'running' || job.status === 'queued') && Boolean(onStop);
@@ -419,35 +653,122 @@ export function LogDiffViewer({
       ? job.assembled_prompt
       : job.prompt || job.assembled_prompt || job.prompt_preview || '';
   const previewPrompt = activePromptText;
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
+  const errorCode = job.error?.code ?? job.error_code ?? null;
+  const errorCodeIsWarning =
+    errorCode === 'OUT_OF_SCOPE_EDIT' ||
+    errorCode === 'ACCEPTANCE_REVIEW_REQUIRED' ||
+    job.static_check_override === true;
+  const acceptanceRisk = job.acceptance_risk ?? null;
+  const showAcceptanceRiskBanner = Boolean(
+    acceptanceRisk &&
+      (job.error_code === 'ACCEPTANCE_REVIEW_REQUIRED' || acceptanceRisk.risk_level === 'high'),
+  );
+  const acceptanceRiskReasons =
+    showAcceptanceRiskBanner && Array.isArray(acceptanceRisk?.reasons)
+      ? acceptanceRisk.reasons.filter(
+          (reason): reason is string => typeof reason === 'string' && reason.trim().length > 0,
+        )
+      : [];
+  const acceptanceRiskCoreCount =
+    typeof acceptanceRisk?.core_files_count === 'number' &&
+    Number.isFinite(acceptanceRisk.core_files_count) &&
+    acceptanceRisk.core_files_count > 0
+      ? acceptanceRisk.core_files_count
+      : 0;
+  const acceptanceRiskImpactCount =
+    typeof acceptanceRisk?.impact_files_count === 'number' &&
+    Number.isFinite(acceptanceRisk.impact_files_count) &&
+    acceptanceRisk.impact_files_count > 0
+      ? acceptanceRisk.impact_files_count
+      : 0;
+  const acceptanceRiskLevelLabel =
+    acceptanceRisk?.risk_level === 'high'
+      ? '高风险'
+      : acceptanceRisk?.risk_level === 'medium'
+        ? '中风险'
+        : acceptanceRisk?.risk_level === 'low'
+          ? '低风险'
+          : String(acceptanceRisk?.risk_level ?? '风险');
+  const showReviewCallout = Boolean(
+    errorBadge || job.error || job.warning || errorCode || outOfScopeFiles.length > 0 || staticCheckFailed,
+  );
+  const acceptanceReport = job.acceptance_report ?? null;
+  const reportItems = Array.isArray(acceptanceReport?.items) ? acceptanceReport.items : [];
+  const reportBlockers = Array.isArray(acceptanceReport?.blockers)
+    ? acceptanceReport.blockers.filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+    : [];
+  const promptCriteria = Array.isArray(job.prompt_criteria)
+    ? job.prompt_criteria.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+    : [];
+  const acceptanceRows: Array<{
+    key: string;
+    index: number;
+    criterion: string;
+    status: AcceptanceRowStatus;
+    evidence: string;
+  }> =
+    reportItems.length > 0
+      ? reportItems
+          .filter((item) => Boolean(item && typeof item === 'object'))
+          .map((item, idx) => ({
+            key: `report-${idx}-${item.index ?? idx}`,
+            index: typeof item.index === 'number' && Number.isFinite(item.index) ? item.index : idx + 1,
+            criterion: typeof item.criterion === 'string' ? item.criterion : '',
+            status: item.status === 'pass' || item.status === 'fail' ? item.status : 'unverified',
+            evidence: typeof item.evidence === 'string' ? item.evidence : '',
+          }))
+      : promptCriteria.map((criterion, idx) => ({
+          key: `prompt-${idx}`,
+          index: idx + 1,
+          criterion,
+          status: 'unverified' as const,
+          evidence: '',
+        }));
+  const hasAcceptanceChecklist = Boolean(acceptanceReport) || promptCriteria.length > 0;
+  const acceptanceSourceLabel = acceptanceReport
+    ? acceptanceReport.source === 'independent_review'
+      ? '独立审查核验'
+      : '子代理自检 · 未独立复核'
+    : '待核验';
+  const acceptanceVerdict =
+    acceptanceReport && typeof acceptanceReport.verdict === 'string'
+      ? (ACCEPTANCE_VERDICT_META[acceptanceReport.verdict] ?? null)
+      : null;
+  const reviewJobId =
+    (acceptanceReport &&
+    typeof acceptanceReport.review_job_id === 'string' &&
+    acceptanceReport.review_job_id
+      ? acceptanceReport.review_job_id
+      : null) ||
+    (typeof job.review_job_id === 'string' && job.review_job_id ? job.review_job_id : null);
+  const impactMap = job.impact_map ?? null;
+  const impactedFiles = Array.isArray(impactMap?.impacted_files)
+    ? impactMap.impacted_files.filter((file) => Boolean(file && typeof file === 'object'))
+    : [];
+  const hasImpactMap = impactedFiles.length > 0;
+  const totalImpactedFiles =
+    typeof impactMap?.total_impacted_files === 'number' && Number.isFinite(impactMap.total_impacted_files)
+      ? impactMap.total_impacted_files
+      : impactedFiles.length;
+  const truncatedImpacted =
+    typeof impactMap?.truncated === 'number' && Number.isFinite(impactMap.truncated)
+      ? impactMap.truncated
+      : 0;
   const showUsageGrid = Boolean(usage) || (job.duration_ms !== null && job.duration_ms !== undefined);
-  const recentActivities = (job.recent_activities ?? [])
-    .filter((act) => Boolean(act && typeof act === 'object'))
-    .slice(-8)
-    .reverse();
-  const timelineEvents: LogEvent[] =
-    logEvents && logEvents.length > 0
-      ? logEvents.filter(isEventObject)
-      : isActiveJob && job.recent_activities && job.recent_activities.length > 0
-        ? job.recent_activities
-            .filter((act) => Boolean(act && typeof act === 'object'))
-            .map((act, idx) => ({
-              index: idx,
-              kind: typeof act.kind === 'string' ? act.kind : 'status',
-              title: typeof act.title === 'string' ? act.title : '',
-              detail: typeof act.detail === 'string' ? act.detail : '',
-              step: typeof act.step === 'number' ? act.step : null,
-              timestamp_ms: typeof act.ts === 'number' ? act.ts : null,
-              tokens: null,
-            }))
-        : [];
+  const rawRecentActivities = (job.recent_activities ?? []).filter(
+    (act): act is JobActivity => Boolean(act && typeof act === 'object'),
+  );
+  const summaryActivityEvents = orderEventsByNewestStep(
+    rawRecentActivities.slice(-8).map((act, idx) => activityToLogEvent(act, idx)),
+  );
+  const timelineEvents = mergeConvergedTimeline(logEvents, rawRecentActivities, isActiveJob);
   const visibleTimelineEvents =
     timelineEvents.length > timelineLimit ? timelineEvents.slice(-timelineLimit) : timelineEvents;
   const hiddenTimelineCount = timelineEvents.length - visibleTimelineEvents.length;
-  const timelineSliceOffset = hiddenTimelineCount;
-  const reversedTimelineEvents = [...visibleTimelineEvents].reverse();
+  const orderedTimelineEvents = orderEventsByNewestStep(visibleTimelineEvents);
   const showRawFallback =
-    !logLoading && visibleTimelineEvents.length === 0 && logText.trim().length > 0;
+    !logLoading && orderedTimelineEvents.length === 0 && logText.trim().length > 0;
   const copyPayload = getCopyPayload();
   const canCopy = copyPayload.trim().length > 0;
   const isRefreshing =
@@ -779,19 +1100,68 @@ export function LogDiffViewer({
               </div>
             ) : null}
 
-            {errorBadge || job.error || job.warning ? (
+            {showAcceptanceRiskBanner ? (
               <div
-                className={`shrink-0 mt-2.5 rounded-opt-md ${chipSurface} p-3 space-y-1 max-h-24 overflow-y-auto`}
+                className={`shrink-0 mt-2.5 rounded-opt-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 space-y-1 min-w-0`}
               >
-                {errorBadge || job.error ? (
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="text-[11px] font-medium text-status-warning whitespace-nowrap">
+                    先审后合 · {acceptanceRiskLevelLabel}待审阅
+                  </span>
+                  {acceptanceRiskCoreCount > 0 ? (
+                    <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap optical-tabular">
+                      核心文件 {acceptanceRiskCoreCount}
+                    </span>
+                  ) : null}
+                  {acceptanceRiskImpactCount > 0 ? (
+                    <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap optical-tabular">
+                      影响文件 {acceptanceRiskImpactCount}
+                    </span>
+                  ) : null}
+                </div>
+                {acceptanceRiskReasons.length > 0 ? (
+                  <ul className="space-y-0.5 min-w-0">
+                    {acceptanceRiskReasons.map((reason, idx) => (
+                      <li
+                        key={`${idx}-${reason}`}
+                        className="min-w-0 text-[10px] text-ink-secondary leading-relaxed break-words"
+                      >
+                        · {reason}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                <p className="text-[10px] text-ink-muted leading-relaxed">
+                  请先切至「DIFF」审阅改动与影响面，确认无误后点击「应用」合入。
+                </p>
+              </div>
+            ) : null}
+
+            {showReviewCallout ? (
+              <div
+                className={`shrink-0 mt-2.5 rounded-opt-md ${chipSurface} p-3 space-y-1.5 max-h-24 overflow-y-auto`}
+              >
+                {errorBadge || job.error || errorCode ? (
                   <div className="flex flex-wrap items-center gap-1.5">
                     {errorBadge ? (
-                      <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-status-danger">
+                      <span
+                        className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium ${
+                          errorCodeIsWarning
+                            ? 'bg-status-warning/10 text-status-warning'
+                            : 'bg-status-danger/10 text-status-danger'
+                        }`}
+                      >
                         {errorBadge}
                       </span>
                     ) : null}
-                    {job.error?.code ? (
-                      <span className="text-[11px] font-mono text-status-danger">{job.error.code}</span>
+                    {errorCode ? (
+                      <span
+                        className={`text-[11px] font-mono ${
+                          errorCodeIsWarning ? 'text-status-warning' : 'text-status-danger'
+                        }`}
+                      >
+                        {errorCode}
+                      </span>
                     ) : null}
                   </div>
                 ) : null}
@@ -805,6 +1175,214 @@ export function LogDiffViewer({
                     {job.warning}
                   </p>
                 ) : null}
+                {outOfScopeFiles.length > 0 ? (
+                  <div className="rounded-opt-sm border border-status-warning/30 bg-status-warning/10 px-2 py-1.5 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-status-warning">
+                        越界文件（{outOfScopeFiles.length}）
+                      </span>
+                      {job.out_of_scope_override ? (
+                        <span
+                          className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
+                          title="越界改动已强制放行"
+                        >
+                          已放行
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {outOfScopeFiles.map((filePath) => (
+                        <span
+                          key={filePath}
+                          className="max-w-full truncate rounded-opt-sm bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-status-warning"
+                          title={filePath}
+                        >
+                          {filePath}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {staticCheck && staticCheckFailed ? (
+                  <div className="rounded-opt-sm border border-status-danger/30 bg-status-danger/10 px-2 py-1.5 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-status-danger">
+                        静态体检未通过
+                      </span>
+                      {job.static_check_override ? (
+                        <span
+                          className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
+                          title="静态体检问题已强制放行"
+                        >
+                          已放行
+                        </span>
+                      ) : null}
+                      <span className="text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
+                        已检 {staticCheck.checked_files ?? 0} 文件
+                      </span>
+                    </div>
+                    {staticCheckIssues.length > 0 ? (
+                      <ul className="space-y-0.5">
+                        {staticCheckIssues.map((issue, idx) => (
+                          <li
+                            key={`${issue.path}:${issue.line}:${issue.kind}:${idx}`}
+                            className="font-mono text-[10px] leading-relaxed text-ink-primary break-all"
+                          >
+                            <span className="text-ink-secondary">
+                              {issue.path}:{issue.line}
+                            </span>
+                            {' · '}[{formatStaticIssueKind(issue.kind)}] {issue.message}
+                          </li>
+                        ))}
+                        {(staticCheck.truncated_issues ?? 0) > 0 ? (
+                          <li className="text-[10px] text-ink-muted">
+                            …另有 {staticCheck.truncated_issues} 条未展示
+                          </li>
+                        ) : null}
+                      </ul>
+                    ) : (
+                      <p className="text-[11px] text-ink-secondary leading-relaxed">
+                        静态体检未通过，请查看详情或修复后重试
+                      </p>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {hasAcceptanceChecklist || hasImpactMap ? (
+              <div className="shrink-0 mt-2.5 max-h-56 overflow-y-auto space-y-2 pr-0.5 min-w-0">
+                {hasAcceptanceChecklist ? (
+                  <div className={`rounded-opt-md ${chipSurface} p-3 space-y-2 min-w-0`}>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="text-[11px] font-medium text-ink-primary">业务验收清单</span>
+                        <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
+                          {acceptanceSourceLabel}
+                        </span>
+                        {reviewJobId ? (
+                          <span
+                            className="font-mono text-[10px] text-ink-muted optical-tabular whitespace-nowrap"
+                            title={reviewJobId}
+                          >
+                            审查 #{reviewJobId.slice(-8)}
+                          </span>
+                        ) : null}
+                      </div>
+                      {acceptanceVerdict ? (
+                        <span
+                          className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(acceptanceVerdict.tone)}`}
+                        >
+                          {acceptanceVerdict.label}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {acceptanceRows.length > 0 ? (
+                      <ul className="space-y-1 min-w-0">
+                        {acceptanceRows.map((row) => {
+                          const statusMeta = ACCEPTANCE_STATUS_META[row.status];
+                          return (
+                            <li key={row.key} className="flex items-start gap-1.5 min-w-0">
+                              <span className="shrink-0 font-mono text-[10px] text-ink-muted optical-tabular">
+                                #{row.index}
+                              </span>
+                              <span
+                                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(statusMeta.tone)}`}
+                              >
+                                {statusMeta.label}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="min-w-0 text-[11px] text-ink-primary leading-snug break-words">
+                                  {row.criterion || '—'}
+                                </div>
+                                {row.evidence ? (
+                                  <div className="min-w-0 pt-0.5 text-[10px] text-ink-secondary leading-relaxed break-words">
+                                    {row.evidence}
+                                  </div>
+                                ) : null}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : reportBlockers.length === 0 ? (
+                      <p className="text-[11px] text-ink-muted">暂无验收条目</p>
+                    ) : null}
+
+                    {reportBlockers.length > 0 ? (
+                      <div className="rounded-opt-sm border border-status-danger/30 bg-status-danger/10 px-2 py-1.5 space-y-1 min-w-0">
+                        <div className="text-[11px] font-medium text-status-danger">
+                          阻断项（{reportBlockers.length}）
+                        </div>
+                        <ul className="space-y-0.5 min-w-0">
+                          {reportBlockers.map((blocker, idx) => (
+                            <li
+                              key={`${idx}-${blocker}`}
+                              className="min-w-0 text-[10px] text-ink-primary leading-relaxed break-words"
+                            >
+                              {blocker}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {hasImpactMap ? (
+                  <div className={`rounded-opt-md ${chipSurface} px-3 py-2 space-y-1.5 min-w-0`}>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                      <span className="text-[11px] font-medium text-ink-primary">
+                        受影响外部文件（{totalImpactedFiles}）
+                      </span>
+                      {truncatedImpacted > 0 ? (
+                        <span className="text-[10px] text-ink-muted whitespace-nowrap">
+                          +{truncatedImpacted} 未展开
+                        </span>
+                      ) : null}
+                    </div>
+                    <ul className="space-y-1 min-w-0">
+                      {impactedFiles.map((file, idx) => {
+                        const symbols = Array.isArray(file.symbols)
+                          ? file.symbols.filter(
+                              (s): s is string => typeof s === 'string' && s.length > 0,
+                            )
+                          : [];
+                        const symbolsSummary = symbols.slice(0, 4).join(', ');
+                        const hits =
+                          typeof file.hits === 'number' && Number.isFinite(file.hits) ? file.hits : 0;
+                        const filePath = typeof file.path === 'string' ? file.path : '';
+                        return (
+                          <li
+                            key={`${filePath}-${idx}`}
+                            className="flex items-center justify-between gap-2 min-w-0"
+                          >
+                            <span
+                              className="min-w-0 truncate font-mono text-[10px] text-ink-secondary"
+                              title={filePath}
+                            >
+                              {filePath}
+                            </span>
+                            <span className="flex items-center gap-1.5 shrink-0 min-w-0">
+                              {symbolsSummary ? (
+                                <span
+                                  className="max-w-[180px] truncate font-mono text-[10px] text-ink-muted"
+                                  title={symbols.join(', ')}
+                                >
+                                  {symbolsSummary}
+                                </span>
+                              ) : null}
+                              <span className="shrink-0 text-[10px] text-ink-muted optical-tabular whitespace-nowrap">
+                                {hits}处
+                              </span>
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -817,56 +1395,20 @@ export function LogDiffViewer({
                   className="min-h-0 flex-1"
                   viewportClassName="h-full pr-2 pb-1"
                 >
-                  <div className={`rounded-opt-md ${chipSurface} px-3 py-2.5`}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} animate-pulse`}
-                        aria-hidden="true"
-                      />
-                      <span
-                        className="text-xs font-medium text-ink-primary truncate"
-                        title={job.current_activity || undefined}
-                      >
-                        {job.current_activity || '正在初始化外部子代理…'}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0 text-[11px] text-ink-muted optical-tabular">
-                      <span className="font-mono">{formatElapsed(job.created_at, nowMs)}</span>
-                      {typeof job.steps_count === 'number' && job.steps_count > 0 ? (
-                        <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary">
-                          第 {job.steps_count} 步
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                  {recentActivities.length > 0 ? (
-                    <div className="pt-2 space-y-1">
-                      {recentActivities.map((act, idx) => (
-                        <div
-                          key={`${act.step ?? 'x'}-${idx}`}
-                          className="flex items-start gap-2 text-[11px] leading-snug"
-                        >
-                          <span className="shrink-0 rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-mono text-ink-muted optical-tabular">
-                            {act.step !== null && act.step !== undefined ? `#${act.step}` : '活动'}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div
-                              className="text-ink-secondary truncate"
-                              title={typeof act.title === 'string' ? act.title : undefined}
-                            >
-                              {typeof act.title === 'string' ? act.title : ''}
-                            </div>
-                            {typeof act.detail === 'string' && act.detail ? (
-                              <div className="text-[10px] font-mono text-ink-subtle truncate" title={act.detail}>
-                                {act.detail}
-                              </div>
-                            ) : null}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
+                  <div className={`min-w-0 rounded-opt-md ${chipSurface} px-3 py-2.5`}>
+                    <LiveActivityHeader job={job} nowMs={nowMs} />
+                    {summaryActivityEvents.length > 0 ? (
+                      <div className="min-w-0 pt-2 space-y-1">
+                        {summaryActivityEvents.map((ev, idx) => (
+                          <ActivityEventRow
+                            key={`${ev.index ?? idx}-${ev.kind}-${ev.step ?? 'x'}-${ev.timestamp_ms ?? idx}`}
+                            event={ev}
+                            embedded={embedded}
+                            compact
+                          />
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 </OpticalScrollArea>
               ) : (
@@ -930,14 +1472,14 @@ export function LogDiffViewer({
               </div>
             ) : null}
 
-            {fileList.length > 0 ? (
+            {sortedFileList.length > 0 ? (
               <div className="shrink-0 pt-2.5 space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-ink-muted">变更文件</span>
-                  {parsedDiff.totalAdded > 0 || parsedDiff.totalDeleted > 0 ? (
+                  {summaryAdded > 0 || summaryDeleted > 0 ? (
                     <span className="text-[11px] font-mono optical-tabular flex items-center gap-1.5">
-                      <span className="text-status-success">+{parsedDiff.totalAdded}</span>
-                      <span className="text-status-danger">-{parsedDiff.totalDeleted}</span>
+                      <span className="text-status-success">+{summaryAdded}</span>
+                      <span className="text-status-danger">-{summaryDeleted}</span>
                     </span>
                   ) : null}
                 </div>
@@ -947,21 +1489,39 @@ export function LogDiffViewer({
                   className={`rounded-opt-md ${chipSurface} overflow-hidden`}
                   viewportClassName={`${expandedCode ? 'max-h-[140px]' : 'max-h-[82px]'} divide-y divide-divider`}
                 >
-                  {fileList.map((filePath) => {
+                  {sortedFileList.map((filePath) => {
                     const stats = parsedDiff.byPath[filePath];
+                    const fpFile =
+                      fingerprintByPath.get(filePath) ?? fingerprintByPath.get(normalizeReviewPath(filePath));
                     const kind = stats ? kindLabel(stats.kind) : null;
+                    const isOutOfScope = outOfScopeSet.has(normalizeReviewPath(filePath));
+                    const resolvedAdded = fpFile ? fpFile.added : stats ? stats.added : null;
+                    const resolvedDeleted = fpFile ? fpFile.deleted : stats ? stats.deleted : null;
                     return (
                       <button
                         key={filePath}
                         type="button"
                         onClick={() => handleJumpToFile(filePath)}
-                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-surface-hover transition-colors cursor-pointer"
+                        className={`relative w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-surface-hover transition-colors cursor-pointer ${
+                          isOutOfScope ? 'bg-status-warning/5' : ''
+                        }`}
                         title={`查看 ${filePath} 差异`}
                       >
+                        {isOutOfScope ? (
+                          <span
+                            className="absolute inset-y-0 left-0 w-0.5 bg-status-warning"
+                            aria-hidden="true"
+                          />
+                        ) : null}
                         <div className="flex items-center gap-1.5 min-w-0">
                           {kind ? (
                             <span className={`text-[10px] font-medium shrink-0 ${kind.cls}`}>
                               {kind.tag}
+                            </span>
+                          ) : null}
+                          {isOutOfScope ? (
+                            <span className="shrink-0 rounded-opt-sm bg-status-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-status-warning whitespace-nowrap">
+                              越界
                             </span>
                           ) : null}
                           <span className="text-[11px] font-mono text-ink-secondary truncate">
@@ -970,13 +1530,16 @@ export function LogDiffViewer({
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
-                          {stats ? (
+                          {resolvedAdded !== null && resolvedDeleted !== null ? (
                             <>
                               <span className="text-[10px] font-mono optical-tabular whitespace-nowrap">
-                                <span className="text-status-success">+{stats.added}</span>{' '}
-                                <span className="text-status-danger">-{stats.deleted}</span>
+                                <span className="text-status-success">+{resolvedAdded}</span>{' '}
+                                <span className="text-status-danger">-{resolvedDeleted}</span>
                               </span>
-                              <ChangeMagnitudeBar added={stats.added} deleted={stats.deleted} />
+                              <ChangeMagnitudeBar
+                                added={resolvedAdded}
+                                deleted={resolvedDeleted}
+                              />
                             </>
                           ) : diffLoading ? (
                             <span className="text-[10px] text-ink-subtle">统计中…</span>
@@ -1002,19 +1565,20 @@ export function LogDiffViewer({
                 showRawFallback ? 'font-mono text-ink-secondary leading-relaxed' : ''
               }`}
             >
-              {visibleTimelineEvents.length > 0 ? (
-                <div className="space-y-1.5 pb-4">
-                  {reversedTimelineEvents.map((ev, reversedIdx) => {
-                    const absoluteIdx =
-                      timelineSliceOffset + (visibleTimelineEvents.length - 1 - reversedIdx);
-                    return (
-                      <ActivityEventRow
-                        key={`${ev.index ?? absoluteIdx}-${absoluteIdx}`}
-                        event={ev}
-                        embedded={embedded}
-                      />
-                    );
-                  })}
+              {isActiveJob ? (
+                <div className={`mb-2 rounded-opt-md ${chipSurface} px-2.5 py-2 font-sans`}>
+                  <LiveActivityHeader job={job} nowMs={nowMs} />
+                </div>
+              ) : null}
+              {orderedTimelineEvents.length > 0 ? (
+                <div className="min-w-0 space-y-1.5 pb-4">
+                  {orderedTimelineEvents.map((ev, orderedIdx) => (
+                    <ActivityEventRow
+                      key={`${ev.index ?? orderedIdx}-${ev.kind}-${ev.step ?? 'x'}-${ev.timestamp_ms ?? orderedIdx}`}
+                      event={ev}
+                      embedded={embedded}
+                    />
+                  ))}
                   {hiddenTimelineCount > 0 ? (
                     <div className="flex justify-center pt-1">
                       <button
@@ -1084,8 +1648,9 @@ export function LogDiffViewer({
                   </span>
                 </button>
 
-                {parsedDiff.files.map((file) => {
+                {orderedParsedFiles.map((file) => {
                   const isActive = selectedFile === file.path;
+                  const isOutOfScope = outOfScopeSet.has(normalizeReviewPath(file.path));
                   return (
                     <button
                       key={file.path}
@@ -1096,8 +1661,19 @@ export function LogDiffViewer({
                         isActive
                           ? 'optical-btn-primary font-medium'
                           : 'optical-btn-ghost text-ink-secondary hover:text-ink-primary'
-                      }`}
+                      } ${isOutOfScope ? 'ring-1 ring-inset ring-status-warning/50' : ''}`}
                     >
+                      {isOutOfScope ? (
+                        <span
+                          className={`rounded-full px-1 py-0.5 text-[9px] font-medium leading-none whitespace-nowrap ${
+                            isActive
+                              ? 'bg-status-warning/20 text-inherit'
+                              : 'bg-status-warning/15 text-status-warning'
+                          }`}
+                        >
+                          越界
+                        </span>
+                      ) : null}
                       <span className="font-mono">{file.basename}</span>
                       <span className="font-mono text-[10px] optical-tabular">
                         <span className={isActive ? '' : 'text-status-success'}>+{file.added}</span>{' '}
@@ -1130,15 +1706,32 @@ export function LogDiffViewer({
 
                   {visibleDiffFiles.map((file) => {
                     const kind = kindLabel(file.kind);
+                    const isOutOfScope = outOfScopeSet.has(normalizeReviewPath(file.path));
                     return (
-                      <div key={file.path} className={`rounded-opt-md ${chipSurface} overflow-hidden`}>
+                      <div
+                        key={file.path}
+                        className={`rounded-opt-md ${chipSurface} overflow-hidden ${
+                          isOutOfScope ? 'ring-1 ring-inset ring-status-warning/40' : ''
+                        }`}
+                      >
                         <div
-                          className={`sticky top-0 z-10 flex items-center justify-between gap-2 px-2.5 py-1.5 ${fileHeaderSurface} border-b border-divider font-sans`}
+                          className={`relative sticky top-0 z-10 flex items-center justify-between gap-2 px-2.5 py-1.5 ${fileHeaderSurface} border-b border-divider font-sans`}
                         >
+                          {isOutOfScope ? (
+                            <span
+                              className="absolute inset-y-0 left-0 w-0.5 bg-status-warning"
+                              aria-hidden="true"
+                            />
+                          ) : null}
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span className={`text-[10px] font-medium shrink-0 ${kind.cls}`}>
                               {kind.tag}
                             </span>
+                            {isOutOfScope ? (
+                              <span className="shrink-0 rounded-opt-sm border border-status-warning/40 bg-status-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-status-warning whitespace-nowrap">
+                                越界
+                              </span>
+                            ) : null}
                             <span className="font-mono text-[11px] text-ink-primary truncate" title={file.path}>
                               {file.path}
                             </span>

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { turnoutApi, TurnoutApiError, type HostSurface } from './api';
-import { ConflictDialog, type ConflictDialogState } from './components/ConflictDialog';
+import {
+  ConflictDialog,
+  type ConflictDialogState,
+  type ForceDialogReason,
+} from './components/ConflictDialog';
 import { InlineJobCard } from './components/InlineJobCard';
 import { JobListPanel, groupJobEntries } from './components/JobListPanel';
 import { LogDiffViewer, type ViewerTab } from './components/LogDiffViewer';
@@ -19,6 +23,7 @@ import {
   useOpticalConfig,
 } from './optical/react/index';
 import type {
+  AcceptancePolicy,
   ApplyPolicy,
   ConversationSummary,
   DelegationLevel,
@@ -27,6 +32,7 @@ import type {
   JobRecord,
   LogEvent,
   SaveSettingsArgs,
+  StaticCheckIssue,
   UiStateResponse,
   ViewMode,
   WorkspaceSummary,
@@ -52,12 +58,38 @@ const SCOPE_OPTIONS = [
 
 const SCOPE_PICKER_WIDTH_CLASS = 'w-[192px] min-w-0 overflow-hidden';
 
+const ACCEPTANCE_POLICY_LABELS: Record<AcceptancePolicy, string> = {
+  auto: '智能',
+  fast: '极速',
+  standard: '常规',
+  strict: '严格',
+};
+
 function normalizePathKey(p?: string | null): string {
   return (p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
 function shortConvId(id: string): string {
   return `#${id.slice(0, 8)}`;
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function asStaticIssues(value: unknown): StaticCheckIssue[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is StaticCheckIssue => {
+    if (!item || typeof item !== 'object') return false;
+    const record = item as Record<string, unknown>;
+    return (
+      typeof record.path === 'string' &&
+      typeof record.kind === 'string' &&
+      typeof record.line === 'number' &&
+      typeof record.message === 'string'
+    );
+  });
 }
 
 function repoBaseName(p?: string | null): string {
@@ -155,6 +187,25 @@ function findConversationRoot(
 }
 
 const PAGE_STEP = 10;
+const MAX_LOG_DRAIN_CHUNKS = 16;
+const LOG_TAIL_DEFAULT_BYTES = 65536;
+const LOG_DRAIN_CHUNK_BYTES = 262144;
+
+type LogCacheEntry = {
+  text: string;
+  offset: number;
+  events?: LogEvent[];
+  eof?: boolean;
+  terminalSynced?: boolean;
+};
+
+function isActiveJobStatus(status: string | null | undefined): boolean {
+  return status === 'running' || status === 'queued';
+}
+
+function isTerminalJobStatus(status: string | null | undefined): boolean {
+  return !isActiveJobStatus(status);
+}
 
 export function App() {
   const { updateConfig } = useOpticalConfig();
@@ -179,9 +230,7 @@ export function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Per-job caches so collapsing accordion cards keep stable content mid-close (zero jump)
-  const [logsByJob, setLogsByJob] = useState<
-    Record<string, { text: string; offset: number; events?: LogEvent[] }>
-  >({});
+  const [logsByJob, setLogsByJob] = useState<Record<string, LogCacheEntry>>({});
   const [logLoadingId, setLogLoadingId] = useState<string | null>(null);
   const [diffsByJob, setDiffsByJob] = useState<Record<string, DiffResponse>>({});
   const [diffLoadingId, setDiffLoadingId] = useState<string | null>(null);
@@ -216,6 +265,9 @@ export function App() {
   const logQueuesRef = useRef<Record<string, Promise<void>>>({});
   const logSeqRef = useRef(0);
   const logAppliedSeqRef = useRef<Record<string, number>>({});
+  const logInFlightRef = useRef<Record<string, boolean>>({});
+  const logPendingFollowupRef = useRef<Record<string, boolean>>({});
+  const loadLogsRef = useRef<(jobId: string, reset: boolean) => Promise<void>>(async () => {});
   const activeLogJobIdRef = useRef<string | null>(null);
   const manualTabJobIdRef = useRef<string | null>(null);
 
@@ -761,31 +813,74 @@ export function App() {
 
   const loadLogs = useCallback(
     async (jobId: string, reset: boolean) => {
+      if (logInFlightRef.current[jobId]) {
+        logPendingFollowupRef.current[jobId] = true;
+        return;
+      }
+      logInFlightRef.current[jobId] = true;
       const seq = ++logSeqRef.current;
       const prevQueue = logQueuesRef.current[jobId] ?? Promise.resolve();
       const task = prevQueue
         .catch(() => undefined)
         .then(async () => {
-          // Active job_id guard: skip work queued for a job that is no longer active.
           if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
           setLogLoadingId(jobId);
           try {
-            const currentOffset = reset ? 0 : (logsByJobRef.current[jobId]?.offset ?? 0);
-            const res = await turnoutApi.tailLog(jobId, currentOffset);
-            // Guard stale/out-of-order responses (e.g. an older reset landing after newer logs).
-            if (seq < (logAppliedSeqRef.current[jobId] ?? 0)) return;
-            if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
-            logAppliedSeqRef.current[jobId] = seq;
-            const existing = logsByJobRef.current[jobId];
-            const shrunk = !reset && res.next_offset < currentOffset;
-            const nextEntry = {
-              text: reset || shrunk ? (res.chunk || '') : (existing?.text ?? '') + (res.chunk || ''),
-              offset: res.next_offset,
-              events: res.events ?? (reset || shrunk ? undefined : existing?.events),
-            };
-            const nextMap = { ...logsByJobRef.current, [jobId]: nextEntry };
-            logsByJobRef.current = nextMap;
-            setLogsByJob(nextMap);
+            const initialExisting = logsByJobRef.current[jobId];
+            let offset = reset ? 0 : (initialExisting?.offset ?? 0);
+            let accumText = reset ? '' : (initialExisting?.text ?? '');
+            let accumEvents: LogEvent[] | undefined = reset ? undefined : initialExisting?.events;
+            let lastStatus: string | null = null;
+            let lastEof = initialExisting?.eof ?? true;
+            let progressed = false;
+
+            for (let chunkIdx = 0; chunkIdx < MAX_LOG_DRAIN_CHUNKS; chunkIdx += 1) {
+              if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
+              const res = await turnoutApi.tailLog(
+                jobId,
+                offset,
+                chunkIdx === 0 ? LOG_TAIL_DEFAULT_BYTES : LOG_DRAIN_CHUNK_BYTES,
+              );
+              // Guard stale/out-of-order responses (e.g. an older reset landing after newer logs).
+              if (seq < (logAppliedSeqRef.current[jobId] ?? 0)) return;
+              if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
+              logAppliedSeqRef.current[jobId] = seq;
+
+              const prevOffset = offset;
+              const shrunk = !reset && res.next_offset < prevOffset;
+              if (shrunk) {
+                accumText = '';
+                accumEvents = undefined;
+              }
+              accumText += res.chunk || '';
+              accumEvents = res.events ?? accumEvents;
+              const eof = res.eof ?? true;
+              lastStatus = res.status ?? null;
+              lastEof = eof;
+              const nextEntry: LogCacheEntry = {
+                text: accumText,
+                offset: res.next_offset,
+                events: accumEvents,
+                eof,
+                terminalSynced: isTerminalJobStatus(res.status) && eof,
+              };
+              const nextMap = { ...logsByJobRef.current, [jobId]: nextEntry };
+              logsByJobRef.current = nextMap;
+              setLogsByJob(nextMap);
+
+              offset = res.next_offset;
+              if (offset > prevOffset) progressed = true;
+              if (eof) break;
+              // Drain remaining chunks for initial loads / finalized logs (large logs > 64KB),
+              // bounded per call so streaming jobs still append incrementally.
+              if (!(reset || isTerminalJobStatus(res.status))) break;
+              if (offset <= prevOffset) break;
+            }
+
+            // Terminal job still not at EOF after the bounded drain: schedule one clean follow-up.
+            if (!lastEof && progressed && isTerminalJobStatus(lastStatus)) {
+              logPendingFollowupRef.current[jobId] = true;
+            }
           } catch (err) {
             if (activeLogJobIdRef.current && activeLogJobIdRef.current !== jobId) return;
             pushToast('error', '读取日志失败', err instanceof Error ? err.message : String(err));
@@ -794,10 +889,21 @@ export function App() {
           }
         });
       logQueuesRef.current[jobId] = task;
-      await task;
+      try {
+        await task;
+      } finally {
+        logInFlightRef.current[jobId] = false;
+        if (logPendingFollowupRef.current[jobId]) {
+          logPendingFollowupRef.current[jobId] = false;
+          window.setTimeout(() => {
+            void loadLogsRef.current(jobId, false);
+          }, 250);
+        }
+      }
     },
     [pushToast],
   );
+  loadLogsRef.current = loadLogs;
 
   const loadDiff = useCallback(
     async (jobId: string) => {
@@ -814,13 +920,10 @@ export function App() {
     [pushToast],
   );
 
-  // Lazily populate logs/diff when the active inspected job changes
+  // Lazily populate diff when the active inspected job or its live state changes
   useEffect(() => {
     if (!activeInspectedJob?.job_id) return;
     const jid = activeInspectedJob.job_id;
-    if (viewerTab === 'logs' && !logsByJobRef.current[jid]) {
-      void loadLogs(jid, true);
-    }
     if (
       (viewerTab === 'diff' || (activeInspectedJob.changed_files?.length ?? 0) > 0) &&
       !diffsByJob[jid]
@@ -828,7 +931,54 @@ export function App() {
       void loadDiff(jid);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeInspectedJob?.job_id]);
+  }, [
+    activeInspectedJob?.job_id,
+    activeInspectedJob?.status,
+    activeInspectedJob?.steps_count,
+    activeInspectedJob?.last_activity_at,
+    activeInspectedJob?.current_activity,
+    activeInspectedJob?.recent_activities?.length,
+  ]);
+
+  // Unified log sync + incremental streaming while viewing logs of the active job.
+  // - Initial load / large terminal drain: reset on miss, bounded multi-chunk drain.
+  // - Active job: 1.6s incremental polling (1 chunk per poll) while visible.
+  useEffect(() => {
+    const jid = activeInspectedJob?.job_id;
+    if (viewerTab !== 'logs' || !jid) return;
+    const status = activeInspectedJob.status;
+    const cached = logsByJobRef.current[jid];
+    if (!cached || isActiveJobStatus(status) || !cached.terminalSynced || cached.eof === false) {
+      if (document.visibilityState === 'visible') {
+        void loadLogs(jid, !cached);
+      }
+    }
+    if (!isActiveJobStatus(status)) return;
+    const sync = () => {
+      if (document.visibilityState === 'hidden') return;
+      void loadLogs(jid, false);
+    };
+    const timer = window.setInterval(sync, 1600);
+    const onWake = () => {
+      sync();
+    };
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('focus', onWake);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeInspectedJob?.job_id,
+    activeInspectedJob?.status,
+    activeInspectedJob?.steps_count,
+    activeInspectedJob?.last_activity_at,
+    activeInspectedJob?.current_activity,
+    activeInspectedJob?.recent_activities?.length,
+    viewerTab,
+  ]);
 
   const handleTabChange = useCallback(
     (tab: ViewerTab) => {
@@ -839,26 +989,18 @@ export function App() {
       setViewerTab(tab);
       if (!activeInspectedJob?.job_id) return;
       const jid = activeInspectedJob.job_id;
-      if (tab === 'logs' && !logsByJobRef.current[jid]) {
-        void loadLogs(jid, true);
-      } else if (tab === 'diff' && !diffsByJob[jid]) {
+      if (tab === 'diff' && !diffsByJob[jid]) {
         void loadDiff(jid);
       }
     },
-    [activeInspectedJob?.job_id, diffsByJob, isInlineMode, loadDiff, loadLogs, state?.view_mode],
+    [
+      activeInspectedJob?.job_id,
+      diffsByJob,
+      isInlineMode,
+      loadDiff,
+      state?.view_mode,
+    ],
   );
-
-  // Incremental log streaming while viewing logs of a running job
-  useEffect(() => {
-    const jid = activeInspectedJob?.job_id;
-    const status = activeInspectedJob?.status;
-    if (viewerTab !== 'logs' || !jid) return;
-    if (status !== 'running' && status !== 'queued') return;
-    const timer = window.setInterval(() => {
-      void loadLogs(jid, false);
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [loadLogs, activeInspectedJob?.job_id, activeInspectedJob?.status, viewerTab]);
 
   // Smart default tab per followed job in Monitor View (preserve manual choices on same job)
   useEffect(() => {
@@ -872,17 +1014,15 @@ export function App() {
         ? 'logs'
         : 'summary';
     setViewerTab(targetTab);
-    if (targetTab === 'logs') {
-      void loadLogs(jid, false);
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isInlineMode, state?.view_mode, monitorSelectedJob?.job_id, loadLogs]);
+  }, [isInlineMode, state?.view_mode, monitorSelectedJob?.job_id]);
 
   const handleSetModes = useCallback(
     async (params: {
       dispatch_mode?: DispatchMode;
       delegation_level?: DelegationLevel;
       apply_policy?: ApplyPolicy;
+      acceptance_policy?: AcceptancePolicy;
       view_mode?: ViewMode;
     }) => {
       try {
@@ -894,11 +1034,17 @@ export function App() {
                 dispatch_mode: res.dispatch_mode,
                 delegation_level: res.delegation_level ?? prev.delegation_level,
                 apply_policy: res.apply_policy ?? prev.apply_policy,
+                acceptance_policy: res.acceptance_policy ?? prev.acceptance_policy,
                 view_mode: res.view_mode,
               }
             : prev,
         );
-        if (params.apply_policy) {
+        if (params.acceptance_policy) {
+          pushToast(
+            'success',
+            `验收策略已设为「${ACCEPTANCE_POLICY_LABELS[params.acceptance_policy]}」`,
+          );
+        } else if (params.apply_policy) {
           pushToast(
             'success',
             params.apply_policy === 'auto_apply'
@@ -1024,8 +1170,26 @@ export function App() {
           setConflictDialog({
             action: 'apply',
             jobId,
+            reason: 'conflict',
             message: err.message,
             conflicts: err.conflicts ?? [],
+          });
+        } else if (err instanceof TurnoutApiError && err.code === 'OUT_OF_SCOPE_EDIT') {
+          setConflictDialog({
+            action: 'apply',
+            jobId,
+            reason: 'out_of_scope',
+            message: err.message,
+            conflicts: asStringArray(err.details?.out_of_scope_files),
+          });
+        } else if (err instanceof TurnoutApiError && err.code === 'STATIC_CHECK_FAILED') {
+          setConflictDialog({
+            action: 'apply',
+            jobId,
+            reason: 'static_check',
+            message: err.message,
+            conflicts: [],
+            issues: asStaticIssues(err.details?.issues),
           });
         } else {
           pushToast('error', '应用失败', err instanceof Error ? err.message : String(err));
@@ -1088,6 +1252,7 @@ export function App() {
       setBusySwarmId(swarmId);
       try {
         await turnoutApi.swarmAction(swarmId, action, force);
+        setConflictDialog(null);
         if (action === 'stop') {
           pushToast('info', '已停止蜂群批次', '批次内活动任务已终止');
         } else if (action === 'apply') {
@@ -1099,7 +1264,36 @@ export function App() {
         }
         await refreshState(undefined, true);
       } catch (err) {
-        if (err instanceof TurnoutApiError && err.code === 'SWARM_APPLY_CONFLICT') {
+        if (
+          action === 'apply' &&
+          err instanceof TurnoutApiError &&
+          (err.code === 'SWARM_APPLY_CONFLICT' ||
+            err.code === 'OUT_OF_SCOPE_EDIT' ||
+            err.code === 'STATIC_CHECK_FAILED')
+        ) {
+          const reason: ForceDialogReason =
+            err.code === 'OUT_OF_SCOPE_EDIT'
+              ? 'out_of_scope'
+              : err.code === 'STATIC_CHECK_FAILED'
+                ? 'static_check'
+                : 'conflict';
+          const outOfScopeFiles = asStringArray(err.details?.out_of_scope_files);
+          const conflicts =
+            outOfScopeFiles.length > 0
+              ? outOfScopeFiles
+              : err.conflicts && err.conflicts.length > 0
+                ? err.conflicts
+                : asStringArray(err.details?.conflicts);
+          setConflictDialog({
+            action: 'apply',
+            jobId: String(err.details?.failed_job_id ?? ''),
+            swarmId,
+            reason,
+            message: err.message,
+            conflicts,
+            issues: reason === 'static_check' ? asStaticIssues(err.details?.issues) : undefined,
+          });
+        } else if (err instanceof TurnoutApiError && err.code === 'SWARM_APPLY_CONFLICT') {
           const conflicts = err.conflicts ?? [];
           const conflictDetail =
             conflicts.length > 0
@@ -1134,7 +1328,9 @@ export function App() {
     if (!conflictDialog) return;
     setConflictBusy(true);
     try {
-      if (conflictDialog.action === 'apply') {
+      if (conflictDialog.swarmId) {
+        await handleSwarmAction(conflictDialog.swarmId, conflictDialog.action, true);
+      } else if (conflictDialog.action === 'apply') {
         await handleApplyJob(conflictDialog.jobId, true);
       } else {
         await handleUndoJob(conflictDialog.jobId, true);
@@ -1142,7 +1338,7 @@ export function App() {
     } finally {
       setConflictBusy(false);
     }
-  }, [conflictDialog, handleApplyJob, handleUndoJob]);
+  }, [conflictDialog, handleApplyJob, handleUndoJob, handleSwarmAction]);
 
   const readyBackends = useMemo(
     () => (state?.backends ?? []).filter((b) => b.enabled && b.available),
@@ -1716,6 +1912,7 @@ export function App() {
         dispatchMode={state?.dispatch_mode}
         delegationLevel={state?.delegation_level}
         applyPolicy={state?.apply_policy}
+        acceptancePolicy={state?.acceptance_policy ?? 'auto'}
         modelChoices={modelChoices}
         modelsLoading={modelsLoading}
         saving={savingSettings}

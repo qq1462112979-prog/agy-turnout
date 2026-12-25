@@ -4,6 +4,7 @@
   "delegation_level": "balanced",
   "view_mode": "minimal",
   "apply_policy": "review",
+  "acceptance_policy": "auto",
   "default_backend": "auto",
   "routing": {
     "cheap": {

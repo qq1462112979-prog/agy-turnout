@@ -959,6 +959,29 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual([e["detail"] for e in sliced], ["second plain line", "third plain line"])
         self.assertEqual(adapters.parse_backend_log_events("mystery_backend", raw, limit=0), [])
 
+    def test_parse_log_events_preserve_long_text_output(self) -> None:
+        import json
+
+        from server.adapters.dsh import DshAdapter
+        from server.adapters.opencode import OpenCodeAdapter
+
+        long_text = "A" * 12000
+        self.assertGreater(len(long_text), 1500)
+
+        oc_events = OpenCodeAdapter().parse_log_events(
+            json.dumps({"type": "text", "part": {"text": long_text}}), limit=10
+        )
+        self.assertEqual(len(oc_events), 1)
+        self.assertEqual(oc_events[0]["kind"], "text")
+        self.assertEqual(oc_events[0]["detail"], long_text)
+
+        dsh_events = DshAdapter().parse_log_events(
+            json.dumps({"type": "final", "text": long_text}), limit=10
+        )
+        self.assertEqual(len(dsh_events), 1)
+        self.assertEqual(dsh_events[0]["kind"], "text")
+        self.assertEqual(dsh_events[0]["detail"], long_text)
+
     def test_truncate_summary_strict_bound_and_clean_start(self) -> None:
         import re
 

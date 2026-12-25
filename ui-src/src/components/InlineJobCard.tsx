@@ -4,8 +4,9 @@ import {
   canApplyJob,
   canDiscardJob,
   canUndoJob,
-  formatDuration,
   formatCacheHitRate,
+  formatDiffStatCompact,
+  formatDuration,
   formatElapsed,
   formatErrorBadge,
   formatFullTimestamp,
@@ -13,6 +14,8 @@ import {
   formatTimestamp,
   formatTokens,
   formatTps,
+  getAcceptanceBadgeClass,
+  getAcceptanceBadges,
   getJobCacheHitRate,
   getJobCacheReadTokens,
   getJobNonCacheTokens,
@@ -136,11 +139,13 @@ export function InlineJobCard({
   const cacheHitRate = getJobCacheHitRate(job);
   const hasFooterActions = showStop || showApply || showUndo || showDiscard || showForceRecover;
   const changedCount = job.changed_files?.length ?? 0;
+  const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
+  const riskBadges = getAcceptanceBadges(job);
   const ts = job.finished_at ?? job.created_at;
   const tsShort = formatTimestamp(ts);
   const tsFull = formatFullTimestamp(ts);
   const headline = (job.prompt_preview || job.prompt || '').replace(/\s+/g, ' ').trim();
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
   const errorBadgeClass =
     job.status === 'timed_out' || job.timeout_reason
       ? 'bg-status-warning/10 text-status-warning'
@@ -156,26 +161,42 @@ export function InlineJobCard({
     >
       <header className="px-3.5 py-2.5 space-y-1.5">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
                 isActiveRun ? 'animate-pulse' : ''
               }`}
               aria-hidden="true"
             />
-            <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
+            <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
               {meta.label}
             </span>
             {errorBadge ? (
               <span
-                className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
+                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
               >
                 {errorBadge}
               </span>
             ) : null}
+            {riskBadges.map((badge) => (
+              <span
+                key={badge.key}
+                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
+              >
+                {badge.label}
+              </span>
+            ))}
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>
+            {diffStat ? (
+              <span
+                className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap"
+                title="改动指纹"
+              >
+                {diffStat}
+              </span>
+            ) : null}
             {showForceRecover ? (
               <span
                 className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
@@ -192,7 +213,7 @@ export function InlineJobCard({
                 {tsShort}
               </span>
             ) : null}
-            <span className="font-mono text-[10px] text-ink-subtle optical-tabular truncate">
+            <span className="min-w-0 truncate font-mono text-[10px] text-ink-subtle optical-tabular">
               #{formatShortId(job.job_id)}
             </span>
           </div>
@@ -207,7 +228,7 @@ export function InlineJobCard({
               {' · '}
               {formatJobTokens(job)}
               {cacheHitRate !== null ? ` · 命中 ${formatCacheHitRate(cacheHitRate)}` : ''}
-              {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
+              {changedCount > 0 && !diffStat ? ` · ${changedCount} 文件` : ''}
             </span>
             {onOpenFullPanel ? (
               <button

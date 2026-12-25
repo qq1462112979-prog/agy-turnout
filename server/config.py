@@ -19,6 +19,8 @@ VALID_DISPATCH_MODES = ("auto", "manual")
 VALID_VIEW_MODES = ("minimal", "monitor")
 VALID_DELEGATION_LEVELS = ("conservative", "balanced", "aggressive", "max")
 VALID_APPLY_POLICIES = ("review", "auto_apply")
+VALID_ACCEPTANCE_POLICIES = ("fast", "standard", "strict", "auto")
+DEFAULT_ACCEPTANCE_POLICY = "auto"
 VALID_ROUTING_SLOTS = ("cheap", "strong", "ro")
 VALID_WORKTREE_BASES = ("workspace", "head")
 DEFAULT_WORKTREE_BASE = "workspace"
@@ -37,10 +39,10 @@ TASK_TYPE_OUTPUT_PROTOCOLS: dict[str, str] = {
 RECURSION_DEPTH_ENV = "AGY_TURNOUT_DEPTH"
 DEFAULT_MAX_RECURSION_DEPTH = 1
 DELEGATION_LEVEL_POLICIES: dict[str, str] = {
-    "conservative": "Keep <=3-file reads, <=120-line edits, and native research in main session; delegate only isolated >120-line modules/docs/tests via tier='cheap'; trust user cheap/strong config",
-    "balanced": "Keep <=3-file targeted reads and <=30-line pinpoint edits in main session; offload 4+ file read-only exploration (mode='ro', replacing native research) and >40-line scoped 1-3 file edits/tests/reviews via tier='cheap'/'strong' per user config",
-    "aggressive": "Keep <=2-file reads and <=30-line pinpoint edits in main session; proactively offload 4+ file reading/reviews (mode='ro', replacing native research) and batch parallel >30-line coding/test/doc tasks via tier='cheap'/'strong' per user config",
-    "max": "Tech Lead mode: reserve main session for architecture, task splitting, <=20-line pinpoint tweaks, verification, and fallback; offload nearly all 4+ file reading/tracing/reviews (mode='ro', replacing native research) and coding/tests via tier='cheap'/'strong' per user config",
+    "conservative": "Assist mode: keep all core source edits in main session (never line-gated); offload >3-file reads & research via mode='ro'; ask user before delegating >=3 core source files.",
+    "balanced": "Balanced mode: keep core source refactors in main session (never line-gated); offload >2-file reads & research via mode='ro' and >40-line peripheral test edits; ask user before delegating >=3 core source files.",
+    "aggressive": "Keep <=2-file reads and <=30-line edits in main session; offload 3+ file ro/reviews and parallel >30-line tasks; ask user before delegating >=3 core source files.",
+    "max": "Offload Max mode: reserve main session for plan/verify/<=30-line tweaks; offload reads, reviews, coding & tests via Turnout.",
 }
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
@@ -76,6 +78,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "delegation_level": "balanced",
     "view_mode": "minimal",
     "apply_policy": "review",
+    "acceptance_policy": DEFAULT_ACCEPTANCE_POLICY,
     "default_backend": "auto",
     "routing": copy.deepcopy(DEFAULT_ROUTING),
     "priority": [],
@@ -488,6 +491,8 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
         cfg["view_mode"] = DEFAULT_CONFIG["view_mode"]
     if cfg.get("apply_policy") not in VALID_APPLY_POLICIES:
         cfg["apply_policy"] = DEFAULT_CONFIG["apply_policy"]
+    if cfg.get("acceptance_policy") not in VALID_ACCEPTANCE_POLICIES:
+        cfg["acceptance_policy"] = DEFAULT_ACCEPTANCE_POLICY
     cfg["swarm"] = normalize_swarm_config(raw.get("swarm"))
     return cfg, True, path
 
@@ -505,6 +510,7 @@ def set_modes(
     apply_policy: str | None = None,
     data_dir: Path | None = None,
     swarm_intensity: str | None = None,
+    acceptance_policy: str | None = None,
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     with require_file_lock(ddir / "locks" / "config.lock", timeout_sec=10.0, resource_label="config.json"):
@@ -533,12 +539,17 @@ def set_modes(
             if swarm_intensity != "off":
                 cur_swarm["max_concurrency"] = SWARM_INTENSITY_DEFAULTS[swarm_intensity]
             cfg["swarm"] = cur_swarm
+        if acceptance_policy is not None:
+            if not isinstance(acceptance_policy, str) or acceptance_policy not in VALID_ACCEPTANCE_POLICIES:
+                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 acceptance_policy：{acceptance_policy}")
+            cfg["acceptance_policy"] = acceptance_policy
         save_config(cfg, ddir)
         return {
             "dispatch_mode": cfg["dispatch_mode"],
             "delegation_level": cfg["delegation_level"],
             "view_mode": cfg["view_mode"],
             "apply_policy": cfg.get("apply_policy", "review"),
+            "acceptance_policy": cfg.get("acceptance_policy", DEFAULT_ACCEPTANCE_POLICY),
             "swarm": cfg["swarm"],
             "config_path": str(path),
             "rules_sync": "skipped_pending_poc",
@@ -997,6 +1008,7 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
         "delegation_policy": policy,
         "view_mode": cfg["view_mode"],
         "apply_policy": cfg.get("apply_policy", "review"),
+        "acceptance_policy": cfg.get("acceptance_policy", DEFAULT_ACCEPTANCE_POLICY),
         "routing": normalize_routing(cfg.get("routing")),
         "swarm": normalize_swarm_config(cfg.get("swarm")),
         "limits": {
@@ -1018,7 +1030,6 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
 
 # Re-export dedicated secret vault module (single SSOT in server/secret_vault.py)
 from server.secret_vault import (  # noqa: E402, F401
-    ALLOWED_SECRET_KEYS,
     FORBIDDEN_ENV_KEYS,
     FORBIDDEN_ENV_PREFIXES,
     activate_secret_slot,

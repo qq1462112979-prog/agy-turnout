@@ -79,12 +79,26 @@ def get_allowed_secret_keys() -> frozenset[str]:
 def get_secret_specs() -> list[dict[str, Any]]:
     seen: set[str] = set()
     specs: list[dict[str, Any]] = []
-    for adapter in _REGISTRY.values():
+    for key, adapter in _REGISTRY.items():
         for spec in adapter.secret_keys:
             if spec.key not in seen:
                 seen.add(spec.key)
-                specs.append(spec.to_dict())
+                item = spec.to_dict()
+                item["backend"] = key
+                specs.append(item)
     return specs
+
+
+def infer_backend_for_secret_key(env_key: str) -> str:
+    """Return the owning adapter_type for a declared secret env_key, or '*' if generic."""
+    clean = str(env_key or "").strip().upper()
+    if not clean:
+        return "*"
+    for key, adapter in _REGISTRY.items():
+        for spec in adapter.secret_keys:
+            if spec.key.upper() == clean:
+                return key
+    return "*"
 
 
 def get_allowed_mode_options(adapter_type: str | None = None) -> set[str]:
@@ -427,6 +441,7 @@ __all__ = [
     "get_allowed_secret_keys",
     "get_default_backends_config",
     "get_secret_specs",
+    "infer_backend_for_secret_key",
     "inspect_backend_stream_line",
     "list_adapters",
     "list_models_for_backend",

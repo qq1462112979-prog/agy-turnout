@@ -27,3 +27,6 @@ worktrees/
 Thumbs.db
 .vscode/
 .idea/
+# repo-deployer (auto-generated)
+rdp-deploy.cmd
+.deployer.json

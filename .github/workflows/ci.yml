@@ -25,6 +25,12 @@ jobs:
       - name: Check version and config.example.json alignment
         run: python -c "import json, pathlib, server; from server.config import DEFAULT_CONFIG; root = pathlib.Path('.'); version = json.loads((root / 'plugin.json').read_text(encoding='utf-8'))['version']; example = json.loads((root / 'config.example.json').read_text(encoding='utf-8')); assert server.__version__ == version, (server.__version__, version); assert example == DEFAULT_CONFIG, 'config.example.json does not match DEFAULT_CONFIG'"
 
+      - name: Lightweight ruff lint (E/F, ignoring E501)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          python -m pip install ruff==0.8.4
+          ruff check --select E,F --ignore E501 server tests
+
       - name: Run unit test suite
         run: python -m unittest discover -s tests
 
@@ -49,3 +55,7 @@ jobs:
 
       - name: Typecheck and build ui/panel.html
         run: npm run build
+
+      - name: Verify committed ui/panel.html matches ui-src
+        working-directory: .
+        run: git diff --exit-code ui/panel.html

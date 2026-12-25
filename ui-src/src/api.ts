@@ -1,5 +1,6 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import type {
+  AcceptancePolicy,
   ActionConflictError,
   ApplyPolicy,
   ConversationSummary,
@@ -53,6 +54,13 @@ export function normalizeRouting(raw: unknown): RoutingConfig {
 }
 
 const SWARM_INTENSITIES: readonly SwarmIntensity[] = ['off', 'light', 'standard', 'turbo'];
+const ACCEPTANCE_POLICIES: readonly AcceptancePolicy[] = ['auto', 'fast', 'standard', 'strict'];
+
+function normalizeAcceptancePolicy(raw: unknown): AcceptancePolicy {
+  return typeof raw === 'string' && (ACCEPTANCE_POLICIES as readonly string[]).includes(raw)
+    ? (raw as AcceptancePolicy)
+    : 'auto';
+}
 
 export function normalizeSwarmConfig(raw: unknown): SwarmConfig {
   const defaults: SwarmConfig = {
@@ -197,6 +205,7 @@ const MOCK_STATE: UiStateResponse = {
   dispatch_mode: 'auto',
   delegation_level: 'balanced',
   apply_policy: 'review',
+  acceptance_policy: 'auto',
   routing: {
     cheap: { backend: 'auto', model: '' },
     strong: { backend: 'auto', model: '' },
@@ -569,6 +578,12 @@ class TurnoutBridge {
         MOCK_STATE.apply_policy = args.apply_policy;
       }
       if (
+        typeof args.acceptance_policy === 'string' &&
+        (ACCEPTANCE_POLICIES as readonly string[]).includes(args.acceptance_policy)
+      ) {
+        MOCK_STATE.acceptance_policy = args.acceptance_policy as AcceptancePolicy;
+      }
+      if (
         typeof args.swarm_intensity === 'string' &&
         (SWARM_INTENSITIES as readonly string[]).includes(args.swarm_intensity)
       ) {
@@ -579,6 +594,7 @@ class TurnoutBridge {
         dispatch_mode: MOCK_STATE.dispatch_mode,
         delegation_level: MOCK_STATE.delegation_level ?? 'balanced',
         apply_policy: MOCK_STATE.apply_policy ?? 'review',
+        acceptance_policy: normalizeAcceptancePolicy(MOCK_STATE.acceptance_policy),
         view_mode: MOCK_STATE.view_mode,
         ...(MOCK_STATE.swarm ? { swarm_intensity: MOCK_STATE.swarm.intensity } : {}),
       } as T;
@@ -714,6 +730,7 @@ class TurnoutBridge {
     }
     const res = await this.callTool<UiStateResponse>('turnout_ui_state', args);
     res.routing = normalizeRouting(res.routing);
+    res.acceptance_policy = normalizeAcceptancePolicy(res.acceptance_policy);
     if (!res.limits) {
       res.limits = {
         idle_timeout_sec: 90,
@@ -790,12 +807,14 @@ class TurnoutBridge {
     dispatch_mode?: DispatchMode;
     delegation_level?: DelegationLevel;
     apply_policy?: ApplyPolicy;
+    acceptance_policy?: AcceptancePolicy;
     swarm_intensity?: SwarmIntensity;
     view_mode?: ViewMode;
   }): Promise<{
     dispatch_mode: DispatchMode;
     delegation_level?: DelegationLevel;
     apply_policy?: ApplyPolicy;
+    acceptance_policy?: AcceptancePolicy;
     swarm_intensity?: SwarmIntensity;
     view_mode: ViewMode;
   }> {

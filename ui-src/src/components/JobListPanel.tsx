@@ -2,11 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { OpticalCollapse, OpticalScrollArea } from '../optical/react/index';
 import type { JobRecord, SwarmSummary } from '../types';
 import {
+  type AcceptanceBadge,
   canApplyJob,
   canDiscardJob,
   canUndoJob,
   copyTextSafe,
   formatCacheHitRate,
+  formatDiffStatCompact,
   formatDuration,
   formatElapsed,
   formatErrorBadge,
@@ -15,10 +17,13 @@ import {
   formatTimestamp,
   formatTokens,
   formatTps,
+  getAcceptanceBadgeClass,
+  getAcceptanceBadges,
   getJobCacheHitRate,
   getJobCacheReadTokens,
   getJobNonCacheTokens,
   getStatusMeta,
+  getSwarmRiskBadges,
   isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
@@ -87,6 +92,19 @@ function jobHeadline(job: JobRecord): string {
   if (job.status === 'running' || job.status === 'queued') return '正在后台执行…';
   if (job.error?.message) return job.error.message;
   return '无摘要输出';
+}
+
+function mergeJobRiskBadges(jobs: JobRecord[]): AcceptanceBadge[] {
+  const seen = new Set<string>();
+  const badges: AcceptanceBadge[] = [];
+  for (const job of jobs) {
+    for (const badge of getAcceptanceBadges(job)) {
+      if (seen.has(badge.key)) continue;
+      seen.add(badge.key);
+      badges.push(badge);
+    }
+  }
+  return badges;
 }
 
 interface PrimaryActionSpec {
@@ -199,6 +217,10 @@ function AccordionJobCard({
     isExpanded && detailedJob?.job_id === job.job_id ? { ...job, ...detailedJob } : job;
   const promptText = resolvedJob.prompt || resolvedJob.prompt_preview || resolvedJob.assembled_prompt || '';
   const hasPromptBlock = Boolean(promptText);
+  const diffStat = resolvedJob.change_fingerprint
+    ? formatDiffStatCompact(resolvedJob.change_fingerprint)
+    : '';
+  const riskBadges = getAcceptanceBadges(resolvedJob);
 
   useEffect(() => {
     setPromptExpanded(false);
@@ -246,7 +268,10 @@ function AccordionJobCard({
   const changedCount = job.changed_files?.length ?? 0;
   const taskType = resolvedJob.task_type || job.task_type;
   const ts = jobTimestamp(job);
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const errorBadge = formatErrorBadge(
+    resolvedJob.error,
+    resolvedJob.timeout_reason ?? resolvedJob.error_code,
+  );
   const errorBadgeClass =
     job.status === 'timed_out' || job.timeout_reason
       ? 'bg-status-warning/10 text-status-warning'
@@ -356,23 +381,31 @@ function AccordionJobCard({
       >
         {/* Row 1: Status + Backend + Timestamp + Spatial Dock Anchor + Chevron */}
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
                 isActiveRun ? 'animate-pulse' : ''
               }`}
               aria-hidden="true"
             />
-            <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
+            <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
               {meta.label}
             </span>
             {errorBadge ? (
               <span
-                className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
+                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
               >
                 {errorBadge}
               </span>
             ) : null}
+            {riskBadges.map((badge) => (
+              <span
+                key={badge.key}
+                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
+              >
+                {badge.label}
+              </span>
+            ))}
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>
@@ -505,7 +538,14 @@ function AccordionJobCard({
                   {taskType}
                 </span>
               ) : null}
-              {changedCount > 0 ? (
+              {diffStat ? (
+                <span
+                  className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap"
+                  title="改动指纹"
+                >
+                  {diffStat}
+                </span>
+              ) : changedCount > 0 ? (
                 <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
                   {changedCount} 文件
                 </span>
@@ -738,6 +778,27 @@ function SwarmBatchCard({
     typeof summary?.non_cache_tokens === 'number' ? summary.non_cache_tokens : fallbackNonCache;
   const cacheReadTokens =
     typeof summary?.cache_read_tokens === 'number' ? summary.cache_read_tokens : fallbackCacheRead;
+  const swarmRiskBadges = summary ? getSwarmRiskBadges(summary) : mergeJobRiskBadges(jobs);
+  const fallbackAdded = jobs.reduce(
+    (total, job) => total + (job.change_fingerprint?.total_added ?? 0),
+    0,
+  );
+  const fallbackDeleted = jobs.reduce(
+    (total, job) => total + (job.change_fingerprint?.total_deleted ?? 0),
+    0,
+  );
+  const totalAdded =
+    typeof summary?.total_added === 'number' && Number.isFinite(summary.total_added)
+      ? summary.total_added
+      : fallbackAdded;
+  const totalDeleted =
+    typeof summary?.total_deleted === 'number' && Number.isFinite(summary.total_deleted)
+      ? summary.total_deleted
+      : fallbackDeleted;
+  const swarmChangedFiles =
+    typeof summary?.changed_files_count === 'number' && summary.changed_files_count > 0
+      ? summary.changed_files_count
+      : 0;
 
   const actions: Array<{ key: SwarmBatchAction; label: string; variant: ActionButtonVariant }> = [];
   if (summary?.can_stop) {
@@ -796,6 +857,14 @@ function SwarmBatchCard({
                 {statusSummary}
               </span>
             ) : null}
+            {swarmRiskBadges.map((badge) => (
+              <span
+                key={badge.key}
+                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
+              >
+                {badge.label}
+              </span>
+            ))}
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {actions.map((action) => (
@@ -841,6 +910,13 @@ function SwarmBatchCard({
             · 缓存读 {formatTokens(cacheReadTokens)}
           </span>
           <span className="whitespace-nowrap">· {jobs.length} 个任务</span>
+          {totalAdded > 0 || totalDeleted > 0 ? (
+            <span className="optical-tabular whitespace-nowrap">
+              · <span className="text-status-success">+{totalAdded}</span>/
+              <span className="text-status-danger">-{totalDeleted}</span>
+              {swarmChangedFiles > 0 ? ` · ${swarmChangedFiles}文件` : ''}
+            </span>
+          ) : null}
         </div>
       </div>
       <OpticalCollapse open={open}>
@@ -1065,8 +1141,10 @@ export function JobListPanel({
     const isSelected = selectedJobId === job.job_id;
     const isActiveRun = job.status === 'running' || job.status === 'queued';
     const changedCount = job.changed_files?.length ?? 0;
+    const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
+    const riskBadges = getAcceptanceBadges(job);
     const ts = jobTimestamp(job);
-    const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+    const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
     const errorBadgeClass =
       job.status === 'timed_out' || job.timeout_reason
         ? 'bg-status-warning/10 text-status-warning'
@@ -1093,23 +1171,31 @@ export function JobListPanel({
         className="optical-luma-item cursor-pointer px-3 py-2.5 space-y-1.5"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
                 isActiveRun ? 'animate-pulse' : ''
               }`}
               aria-hidden="true"
             />
-            <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
+            <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
               {meta.label}
             </span>
             {errorBadge ? (
               <span
-                className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
+                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
               >
                 {errorBadge}
               </span>
             ) : null}
+            {riskBadges.map((badge) => (
+              <span
+                key={badge.key}
+                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
+              >
+                {badge.label}
+              </span>
+            ))}
             <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>
@@ -1171,7 +1257,7 @@ export function JobListPanel({
             {' · '}
             {formatJobTokens(job)}
             {cacheHitRate !== null ? ` · 命中 ${formatCacheHitRate(cacheHitRate)}` : ''}
-            {changedCount > 0 ? ` · ${changedCount} 文件` : ''}
+            {diffStat ? ` · ${diffStat}` : changedCount > 0 ? ` · ${changedCount} 文件` : ''}
           </span>
           {isActiveRun && job.steps_count && job.steps_count > 0 ? (
             <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">

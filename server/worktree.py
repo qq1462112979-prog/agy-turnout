@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import posixpath
+import re
 import shutil
 import stat
 import subprocess
@@ -10,6 +13,519 @@ from pathlib import Path
 from typing import Any
 
 from server.config import TurnoutError, get_data_dir, validate_job_id, worktrees_dir
+
+
+logger = logging.getLogger(__name__)
+
+LARGE_DELETION_TOTAL_LINES = 50
+DELETED_FILE_FLAG_LINES = 30
+FINGERPRINT_MAX_FILES = 20
+
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
+_TEST_NAME_SUFFIXES = (
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.jsx",
+    ".spec.ts",
+    ".spec.tsx",
+    ".spec.js",
+    ".spec.jsx",
+    "_test.py",
+)
+_TEST_DIR_SEGMENTS = ("tests/", "test/", "__tests__/")
+_UNTRACKED_BINARY_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _path_key(path: str) -> str:
+    return path.casefold() if os.name == "nt" else path
+
+
+def normalize_scope_paths(
+    files: list[str] | None,
+    repo_root: str | None = None,
+) -> list[str]:
+    """Normalize declared/changed scope paths to repo-relative POSIX paths."""
+    if files is None:
+        return []
+    if isinstance(files, str):
+        items: list[Any] = [files]
+    elif isinstance(files, (list, tuple, set)):
+        items = list(files)
+    else:
+        return []
+
+    root_norm: str | None = None
+    if repo_root is not None and str(repo_root).strip():
+        try:
+            root_norm = posixpath.normpath(str(repo_root).replace("\\", "/").rstrip("/"))
+        except Exception:
+            root_norm = None
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        raw = item.strip()
+        if not raw:
+            continue
+        raw = _LINE_SUFFIX_RE.sub("", raw).strip()
+        if not raw:
+            continue
+        raw = raw.replace("\\", "/")
+        is_abs = raw.startswith("/") or bool(re.match(r"^[A-Za-z]:/", raw))
+        if is_abs:
+            if root_norm is None:
+                continue
+            try:
+                cand = posixpath.normpath(raw)
+            except Exception:
+                continue
+            root_key = _path_key(root_norm)
+            cand_key = _path_key(cand)
+            if cand_key == root_key:
+                norm = "."
+            elif cand_key.startswith(root_key + "/"):
+                norm = posixpath.normpath(cand[len(root_norm) + 1 :])
+            else:
+                continue
+        else:
+            try:
+                norm = posixpath.normpath(raw)
+            except Exception:
+                continue
+        if norm == ".":
+            key = "."
+            if key not in seen:
+                seen.add(key)
+                result.append(".")
+            continue
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm == ".." or norm.startswith("../") or norm.startswith("/"):
+            continue
+        key = _path_key(norm)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(norm)
+    return result
+
+
+def check_files_out_of_scope(
+    changed_files: list[dict] | list[str],
+    declared_files: list[str] | None,
+    repo_root: str | None = None,
+) -> list[str]:
+    """Return changed paths not covered by declared scope (empty scope => unrestricted)."""
+    if declared_files is None:
+        return []
+    if isinstance(declared_files, str):
+        if not declared_files.strip():
+            return []
+    elif isinstance(declared_files, (list, tuple, set)):
+        if len(declared_files) == 0:
+            return []
+
+    allowed = normalize_scope_paths(declared_files, repo_root=repo_root)
+    allowed_keys: list[tuple[str, str]] = [(p, _path_key(p)) for p in allowed]
+    declared_unrestricted = any(key == "." for _, key in allowed_keys)
+    if declared_unrestricted:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in changed_files or []:
+        raw: Any = None
+        if isinstance(item, dict):
+            raw = item.get("path")
+        elif isinstance(item, str):
+            raw = item
+        if not isinstance(raw, str):
+            continue
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rel = posixpath.normpath(raw.replace("\\", "/"))
+        except Exception:
+            rel = raw.replace("\\", "/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if not rel or rel == ".":
+            continue
+        rel_key = _path_key(rel)
+        # Non-empty declared scope that normalizes to nothing (all invalid paths)
+        # must NOT silently become unrestricted: every changed file is out of scope.
+        if allowed:
+            in_scope = False
+            for _, allowed_key in allowed_keys:
+                clean_allowed = allowed_key.rstrip("/")
+                if rel_key == clean_allowed or rel_key.startswith(clean_allowed + "/"):
+                    in_scope = True
+                    break
+            if in_scope:
+                continue
+        if rel_key not in seen:
+            seen.add(rel_key)
+            out.append(rel)
+    return out
+
+
+def is_test_file_path(path: str) -> bool:
+    """Return True when a normalized path looks like a test file."""
+    if not isinstance(path, str):
+        return False
+    raw = path.strip()
+    if not raw:
+        return False
+    try:
+        norm = posixpath.normpath(raw.replace("\\", "/"))
+    except Exception:
+        norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    low = norm.lower()
+    if not low:
+        return False
+    if low.startswith(_TEST_DIR_SEGMENTS):
+        return True
+    if any(seg in low for seg in ("/tests/", "/test/", "/__tests__/")):
+        return True
+    base = low.rsplit("/", 1)[-1]
+    if base.startswith("test_"):
+        return True
+    return base.endswith(_TEST_NAME_SUFFIXES)
+
+
+def get_worktree_numstat(
+    worktree_path: str,
+    base_commit: str | None = None,
+    changed_files: list[dict] | None = None,
+) -> dict[str, dict]:
+    """Return per-file added/deleted line counts for a worktree (best-effort)."""
+    entries: dict[str, dict] = {}
+    wt = str(worktree_path)
+    resolved_base: str | None = None
+    try:
+        resolved_base = _resolve_base_commit(Path(wt), base_commit)
+    except TurnoutError as exc:
+        logger.debug("resolve base_commit %r failed in %s: %s", base_commit, wt, exc)
+    if isinstance(base_commit, str) and base_commit.strip() and resolved_base is None:
+        logger.debug(
+            "base_commit %r does not resolve in %s; falling back to HEAD", base_commit, wt
+        )
+    ref = resolved_base or "HEAD"
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--numstat", "-z", ref],
+            cwd=wt,
+            capture_output=True,
+            text=False,
+            shell=False,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("git diff --numstat failed in %s: %s", wt, exc)
+        proc = None
+    if proc is not None and proc.returncode == 0 and proc.stdout:
+        tokens = proc.stdout.split(b"\x00")
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            idx += 1
+            if not tok:
+                continue
+            parts = tok.split(b"\t", 2)
+            if len(parts) < 3:
+                continue
+            added_raw, deleted_raw, path_raw = parts
+            if path_raw == b"":
+                if idx + 1 >= len(tokens):
+                    break
+                path_raw = tokens[idx + 1]
+                idx += 2
+            if not path_raw:
+                continue
+            rel = path_raw.decode("utf-8", errors="surrogateescape").replace("\\", "/")
+            if added_raw == b"-" or deleted_raw == b"-":
+                entries[rel] = {"added": 0, "deleted": 0, "binary": True}
+            else:
+                try:
+                    added = int(added_raw.decode("ascii", errors="ignore") or "0")
+                    deleted = int(deleted_raw.decode("ascii", errors="ignore") or "0")
+                except ValueError:
+                    added, deleted = 0, 0
+                entries[rel] = {"added": added, "deleted": deleted, "binary": False}
+
+    wt_root_real = os.path.realpath(wt)
+    wt_root_key = os.path.normcase(wt_root_real)
+    for item in changed_files or []:
+        if not isinstance(item, dict):
+            continue
+        rel_raw = item.get("path")
+        if not isinstance(rel_raw, str) or not rel_raw.strip():
+            continue
+        op = item.get("op") or item.get("status") or "modified"
+        if op != "created":
+            continue
+        try:
+            rel = posixpath.normpath(rel_raw.strip().replace("\\", "/"))
+        except Exception:
+            rel = rel_raw.strip().replace("\\", "/")
+        if (
+            not rel
+            or rel in (".", "..")
+            or rel.startswith("../")
+            or rel.startswith("/")
+            or re.match(r"^[A-Za-z]:", rel)
+            or os.path.isabs(rel)
+        ):
+            continue
+        if rel in entries:
+            continue
+        target = os.path.join(wt_root_real, rel)
+        try:
+            st = os.lstat(target)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        target_real = os.path.realpath(target)
+        target_key = os.path.normcase(target_real)
+        try:
+            inside_root = (
+                target_key != wt_root_key
+                and os.path.commonpath([wt_root_key, target_key]) == wt_root_key
+            )
+        except ValueError:
+            inside_root = False
+        if not inside_root:
+            continue
+        try:
+            with open(target_real, "rb") as fh:
+                data = fh.read(_UNTRACKED_BINARY_MAX_BYTES + 1)
+        except OSError:
+            continue
+        if len(data) > _UNTRACKED_BINARY_MAX_BYTES or b"\x00" in data:
+            entries[rel] = {"added": 0, "deleted": 0, "binary": True}
+        else:
+            entries[rel] = {
+                "added": len(data.splitlines()),
+                "deleted": 0,
+                "binary": False,
+            }
+    return entries
+
+
+def build_change_fingerprint(
+    worktree_path: str | None,
+    changed_files: list[dict] | None,
+    declared_files: list[str] | None = None,
+    repo_root: str | None = None,
+    base_commit: str | None = None,
+    *,
+    extra_flags: list[str] | None = None,
+) -> dict | None:
+    """Build a compact change fingerprint with out-of-scope and risk flags."""
+    normalized: list[dict[str, str]] = []
+    for item in changed_files or []:
+        if isinstance(item, dict):
+            rel_raw = item.get("path")
+            if not isinstance(rel_raw, str) or not rel_raw.strip():
+                continue
+            op = str(item.get("op") or item.get("status") or "modified")
+        elif isinstance(item, str) and item.strip():
+            rel_raw = item
+            op = "modified"
+        else:
+            continue
+        try:
+            rel = posixpath.normpath(rel_raw.strip().replace("\\", "/"))
+        except Exception:
+            rel = rel_raw.strip().replace("\\", "/")
+        if not rel or rel == ".":
+            continue
+        normalized.append({"path": rel, "op": op})
+    if not normalized:
+        return None
+
+    numstat: dict[str, dict] = {}
+    if worktree_path and Path(str(worktree_path)).is_dir():
+        numstat = get_worktree_numstat(
+            str(worktree_path),
+            base_commit=base_commit,
+            changed_files=normalized,
+        )
+    numstat_folded = (
+        {k.casefold(): v for k, v in numstat.items()} if os.name == "nt" else {}
+    )
+
+    out_of_scope = check_files_out_of_scope(
+        normalized,
+        declared_files,
+        repo_root=repo_root,
+    )
+
+    all_items: list[dict[str, Any]] = []
+    total_added = 0
+    total_deleted = 0
+    large_file_deletion = False
+    for entry in normalized:
+        rel = entry["path"]
+        op = entry["op"]
+        stats = numstat.get(rel)
+        if stats is None and numstat_folded:
+            stats = numstat_folded.get(rel.casefold())
+        stats = stats or {"added": 0, "deleted": 0, "binary": False}
+        added = int(stats.get("added") or 0)
+        deleted = int(stats.get("deleted") or 0)
+        binary = bool(stats.get("binary"))
+        total_added += added
+        total_deleted += deleted
+        if op == "deleted" and deleted >= DELETED_FILE_FLAG_LINES:
+            large_file_deletion = True
+        file_entry: dict[str, Any] = {
+            "path": rel,
+            "op": op,
+            "added": added,
+            "deleted": deleted,
+        }
+        if binary:
+            file_entry["binary"] = True
+        all_items.append(file_entry)
+
+    files_changed = len(all_items)
+    truncated = files_changed > FINGERPRINT_MAX_FILES
+    if truncated:
+        oos_keys = {_path_key(p) for p in out_of_scope}
+        kept_items: list[dict[str, Any]] = []
+        for item in all_items:
+            if _path_key(str(item.get("path") or "")) in oos_keys:
+                kept_items.append(item)
+                if len(kept_items) >= FINGERPRINT_MAX_FILES:
+                    break
+        if len(kept_items) < FINGERPRINT_MAX_FILES:
+            for item in all_items:
+                if item in kept_items:
+                    continue
+                kept_items.append(item)
+                if len(kept_items) >= FINGERPRINT_MAX_FILES:
+                    break
+    else:
+        kept_items = all_items
+
+    flags: list[str] = []
+    if out_of_scope:
+        flags.append("OUT_OF_SCOPE_EDIT")
+    if any(is_test_file_path(item["path"]) for item in normalized):
+        flags.append("TESTS_MODIFIED")
+    if total_deleted >= LARGE_DELETION_TOTAL_LINES or large_file_deletion:
+        flags.append("LARGE_DELETION")
+    seen_flags = set(flags)
+    for flag in extra_flags or []:
+        if not isinstance(flag, str):
+            continue
+        cleaned_flag = flag.strip()
+        if not cleaned_flag or cleaned_flag in seen_flags:
+            continue
+        seen_flags.add(cleaned_flag)
+        flags.append(cleaned_flag)
+
+    result: dict[str, Any] = {
+        "files_changed": files_changed,
+        "total_added": total_added,
+        "total_deleted": total_deleted,
+        "files": kept_items,
+        "flags": flags,
+        "out_of_scope_files": list(out_of_scope),
+    }
+    if truncated:
+        result["truncated_files"] = files_changed - FINGERPRINT_MAX_FILES
+    return result
+
+
+def _escape_path_for_display(path: str) -> str:
+    """Escape control characters so paths render safely on a single line."""
+    chars: list[str] = []
+    for ch in path:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            if ch == "\n":
+                chars.append("\\n")
+            elif ch == "\r":
+                chars.append("\\r")
+            elif ch == "\t":
+                chars.append("\\t")
+            else:
+                chars.append(f"\\x{code:02x}")
+        else:
+            chars.append(ch)
+    return "".join(chars)
+
+
+def format_change_fingerprint_compact(
+    fingerprint: dict | None,
+    *,
+    max_files: int = 8,
+) -> str:
+    """Render a compact one-line summary of a change fingerprint."""
+    if not isinstance(fingerprint, dict):
+        return ""
+    try:
+        files_changed = int(fingerprint.get("files_changed") or 0)
+    except (TypeError, ValueError):
+        files_changed = 0
+    if files_changed <= 0:
+        return ""
+    try:
+        total_added = int(fingerprint.get("total_added") or 0)
+    except (TypeError, ValueError):
+        total_added = 0
+    try:
+        total_deleted = int(fingerprint.get("total_deleted") or 0)
+    except (TypeError, ValueError):
+        total_deleted = 0
+    try:
+        limit = max(0, int(max_files))
+    except (TypeError, ValueError):
+        limit = 8
+
+    files = [item for item in (fingerprint.get("files") or []) if isinstance(item, dict)]
+    shown = files[:limit] if limit > 0 else []
+    parts: list[str] = []
+    for item in shown:
+        path = _escape_path_for_display(str(item.get("path") or ""))
+        if item.get("binary"):
+            parts.append(f"{path} (bin)")
+        else:
+            try:
+                added = int(item.get("added") or 0)
+            except (TypeError, ValueError):
+                added = 0
+            try:
+                deleted = int(item.get("deleted") or 0)
+            except (TypeError, ValueError):
+                deleted = 0
+            parts.append(f"{path} +{added}/-{deleted}")
+    body = ", ".join(parts)
+    remaining = files_changed - len(shown)
+    if remaining > 0:
+        body = f"{body}, +{remaining} more" if body else f"+{remaining} more"
+
+    text = f"diff: +{total_added}/-{total_deleted} ({files_changed} files: {body})"
+    flags = [str(flag) for flag in (fingerprint.get("flags") or []) if flag]
+    if flags:
+        text += " flags=" + ",".join(flags)
+    oos = [str(p) for p in (fingerprint.get("out_of_scope_files") or []) if p]
+    if oos:
+        oos_shown = oos[:5]
+        oos_text = ",".join(_escape_path_for_display(p) for p in oos_shown)
+        if len(oos) > 5:
+            oos_text += f",+{len(oos) - 5}"
+        text += f" oos={oos_text}"
+    return text
 
 
 def is_ignored_worktree_path(rel_path: str) -> bool:

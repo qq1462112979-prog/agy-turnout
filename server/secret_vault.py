@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -23,7 +24,6 @@ from typing import Any
 
 from server.file_lock import read_text_with_retry, require_file_lock
 
-ALLOWED_SECRET_KEYS = frozenset({"DEEPSEEK_API_KEY", "OPENCODE_API_KEY"})
 FORBIDDEN_ENV_KEYS = frozenset(
     {
         "PATH",
@@ -150,28 +150,29 @@ def secrets_vault_path(data_dir: Path | None = None) -> Path:
 def allowed_secret_keys() -> frozenset[str]:
     try:
         from server.adapters import get_allowed_secret_keys
-
-        return ALLOWED_SECRET_KEYS | get_allowed_secret_keys()
-    except Exception:
-        return ALLOWED_SECRET_KEYS
+    except (ImportError, AttributeError) as exc:
+        sys.stderr.write(f"[agy-turnout] 无法加载适配器注册表，允许的凭据键集合降级为空：{exc}\n")
+        return frozenset()
+    return get_allowed_secret_keys()
 
 
 def _infer_backend_for_env_key(env_key: str) -> str:
     try:
-        from server.adapters import get_secret_specs
-
-        for spec in get_secret_specs():
-            if str(spec.get("key", "")).upper() == env_key:
-                backend = str(spec.get("backend", "")).strip().lower()
-                if backend:
-                    return backend
-    except Exception:
-        pass
-    if env_key == "DEEPSEEK_API_KEY":
-        return "dsh"
-    if env_key == "OPENCODE_API_KEY":
-        return "opencode"
-    return "*"
+        from server.adapters import infer_backend_for_secret_key
+    except (ImportError, AttributeError) as exc:
+        raise _config().TurnoutError(
+            "ADAPTER_ERROR",
+            f"无法加载适配器注册表以推断凭据 {env_key} 的后端作用域：{exc}",
+        ) from exc
+    try:
+        inferred = infer_backend_for_secret_key(env_key)
+    except Exception as exc:
+        raise _config().TurnoutError(
+            "ADAPTER_ERROR",
+            f"推断凭据 {env_key} 的后端作用域失败：{exc}",
+        ) from exc
+    clean = str(inferred or "").strip().lower()
+    return clean or "*"
 
 
 def validate_secret_key(key: str, *, allow_custom: bool = True) -> str:
@@ -337,19 +338,28 @@ def _load_vault_slots(data_dir: Path | None = None) -> list[dict[str, Any]]:
     if not legacy:
         return []
     now = time.time()
-    migrated: list[dict[str, Any]] = [
-        {
-            "id": f"sec_{uuid.uuid4().hex[:8]}",
-            "backend": _infer_backend_for_env_key(k),
-            "env_key": k,
-            "label": "密钥 1",
-            "value": v,
-            "active": True,
-            "created_at": now,
-            "updated_at": now,
-        }
-        for k, v in sorted(legacy.items())
-    ]
+    migrated: list[dict[str, Any]] = []
+    for k, v in sorted(legacy.items()):
+        try:
+            backend = _infer_backend_for_env_key(k)
+        except _config().TurnoutError as exc:
+            raise _config().TurnoutError(
+                "ADAPTER_ERROR",
+                f"旧版 .env 凭据迁移中止：无法推断凭据 {k} 的后端作用域（{exc}）；"
+                "未修改 .env 或 vault，将在下次读取时重试迁移。",
+            ) from exc
+        migrated.append(
+            {
+                "id": f"sec_{uuid.uuid4().hex[:8]}",
+                "backend": backend,
+                "env_key": k,
+                "label": "密钥 1",
+                "value": v,
+                "active": True,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
     _save_vault_slots(migrated, data_dir)
     return migrated
 

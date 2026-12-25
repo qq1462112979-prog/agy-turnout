@@ -23,8 +23,26 @@ export interface SwarmSummary {
   can_discard: boolean;
   created_at?: number | null;
   updated_at?: number | null;
+  total_added?: number;
+  total_deleted?: number;
+  out_of_scope_count?: number;
+  static_check_failed_count?: number;
+  acceptance_failed_count?: number;
+  acceptance_needs_verify_count?: number;
+  risk_flags?: string[];
 }
 export type DelegationLevel = 'conservative' | 'balanced' | 'aggressive' | 'max';
+export type AcceptancePolicy = 'fast' | 'standard' | 'strict' | 'auto';
+export interface AcceptanceRisk {
+  policy: AcceptancePolicy | string;
+  effective_policy: AcceptancePolicy | string;
+  risk_level: 'low' | 'medium' | 'high' | string;
+  requires_review_before_apply: boolean;
+  core_files_count?: number;
+  impact_files_count?: number;
+  total_changed_lines?: number;
+  reasons?: string[];
+}
 export type ViewMode = 'minimal' | 'monitor';
 export type ApplyPolicy = 'review' | 'auto_apply';
 export interface RouteTarget {
@@ -143,6 +161,75 @@ export interface TurnoutErrorPayload {
   details?: Record<string, unknown>;
 }
 
+export interface ChangeFingerprintFile {
+  path: string;
+  op: string;
+  added: number;
+  deleted: number;
+  binary?: boolean;
+}
+
+export interface ChangeFingerprint {
+  files_changed: number;
+  total_added: number;
+  total_deleted: number;
+  files: ChangeFingerprintFile[];
+  flags: string[];
+  out_of_scope_files: string[];
+  truncated_files?: number;
+}
+
+export interface StaticCheckIssue {
+  path: string;
+  kind: 'conflict_marker' | 'python_syntax' | 'json_syntax' | string;
+  line: number;
+  message: string;
+}
+
+export interface StaticCheckResult {
+  passed: boolean;
+  checked_files: number;
+  issues: StaticCheckIssue[];
+  truncated_issues?: number;
+}
+
+export interface ImpactFile {
+  path: string;
+  symbols: string[];
+  hits: number;
+}
+
+export interface ImpactMap {
+  changed_symbols: string[];
+  impacted_files: ImpactFile[];
+  total_impacted_files: number;
+  truncated: number;
+}
+
+export type AcceptanceItemStatus = 'pass' | 'fail' | 'unverified';
+export type AcceptanceVerdict = 'pass' | 'fail' | 'needs_verify' | 'self_reported';
+
+export interface AcceptanceItem {
+  index: number;
+  criterion: string;
+  status: AcceptanceItemStatus;
+  evidence: string;
+}
+
+export interface AcceptanceReport {
+  source: 'independent_review' | 'self_check';
+  verdict: AcceptanceVerdict;
+  review_job_id?: string | null;
+  total_criteria: number;
+  passed_count: number;
+  failed_count: number;
+  unverified_count: number;
+  blocker_count: number;
+  minor_count: number;
+  blockers: string[];
+  items: AcceptanceItem[];
+}
+
 export interface JobRecord {
   job_id: string;
   status: JobStatus;
@@ -193,6 +280,18 @@ export interface JobRecord {
   termination_reason?: string | null;
   has_recoverable_changes?: boolean;
   cache_hit_rate?: number | null;
+  change_fingerprint?: ChangeFingerprint | null;
+  out_of_scope_files?: string[];
+  static_check?: StaticCheckResult | null;
+  error_code?: string | null;
+  out_of_scope_override?: boolean;
+  static_check_override?: boolean;
+  prompt_criteria?: string[];
+  target_job_id?: string | null;
+  review_job_id?: string | null;
+  impact_map?: ImpactMap | null;
+  acceptance_report?: AcceptanceReport | null;
+  acceptance_risk?: AcceptanceRisk | null;
 }
 
 export interface SecretSlot {
@@ -210,6 +309,7 @@ export interface UiStateResponse {
   dispatch_mode: DispatchMode;
   delegation_level?: DelegationLevel;
   apply_policy?: ApplyPolicy;
+  acceptance_policy?: AcceptancePolicy;
   routing?: RoutingConfig;
   limits?: LimitsConfig;
   swarm?: SwarmConfig;

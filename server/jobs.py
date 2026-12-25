@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import inspect
 import os
@@ -12,11 +13,24 @@ import signal
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from server import swarm
+from server.acceptance import (
+    ACCEPTANCE_FAILED_FLAG,
+    ACCEPTANCE_REVIEW_REQUIRED_CODE,
+    STATIC_CHECK_FLAG,
+    build_impact_map,
+    evaluate_acceptance_risk,
+    format_acceptance_risk_compact,
+    format_static_check_compact,
+    normalize_criteria,
+    parse_acceptance_report,
+    run_static_sanity_check,
+)
 from server.adapters import (
     StreamSignal,
     build_command,
@@ -32,6 +46,7 @@ from server.config import (
     DEFAULT_MAX_RECURSION_DEPTH,
     DEFAULT_WORKTREE_BASE,
     HEADLESS_WORKER_PREAMBLE,
+    JOB_ID_RE,
     TASK_TYPE_OUTPUT_PROTOCOLS,
     TurnoutError,
     VALID_TASK_TYPES,
@@ -57,6 +72,8 @@ from server.file_lock import (
 )
 from server.snapshot import apply_worktree_changes, undo_snapshot
 from server.worktree import (
+    build_change_fingerprint,
+    check_files_out_of_scope,
     create_worktree,
     detect_repo_root,
     generate_diff,
@@ -744,6 +761,50 @@ def read_log_tail(log_file: Path, tail_chars: int = 1500) -> str:
     return text
 
 
+_LOG_EVENTS_CACHE: OrderedDict[tuple[str, int], tuple[int, int, list[dict[str, Any]]]] = OrderedDict()
+_LOG_EVENTS_CACHE_LOCK = threading.Lock()
+_LOG_EVENTS_CACHE_MAX = 32
+_LOG_EVENTS_READ_MAX_BYTES = 8 * 1024 * 1024
+_LOG_EVENTS_LIMIT = 2000
+MAX_TAIL_EVENTS_CHARS = 12000
+MAX_TAIL_EVENTS_BUDGET_CHARS = 384000
+MAX_TAIL_CHUNK_BYTES = 262144
+
+
+def _bound_tail_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the newest events within the response payload budget."""
+    if not events:
+        return []
+    kept_rev: list[dict[str, Any]] = []
+    used = 0
+    for event in reversed(events):
+        title = str(event.get("title") or "")
+        detail = str(event.get("detail") or "")
+        cost = len(title) + len(detail) + 160
+        if kept_rev and used + cost > MAX_TAIL_EVENTS_BUDGET_CHARS:
+            break
+        if not kept_rev and cost > MAX_TAIL_EVENTS_BUDGET_CHARS:
+            if len(detail) > MAX_TAIL_EVENTS_CHARS:
+                event["detail"] = detail[:MAX_TAIL_EVENTS_CHARS]
+                detail = str(event["detail"])
+                cost = len(title) + len(detail) + 160
+        kept_rev.append(event)
+        used += cost
+    kept = list(reversed(kept_rev))
+    if len(kept) < len(events):
+        for idx, event in enumerate(kept, start=1):
+            event["index"] = idx
+    return kept
+
+
+def _invalidate_log_events_cache(lpath: Path) -> None:
+    key_path = str(lpath)
+    with _LOG_EVENTS_CACHE_LOCK:
+        stale_keys = [key for key in _LOG_EVENTS_CACHE if key[0] == key_path]
+        for key in stale_keys:
+            _LOG_EVENTS_CACHE.pop(key, None)
+
+
 def tail_log_chunk(job_id: str, offset: int = 0, limit_bytes: int = 65536, data_dir: Path | None = None) -> dict[str, Any]:
     job = load_job(job_id, data_dir)
     lpath = Path(job["log_path"])
@@ -759,23 +820,42 @@ def tail_log_chunk(job_id: str, offset: int = 0, limit_bytes: int = 65536, data_
         }
     size = lpath.stat().st_size
     safe_offset = max(0, min(int(offset), size))
-    safe_limit = max(1024, min(int(limit_bytes), 262144))
+    safe_limit = max(1024, min(int(limit_bytes), MAX_TAIL_CHUNK_BYTES))
     with lpath.open("rb") as fh:
         fh.seek(safe_offset)
         raw = fh.read(safe_limit)
     events: list[dict[str, Any]] = []
     try:
-        with lpath.open("rb") as efh:
-            if size > 524288:
-                efh.seek(size - 524288)
-            raw_for_events = redact_secrets(efh.read().decode("utf-8", errors="replace"))
-        events = parse_backend_log_events(
-            str(job.get("backend_type") or job.get("backend") or ""),
-            raw_for_events,
-            limit=200,
-        )
+        st = lpath.stat()
+        cache_key = (str(lpath), _LOG_EVENTS_LIMIT)
+        cached = None
+        with _LOG_EVENTS_CACHE_LOCK:
+            entry = _LOG_EVENTS_CACHE.get(cache_key)
+            if entry is not None and entry[0] == size and entry[1] == st.st_mtime_ns:
+                cached = entry[2]
+                _LOG_EVENTS_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            events = [dict(ev) for ev in cached]
+        else:
+            with lpath.open("rb") as efh:
+                if st.st_size > _LOG_EVENTS_READ_MAX_BYTES:
+                    efh.seek(st.st_size - _LOG_EVENTS_READ_MAX_BYTES)
+                    efh.readline()
+                raw_for_events = redact_secrets(efh.read().decode("utf-8", errors="replace"))
+            parsed = parse_backend_log_events(
+                str(job.get("backend_type") or job.get("backend") or ""),
+                raw_for_events,
+                limit=_LOG_EVENTS_LIMIT,
+            )
+            with _LOG_EVENTS_CACHE_LOCK:
+                _LOG_EVENTS_CACHE[cache_key] = (size, st.st_mtime_ns, [dict(ev) for ev in parsed])
+                _LOG_EVENTS_CACHE.move_to_end(cache_key)
+                while len(_LOG_EVENTS_CACHE) > _LOG_EVENTS_CACHE_MAX:
+                    _LOG_EVENTS_CACHE.popitem(last=False)
+            events = [dict(ev) for ev in parsed]
     except OSError:
         events = []
+    events = _bound_tail_events(events)
     return {
         "job_id": job_id,
         "offset": safe_offset,
@@ -798,6 +878,7 @@ def _sanitize_log_in_place(lpath: Path) -> None:
         if redacted != text:
             with lpath.open("w", encoding="utf-8", newline="") as fh:
                 fh.write(redacted)
+            _invalidate_log_events_cache(lpath)
     except OSError:
         pass
 
@@ -920,6 +1001,7 @@ def assemble_worker_prompt(
     verify: str | None = None,
     use_preamble: bool = True,
     is_resumed: bool = False,
+    criteria: list[str] | None = None,
 ) -> str:
     """Assemble the worker prompt with optional structured brief sections."""
     norm_type: str | None = None
@@ -927,11 +1009,21 @@ def assemble_worker_prompt(
         norm_type = task_type.strip().lower()
         if norm_type not in VALID_TASK_TYPES:
             raise TurnoutError("INVALID_ARGUMENT", f"不支持的 task_type：{task_type}")
+    try:
+        norm_criteria = normalize_criteria(criteria)
+    except ValueError as exc:
+        raise TurnoutError("INVALID_ARGUMENT", f"criteria 参数非法：{exc}") from exc
     norm_files = [str(f).strip() for f in (files or []) if isinstance(f, str) and str(f).strip()]
     norm_context = context.strip() if isinstance(context, str) else ""
     norm_verify = verify.strip() if isinstance(verify, str) else ""
 
-    if not norm_type and not norm_files and not norm_context and not norm_verify:
+    if (
+        not norm_type
+        and not norm_files
+        and not norm_context
+        and not norm_verify
+        and not norm_criteria
+    ):
         if (
             use_preamble
             and not is_resumed
@@ -940,17 +1032,45 @@ def assemble_worker_prompt(
             return f"{HEADLESS_WORKER_PREAMBLE}\n\n{prompt}"
         return prompt
 
+    protocol: str | None = TASK_TYPE_OUTPUT_PROTOCOLS[norm_type] if norm_type else None
+    if norm_type == "review" and norm_criteria:
+        protocol = (
+            "Task type: REVIEW (read-only). Do NOT edit any file. "
+            "Business-First + Diff-First: verify each Acceptance Criterion FIRST against the diff, "
+            "emitting exact lines `[PASS|FAIL|UNVERIFIED] #N <criterion> | <code/runtime evidence or gap>` "
+            "(one per criterion); do NOT treat formatting or passing tests as proof of business satisfaction, "
+            "and honestly mark runtime/UI/untestable criteria as UNVERIFIED. "
+            "Then inspect the diff (start with `git diff -- <files>`; read full file only for brand-new untracked files; "
+            "inspect surrounding lines only where needed to verify changed hunks—do NOT read untouched sections of large files) "
+            "and list real code/cross-file contract defects as `[BLOCKER|MINOR] file_path:line | issue | fix`."
+        )
+    elif norm_criteria:
+        base_protocol = TASK_TYPE_OUTPUT_PROTOCOLS[norm_type] if norm_type else ""
+        self_check_protocol = (
+            "End your final summary with self-check lines "
+            "`[SELF_PASS|SELF_FAIL|SELF_UNVERIFIED] #N | <concrete evidence>` for each Acceptance Criterion listed below "
+            "(self-reported only; do NOT claim independent review)."
+        )
+        protocol = (
+            f"{base_protocol} {self_check_protocol}" if base_protocol else self_check_protocol
+        )
+
     sections: list[str] = []
     if use_preamble and not is_resumed:
         header = HEADLESS_WORKER_PREAMBLE
-        if norm_type:
-            header = f"{header}\n{TASK_TYPE_OUTPUT_PROTOCOLS[norm_type]}"
+        if protocol:
+            header = f"{header}\n{protocol}"
         sections.append(header)
-    elif norm_type:
-        sections.append(TASK_TYPE_OUTPUT_PROTOCOLS[norm_type])
+    elif protocol:
+        sections.append(protocol)
     if norm_files:
         sections.append("Target files:\n" + "\n".join(f"- {f}" for f in norm_files))
     sections.append(f"Goal:\n{prompt}")
+    if norm_criteria:
+        sections.append(
+            "Acceptance Criteria:\n"
+            + "\n".join(f"{idx}. {item}" for idx, item in enumerate(norm_criteria, start=1))
+        )
     if norm_context:
         sections.append(f"Context / Contracts:\n{norm_context}")
     if norm_verify:
@@ -1017,6 +1137,130 @@ def _attach_usage_tps(usage: dict[str, Any] | None, duration_ms: int | None) -> 
     return out
 
 
+def _declared_scope_files(job: dict[str, Any]) -> Any:
+    """Return prompt_files only for rw jobs whose worktree was not handed off."""
+    if job.get("mode") != "rw" or job.get("worktree_handed_off_to"):
+        return None
+    return job.get("prompt_files")
+
+
+def _check_out_of_scope_gate(
+    job: dict[str, Any],
+    pending_changes: list[dict[str, Any]],
+) -> list[str]:
+    """Return pending changes outside declared scope (no gate for ro/handed-off jobs)."""
+    declared = _declared_scope_files(job)
+    if declared is None:
+        return []
+    return check_files_out_of_scope(
+        pending_changes,
+        declared,
+        repo_root=job.get("repo_root"),
+    )
+
+
+def _git_state_fingerprint(repo_root: Path) -> tuple[str | None, str | None]:
+    """Best-effort (HEAD oid, sha256 of git diff) for ro write-leak detection."""
+
+    def _run(args: list[str]) -> bytes | None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), *args],
+                capture_output=True,
+                timeout=15,
+                check=False,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        return proc.stdout
+
+    head_raw = _run(["rev-parse", "--verify", "--no-ext-diff", "HEAD"])
+    if head_raw is None:
+        return None, None
+    head = head_raw.decode("utf-8", errors="replace").strip() or None
+    diff_raw = _run(["diff", "--no-ext-diff"])
+    diff_hash = hashlib.sha256(diff_raw).hexdigest() if diff_raw is not None else None
+    return head, diff_hash
+
+
+def _apply_change_fingerprint(
+    job: dict[str, Any],
+    raw_changes: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Compute and persist change_fingerprint + out_of_scope_files on a job."""
+    wt_raw = job.get("worktree_path")
+    if not wt_raw:
+        return None
+    if not raw_changes:
+        job.pop("static_check", None)
+        job.pop("impact_map", None)
+        if raw_changes is None:
+            return None
+    static_res: dict[str, Any] | None = None
+    if raw_changes:
+        try:
+            static_res = run_static_sanity_check(Path(str(wt_raw)), raw_changes)
+            job["static_check"] = static_res
+        except Exception as exc:
+            static_res = {
+                "passed": False,
+                "checked_files": 0,
+                "issues": [
+                    {
+                        "path": "<static_check>",
+                        "kind": "internal_error",
+                        "line": 0,
+                        "message": f"静态体检执行异常: {type(exc).__name__}",
+                    }
+                ],
+                "truncated_issues": 0,
+            }
+            job["static_check"] = static_res
+    fp_kwargs: dict[str, Any] = {
+        "declared_files": _declared_scope_files(job),
+        "repo_root": job.get("repo_root"),
+        "base_commit": job.get("base_commit"),
+    }
+    if static_res and not static_res.get("passed"):
+        fp_kwargs["extra_flags"] = [STATIC_CHECK_FLAG]
+    fingerprint = build_change_fingerprint(str(wt_raw), raw_changes, **fp_kwargs)
+    if fingerprint is None:
+        job.pop("change_fingerprint", None)
+        job.pop("out_of_scope_files", None)
+        return None
+    job["change_fingerprint"] = fingerprint
+    out_of_scope = list(fingerprint.get("out_of_scope_files") or [])
+    if out_of_scope:
+        job["out_of_scope_files"] = out_of_scope
+    else:
+        job.pop("out_of_scope_files", None)
+    repo_root_raw = job.get("repo_root")
+    if raw_changes and repo_root_raw:
+        try:
+            repo_root_path = Path(str(repo_root_raw))
+            if repo_root_path.exists():
+                impact_map = build_impact_map(
+                    repo_root_path,
+                    Path(str(wt_raw)) if wt_raw else None,
+                    raw_changes,
+                    base_commit=job.get("base_commit"),
+                )
+                if isinstance(impact_map, dict) and (
+                    impact_map.get("impacted_files") or impact_map.get("changed_symbols")
+                ):
+                    job["impact_map"] = impact_map
+                else:
+                    job.pop("impact_map", None)
+            else:
+                job.pop("impact_map", None)
+        except Exception:
+            job.pop("impact_map", None)
+    return fingerprint
+
+
 def _backfill_job_from_log_and_worktree(
     job: dict[str, Any],
     *,
@@ -1055,9 +1299,9 @@ def _backfill_job_from_log_and_worktree(
                     changed_kwargs: dict[str, Any] = {}
                     if _accepts_keyword_callable(get_changed_files, "base_commit"):
                         changed_kwargs["base_commit"] = job.get("base_commit")
-                    job["changed_files"] = [
-                        item["path"] for item in get_changed_files(wt_path, **changed_kwargs)
-                    ]
+                    raw_changes = get_changed_files(wt_path, **changed_kwargs)
+                    job["changed_files"] = [item["path"] for item in raw_changes]
+                    _apply_change_fingerprint(job, raw_changes)
                 except TurnoutError:
                     pass
     return job
@@ -1137,6 +1381,31 @@ def _format_job_result(
         result["reused_worktree_from"] = job.get("reused_worktree_from")
     if job.get("session_reuse"):
         result["session_reuse"] = job.get("session_reuse")
+    if job.get("change_fingerprint"):
+        result["change_fingerprint"] = job.get("change_fingerprint")
+    if job.get("out_of_scope_files"):
+        result["out_of_scope_files"] = list(job.get("out_of_scope_files") or [])
+    static_check = job.get("static_check")
+    if isinstance(static_check, dict) and static_check:
+        result["static_check"] = static_check
+    if job.get("static_check_override"):
+        result["static_check_override"] = True
+    if job.get("out_of_scope_override"):
+        result["out_of_scope_override"] = True
+    if job.get("error_code"):
+        result["error_code"] = job.get("error_code")
+    if job.get("prompt_criteria"):
+        result["prompt_criteria"] = list(job.get("prompt_criteria") or [])
+    if job.get("target_job_id"):
+        result["target_job_id"] = job.get("target_job_id")
+    if job.get("review_job_id"):
+        result["review_job_id"] = job.get("review_job_id")
+    if job.get("impact_map"):
+        result["impact_map"] = job.get("impact_map")
+    if job.get("acceptance_report"):
+        result["acceptance_report"] = job.get("acceptance_report")
+    if job.get("acceptance_risk"):
+        result["acceptance_risk"] = job.get("acceptance_risk")
     if include_details:
         result["prompt"] = str(job.get("prompt") or "")
         result["assembled_prompt"] = str(job.get("assembled_prompt") or "")
@@ -1423,6 +1692,17 @@ def _launch_job_process(
     verify = spec.get("verify")
     task_type = spec.get("task_type")
     files = spec.get("files")
+    raw_spec_criteria = spec.get("criteria", spec.get("prompt_criteria"))
+    try:
+        norm_criteria = normalize_criteria(raw_spec_criteria)
+    except ValueError as exc:
+        raise TurnoutError("INVALID_ARGUMENT", f"criteria 参数非法：{exc}") from exc
+    raw_target_job_id = spec.get("target_job_id")
+    target_job_id: str | None = (
+        raw_target_job_id.strip()
+        if isinstance(raw_target_job_id, str) and raw_target_job_id.strip()
+        else None
+    )
     raw_session_id = spec.get("session_id")
     auto_session_requested = (
         isinstance(raw_session_id, str) and raw_session_id.strip().lower() == "auto"
@@ -1560,6 +1840,7 @@ def _launch_job_process(
         verify=verify,
         use_preamble=use_preamble,
         is_resumed=bool(session_id),
+        criteria=norm_criteria or None,
     )
     if resolved_model:
         plan = build_command(
@@ -1646,10 +1927,14 @@ def _launch_job_process(
                 )
             run_cwd = wt_path
 
+        ro_pre_dirty: list[str] | None = None
+        ro_pre_head: str | None = None
+        ro_pre_diff_hash: str | None = None
         if mode == "ro":
             try:
                 rr = detect_repo_root(run_cwd)
                 ro_pre_dirty = has_uncommitted_changes(rr)
+                ro_pre_head, ro_pre_diff_hash = _git_state_fingerprint(rr)
                 if repo_root is None:
                     repo_root = rr
             except TurnoutError:
@@ -1781,6 +2066,10 @@ def _launch_job_process(
             job["reused_worktree_from"] = reuse_prior_job_id
         if session_reuse:
             job["session_reuse"] = session_reuse
+        if norm_criteria:
+            job["prompt_criteria"] = list(norm_criteria)
+        if target_job_id:
+            job["target_job_id"] = target_job_id
         env = build_child_env(bcfg, data_dir=ddir, backend_name=str(job.get("backend") or ""))
         save_job(job, ddir)
         persisted_job = True
@@ -1840,6 +2129,8 @@ def _launch_job_process(
         plan=plan,
         reattached=False,
         ro_pre_dirty=ro_pre_dirty,
+        ro_pre_head=ro_pre_head,
+        ro_pre_diff_hash=ro_pre_diff_hash,
     )
 
     if use_stdin_pipe and proc.stdin is not None:
@@ -2017,6 +2308,8 @@ def start_job(
     context: str | None = None,
     verify: str | None = None,
     swarm_id: str | None = None,
+    criteria: list[str] | None = None,
+    target_job_id: str | None = None,
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     cfg, _, _ = load_config(ddir)
@@ -2029,6 +2322,109 @@ def start_job(
             f"检测到嵌套委派深度 {depth} 已达到上限 {max_depth}，已拦截以防无限递归。",
         )
     target_cwd = validate_cwd(cwd)
+    if task_type == "review" and mode != "ro":
+        raise TurnoutError(
+            "INVALID_ARGUMENT",
+            "task_type='review' 仅允许只读模式 (mode='ro')，禁止写权限",
+        )
+    try:
+        normalized_criteria = normalize_criteria(criteria)
+    except ValueError as exc:
+        raise TurnoutError("INVALID_ARGUMENT", f"criteria 参数非法：{exc}") from exc
+    norm_target_job_id: str | None = None
+    if target_job_id is not None:
+        if not isinstance(target_job_id, str):
+            raise TurnoutError("INVALID_ARGUMENT", "target_job_id 必须是字符串")
+        stripped_target = target_job_id.strip()
+        if stripped_target:
+            norm_target_job_id = stripped_target
+    target_job: dict[str, Any] | None = None
+    if norm_target_job_id is not None:
+        if task_type != "review":
+            raise TurnoutError(
+                "INVALID_ARGUMENT", "target_job_id 仅允许用于 task_type='review'"
+            )
+        if not JOB_ID_RE.match(norm_target_job_id):
+            raise TurnoutError(
+                "INVALID_ARGUMENT", f"非法的 target_job_id：{norm_target_job_id!r}"
+            )
+        target_job = load_job(norm_target_job_id, ddir)
+        if not normalized_criteria:
+            inherited_criteria = target_job.get("prompt_criteria")
+            if isinstance(inherited_criteria, list):
+                try:
+                    normalized_criteria = normalize_criteria(inherited_criteria)
+                except ValueError:
+                    normalized_criteria = []
+        if not files:
+            inherited_files: list[str] = []
+            for key in ("changed_files", "prompt_files"):
+                candidate = target_job.get(key)
+                if isinstance(candidate, list):
+                    inherited_files = [
+                        str(item).strip()
+                        for item in candidate
+                        if isinstance(item, str) and str(item).strip()
+                    ]
+                if inherited_files:
+                    break
+            if inherited_files:
+                files = inherited_files
+        review_parts: list[str] = []
+        original_goal = target_job.get("prompt")
+        if isinstance(original_goal, str) and original_goal.strip():
+            review_parts.append(f"Original Business Goal: {original_goal.strip()[:1200]}")
+        target_wt_raw = target_job.get("worktree_path")
+        target_wt_exists = False
+        if isinstance(target_wt_raw, str) and target_wt_raw.strip():
+            try:
+                target_wt_exists = Path(target_wt_raw.strip()).is_dir()
+            except (OSError, ValueError):
+                target_wt_exists = False
+        if target_wt_exists and target_job.get("status") != "applied":
+            wt_note = target_wt_raw.strip()
+            review_parts.append(
+                f"Diff location: unapplied changes live in worktree {wt_note}; "
+                f'inspect them with `git -C "{wt_note}" diff`.'
+            )
+        else:
+            target_repo_raw = target_job.get("repo_root")
+            applied_repo = (
+                target_repo_raw.strip()
+                if target_job.get("status") == "applied"
+                and isinstance(target_repo_raw, str)
+                and target_repo_raw.strip()
+                else ""
+            )
+            diff_location = applied_repo or str(target_cwd)
+            review_parts.append(f"Diff location: inspect `git diff` in {diff_location}.")
+        target_impact_map = target_job.get("impact_map")
+        if isinstance(target_impact_map, dict):
+            impacted = target_impact_map.get("impacted_files")
+            if isinstance(impacted, list) and impacted:
+                impact_lines: list[str] = []
+                for entry in impacted[:10]:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_path = entry.get("path")
+                    if not isinstance(entry_path, str) or not entry_path:
+                        continue
+                    syms = entry.get("symbols")
+                    sym_text = ""
+                    if isinstance(syms, list) and syms:
+                        joined = ", ".join(str(s) for s in syms if s)
+                        if joined:
+                            sym_text = f" (symbols: {joined})"
+                    impact_lines.append(f"- {entry_path}{sym_text}")
+                if impact_lines:
+                    review_parts.append(
+                        "Impacted External Files (verify cross-file contracts are not broken):\n"
+                        + "\n".join(impact_lines)
+                    )
+        if review_parts:
+            review_block = "Business-First Acceptance Context:\n" + "\n".join(review_parts)
+            caller_ctx = context.strip() if isinstance(context, str) else ""
+            context = f"{review_block}\n\n{caller_ctx}" if caller_ctx else review_block
 
     if timeout_sec is None:
         timeout_sec = int(limits.get("default_timeout_sec", 300))
@@ -2190,6 +2586,8 @@ def start_job(
         "verify": verify,
         "swarm_id": resolved_swarm_id,
         "session_reuse": session_reuse,
+        "criteria": list(normalized_criteria),
+        "target_job_id": norm_target_job_id,
     }
 
     max_conc = swarm.effective_max_concurrency(cfg)
@@ -2246,6 +2644,10 @@ def start_job(
         }
         if session_reuse:
             queued_job["session_reuse"] = session_reuse
+        if normalized_criteria:
+            queued_job["prompt_criteria"] = list(normalized_criteria)
+        if norm_target_job_id:
+            queued_job["target_job_id"] = norm_target_job_id
         save_job(queued_job, ddir)
         if resolved_swarm_id:
             swarm.register_job_in_swarm(
@@ -2345,6 +2747,8 @@ def _start_monitor_thread(
     plan: Any = None,
     reattached: bool = False,
     ro_pre_dirty: list[str] | None = None,
+    ro_pre_head: str | None = None,
+    ro_pre_diff_hash: str | None = None,
 ) -> threading.Thread:
     """Start a unified job monitor for a fresh child or a re-attached detached child."""
     ddir = Path(data_dir)
@@ -2509,7 +2913,7 @@ def _start_monitor_thread(
                 "step": steps_count[0] + (0 if signal.is_step_end else 1),
                 "kind": signal.event_kind or "status",
                 "title": signal.activity,
-                "detail": (signal.event_detail or "")[:240],
+                "detail": (signal.event_detail or "")[:400],
                 "ts": now_wall,
             }
             dedup_key = (entry["kind"], entry["title"], entry["detail"])
@@ -2524,8 +2928,8 @@ def _start_monitor_thread(
             )
             if prev_key != dedup_key:
                 recent_activities.append(entry)
-                if len(recent_activities) > 10:
-                    del recent_activities[:-10]
+                if len(recent_activities) > 20:
+                    del recent_activities[:-20]
         if now_mono - last_flush_mono[0] >= 1.5:
             last_flush_mono[0] = now_mono
             live_usage: dict[str, Any] | None = None
@@ -2813,9 +3217,9 @@ def _start_monitor_thread(
                     changed_kwargs: dict[str, Any] = {}
                     if _accepts_keyword_callable(get_changed_files, "base_commit"):
                         changed_kwargs["base_commit"] = current.get("base_commit")
-                    current["changed_files"] = [
-                        item["path"] for item in get_changed_files(wt_path, **changed_kwargs)
-                    ]
+                    raw_changes = get_changed_files(wt_path, **changed_kwargs)
+                    current["changed_files"] = [item["path"] for item in raw_changes]
+                    _apply_change_fingerprint(current, raw_changes)
                 except TurnoutError:
                     pass
             if mode == "ro" and ro_pre_dirty is not None:
@@ -2831,8 +3235,35 @@ def _start_monitor_thread(
                     try:
                         post_dirty = has_uncommitted_changes(ro_check_root)
                         new_dirty = sorted(set(post_dirty) - set(ro_pre_dirty))
+                        ro_warns: list[str] = []
                         if new_dirty:
-                            ro_warn = f"只读模式下检测到工作区出现新未提交改动：{new_dirty}"
+                            ro_warns.append(
+                                f"只读模式下检测到工作区出现新未提交改动：{new_dirty}"
+                            )
+                        if ro_pre_head is not None or ro_pre_diff_hash is not None:
+                            post_head, post_diff_hash = _git_state_fingerprint(ro_check_root)
+                            head_changed = (
+                                ro_pre_head is not None
+                                and post_head is not None
+                                and post_head != ro_pre_head
+                            )
+                            diff_changed = (
+                                ro_pre_diff_hash is not None
+                                and post_diff_hash is not None
+                                and post_diff_hash != ro_pre_diff_hash
+                            )
+                            if head_changed or diff_changed:
+                                leak_parts: list[str] = []
+                                if head_changed:
+                                    leak_parts.append("git HEAD 已变化")
+                                if diff_changed:
+                                    leak_parts.append("已跟踪文件 diff 内容变化")
+                                ro_warns.append(
+                                    "只读模式下检测到写泄漏（"
+                                    + "、".join(leak_parts)
+                                    + "）"
+                                )
+                        for ro_warn in ro_warns:
                             if current.get("warning"):
                                 current["warning"] = f"{current.get('warning')}；{ro_warn}"
                             else:
@@ -2846,7 +3277,83 @@ def _start_monitor_thread(
             if parsed.get("usage") is not None:
                 current["usage"] = _attach_usage_tps(parsed["usage"], current.get("duration_ms"))
             if current.get("status") == "completed":
+                if current.get("task_type") == "review":
+                    try:
+                        review_report = parse_acceptance_report(
+                            current.get("summary") or "",
+                            current.get("prompt_criteria"),
+                            source="independent_review",
+                            review_job_id=job_id,
+                        )
+                    except Exception:
+                        review_report = None
+                    if isinstance(review_report, dict):
+                        current["acceptance_report"] = review_report
+                        target_tid_raw = current.get("target_job_id")
+                        if isinstance(target_tid_raw, str) and target_tid_raw.strip():
+                            target_tid = target_tid_raw.strip()
+                            try:
+                                with interprocess_file_lock(
+                                    _job_lock_path(target_tid, ddir), timeout_sec=10.0
+                                ) as acquired:
+                                    if not acquired:
+                                        raise TimeoutError("target job lock timeout")
+                                    target_job_rec = load_job(target_tid, ddir)
+                                    target_job_rec["acceptance_report"] = review_report
+                                    target_job_rec["review_job_id"] = job_id
+                                    fp_rec = target_job_rec.get("change_fingerprint")
+                                    if review_report.get("verdict") == "fail":
+                                        if isinstance(fp_rec, dict):
+                                            flags_rec = list(fp_rec.get("flags") or [])
+                                            if ACCEPTANCE_FAILED_FLAG not in flags_rec:
+                                                flags_rec.append(ACCEPTANCE_FAILED_FLAG)
+                                            fp_rec["flags"] = flags_rec
+                                            target_job_rec["change_fingerprint"] = fp_rec
+                                    elif isinstance(fp_rec, dict):
+                                        flags_rec = list(fp_rec.get("flags") or [])
+                                        if ACCEPTANCE_FAILED_FLAG in flags_rec:
+                                            fp_rec["flags"] = [
+                                                flag
+                                                for flag in flags_rec
+                                                if flag != ACCEPTANCE_FAILED_FLAG
+                                            ]
+                                            target_job_rec["change_fingerprint"] = fp_rec
+                                    save_job(target_job_rec, ddir)
+                            except Exception as exc:
+                                acc_warn = (
+                                    f"回写目标任务 {target_tid} 验收结论失败："
+                                    f"{type(exc).__name__}: {exc}"
+                                )
+                                if current.get("warning"):
+                                    current["warning"] = f"{current['warning']}；{acc_warn}"
+                                else:
+                                    current["warning"] = acc_warn
+                elif (
+                    current.get("mode") == "rw"
+                    and current.get("prompt_criteria")
+                    and not (
+                        isinstance(current.get("acceptance_report"), dict)
+                        and current["acceptance_report"].get("source") == "independent_review"
+                    )
+                ):
+                    try:
+                        self_report = parse_acceptance_report(
+                            current.get("summary") or "",
+                            current.get("prompt_criteria"),
+                            source="self_check",
+                            review_job_id=None,
+                        )
+                    except Exception:
+                        self_report = None
+                    if isinstance(self_report, dict):
+                        current["acceptance_report"] = self_report
+            if current.get("status") == "completed":
                 latest_cfg, _, _ = load_config(ddir)
+                if mode == "rw" and current.get("changed_files"):
+                    acc_policy = str(latest_cfg.get("acceptance_policy") or "auto")
+                    current["acceptance_risk"] = evaluate_acceptance_risk(
+                        current, acceptance_policy=acc_policy
+                    )
                 if (
                     latest_cfg.get("apply_policy") == "auto_apply"
                     and mode == "rw"
@@ -2869,32 +3376,97 @@ def _start_monitor_thread(
                             )
                             hb_thread.start()
                             try:
-                                apply_res = apply_worktree_changes(
-                                    job_id=job_id,
-                                    repo_root=repo_root,
-                                    worktree_path=wt_path,
-                                    base_commit=str(base_commit or ""),
-                                    force=False,
-                                    max_file_bytes=max_snap,
-                                    data_dir=ddir,
-                                )
+                                gate_kwargs: dict[str, Any] = {}
+                                if _accepts_keyword_callable(get_changed_files, "base_commit"):
+                                    gate_kwargs["base_commit"] = current.get("base_commit")
+                                pending_changes = get_changed_files(wt_path, **gate_kwargs)
+                                oos_now = _check_out_of_scope_gate(current, pending_changes)
+                                if oos_now:
+                                    current["out_of_scope_files"] = oos_now
+                                    current["status"] = "completed"
+                                    current["auto_applied"] = False
+                                    current["error_code"] = "OUT_OF_SCOPE_EDIT"
+                                    oos_warn = (
+                                        "自动合入已阻断（OUT_OF_SCOPE_EDIT：变更超出任务申报 files 范围："
+                                        f"{', '.join(oos_now)}），已保留 Worktree，请人工审阅后手动应用或使用 apply --force 强制合入。"
+                                    )
+                                    if current.get("warning"):
+                                        current["warning"] = f"{current['warning']}；{oos_warn}"
+                                    else:
+                                        current["warning"] = oos_warn
+                                    apply_res: dict[str, Any] | None = None
+                                elif (
+                                    not current.get("worktree_handed_off_to")
+                                    and isinstance(current.get("static_check"), dict)
+                                    and current["static_check"].get("passed") is False
+                                ):
+                                    sc_now = current["static_check"]
+                                    current["status"] = "completed"
+                                    current["auto_applied"] = False
+                                    if current.get("error_code") != "OUT_OF_SCOPE_EDIT":
+                                        current["error_code"] = "STATIC_CHECK_FAILED"
+                                    sc_issue_count = len(sc_now.get("issues") or [])
+                                    sc_compact = format_static_check_compact(sc_now)
+                                    static_warn = (
+                                        "自动合入已阻断（STATIC_CHECK_FAILED：静态体检未通过，"
+                                        f"共 {sc_issue_count} 项问题"
+                                        + (f"：{sc_compact}" if sc_compact else "")
+                                        + "），已保留 Worktree，请修复后重新合入，"
+                                        "或确认无误后使用 apply --force / 面板强制合入。"
+                                    )
+                                    if current.get("warning"):
+                                        current["warning"] = f"{current['warning']}；{static_warn}"
+                                    else:
+                                        current["warning"] = static_warn
+                                    apply_res = None
+                                elif (
+                                    isinstance(current.get("acceptance_risk"), dict)
+                                    and current["acceptance_risk"].get("requires_review_before_apply")
+                                ):
+                                    acc_compact = format_acceptance_risk_compact(
+                                        current["acceptance_risk"]
+                                    )
+                                    current["status"] = "completed"
+                                    current["auto_applied"] = False
+                                    current["error_code"] = ACCEPTANCE_REVIEW_REQUIRED_CODE
+                                    review_warn = (
+                                        "自动合入已暂停（ACCEPTANCE_REVIEW_REQUIRED：命中高风险先审后合规则，"
+                                        + acc_compact
+                                        + f"），已保留 Worktree 未写入主工作区。请审阅 diff 与影响面后执行 turnoutctl apply {job_id} 或在面板点击应用。"
+                                    )
+                                    if current.get("warning"):
+                                        current["warning"] = f"{current['warning']}；{review_warn}"
+                                    else:
+                                        current["warning"] = review_warn
+                                    apply_res = None
+                                else:
+                                    apply_res = apply_worktree_changes(
+                                        job_id=job_id,
+                                        repo_root=repo_root,
+                                        worktree_path=wt_path,
+                                        base_commit=str(base_commit or ""),
+                                        force=False,
+                                        max_file_bytes=max_snap,
+                                        data_dir=ddir,
+                                    )
                             finally:
                                 hb_stop.set()
                                 hb_thread.join(timeout=2.0)
-                        if not apply_res.get("applied") and apply_res.get("snapshot_path") is None:
-                            current["status"] = "completed"
-                            current["error"] = None
-                            no_change_warn = "自动合入已跳过：Worktree 无任何待合入改动。"
-                            if current.get("warning"):
-                                current["warning"] = f"{current['warning']}；{no_change_warn}"
+                        if apply_res is not None:
+                            if not apply_res.get("applied") and apply_res.get("snapshot_path") is None:
+                                current["status"] = "completed"
+                                current["error"] = None
+                                no_change_warn = "自动合入已跳过：Worktree 无任何待合入改动。"
+                                if current.get("warning"):
+                                    current["warning"] = f"{current['warning']}；{no_change_warn}"
+                                else:
+                                    current["warning"] = no_change_warn
                             else:
-                                current["warning"] = no_change_warn
-                        else:
-                            current["status"] = "applied"
-                            current["applied_at"] = time.time()
-                            current["auto_applied"] = True
-                            current["snapshot_path"] = apply_res.get("snapshot_path")
-                            current["error"] = None
+                                current["status"] = "applied"
+                                current["applied_at"] = time.time()
+                                current["auto_applied"] = True
+                                current["snapshot_path"] = apply_res.get("snapshot_path")
+                                current["error"] = None
                     except TurnoutError as exc:
                         current["status"] = "completed"
                         current["error"] = None
@@ -3544,6 +4116,9 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
     repo_root = Path(str(job["repo_root"]))
     max_snap = int(cfg.get("limits", {}).get("max_snapshot_file_bytes", 10485760))
     orphan_recover = bool(force and _is_orphan_recoverable(job))
+    out_of_scope_override = False
+    out_of_scope_files: list[str] = []
+    static_check_override = False
     with require_file_lock(
         repo_lock_path(ddir, repo_root),
         timeout_sec=30.0,
@@ -3556,12 +4131,50 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
             orphan_recover = bool(force and _is_orphan_recoverable(job))
             if not job.get("worktree_path") or not job.get("repo_root"):
                 raise TurnoutError("INVALID_STATE", f"任务 {job_id} 状态为 {job['status']}，不允许合入。")
-            if not Path(str(job["worktree_path"])).exists():
+            wt_path_apply = Path(str(job["worktree_path"]))
+            if not wt_path_apply.exists():
                 raise TurnoutError("INVALID_STATE", f"任务 {job_id} 关联的隔离工作树已不存在，无法重新应用。")
+            apply_changed_kwargs: dict[str, Any] = {}
+            if _accepts_keyword_callable(get_changed_files, "base_commit"):
+                apply_changed_kwargs["base_commit"] = job.get("base_commit")
+            # Fail closed: a TurnoutError from get_changed_files must abort apply,
+            # never bypass the out-of-scope whitelist gate.
+            pending_changes = get_changed_files(wt_path_apply, **apply_changed_kwargs)
+            if pending_changes is not None:
+                _apply_change_fingerprint(job, pending_changes)
+                out_of_scope_files = _check_out_of_scope_gate(job, pending_changes)
+                if out_of_scope_files:
+                    if not force:
+                        save_job(job, ddir)
+                        raise TurnoutError(
+                            "OUT_OF_SCOPE_EDIT",
+                            f"任务 {job_id} 的待合入改动超出申报 files 范围：{', '.join(out_of_scope_files)}；已中止合入（如确认覆盖请传 force=true）。",
+                            {
+                                "job_id": job_id,
+                                "out_of_scope_files": list(out_of_scope_files),
+                            },
+                        )
+                    out_of_scope_override = True
+                if job.get("mode") == "rw" and not job.get("worktree_handed_off_to"):
+                    static_res = run_static_sanity_check(wt_path_apply, pending_changes)
+                    job["static_check"] = static_res
+                    if not static_res.get("passed"):
+                        if not force:
+                            save_job(job, ddir)
+                            raise TurnoutError(
+                                "STATIC_CHECK_FAILED",
+                                f"静态体检未通过（共 {len(static_res.get('issues') or [])} 项问题），拒绝合入。请修复或传 force=true 强制放行。",
+                                {
+                                    "job_id": job_id,
+                                    "issues": static_res.get("issues") or [],
+                                    "static_check": static_res,
+                                },
+                            )
+                        static_check_override = True
             res = apply_worktree_changes(
                 job_id=job_id,
                 repo_root=Path(job["repo_root"]),
-                worktree_path=Path(job["worktree_path"]),
+                worktree_path=wt_path_apply,
                 base_commit=str(job.get("base_commit") or ""),
                 force=bool(force or orphan_recover),
                 max_file_bytes=max_snap,
@@ -3577,8 +4190,27 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
             job["snapshot_path"] = res.get("snapshot_path")
             job["error"] = None
             job["has_recoverable_changes"] = False
+            if job.get("error_code") in (
+                "OUT_OF_SCOPE_EDIT",
+                "STATIC_CHECK_FAILED",
+                ACCEPTANCE_REVIEW_REQUIRED_CODE,
+            ):
+                job.pop("error_code", None)
+            if out_of_scope_override:
+                job["out_of_scope_override"] = True
+            else:
+                job.pop("out_of_scope_override", None)
+            if static_check_override:
+                job["static_check_override"] = True
+            else:
+                job.pop("static_check_override", None)
             save_job(job, ddir)
     result: dict[str, Any] = {"job_id": job_id, "status": "applied", **res}
+    if out_of_scope_override:
+        result["out_of_scope_override"] = True
+        result["out_of_scope_files"] = list(out_of_scope_files)
+    if static_check_override:
+        result["static_check_override"] = True
     if orphan_recover:
         result["recovered_from_orphan"] = True
         result["message"] = "ORPHANED_JOB 失联任务已成功恢复并合入改动。"
@@ -3610,6 +4242,8 @@ def undo_job(job_id: str, force: bool = False, data_dir: Path | None = None) -> 
             res = undo_snapshot(job_id, force=force, data_dir=ddir)
             cur["status"] = "reverted"
             cur["reverted_at"] = time.time()
+            cur.pop("out_of_scope_override", None)
+            cur.pop("static_check_override", None)
             save_job(cur, ddir)
             return {"job_id": job_id, "status": "reverted", **res}
 

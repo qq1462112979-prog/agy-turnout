@@ -16,16 +16,36 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from server.config import (
+from server.config import (  # noqa: E402
     atomic_write_json,
     get_data_dir,
     load_config,
     normalize_routing,
     resolve_executable,
 )
-from server.session_registry import record_session_context
+from server.session_registry import record_session_context  # noqa: E402
 
-MANUAL_OVERRIDE_KEYWORDS = ("turnout", "子代理", "opencode", "dsh", "委派", "外包", "subagent", "delegate")
+try:
+    from server.acceptance import is_peripheral_path  # noqa: E402
+except ImportError:
+
+    def is_peripheral_path(rel_path: str) -> bool:
+        cleaned = str(rel_path or "").strip().replace("\\", "/")
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if not cleaned:
+            return False
+        lowered = cleaned.lower()
+        parts = lowered.split("/")
+        if "docs" in parts[:-1] or "tests" in parts[:-1]:
+            return True
+        base = parts[-1]
+        if base.endswith(".md") or ".test." in base:
+            return True
+        return False
+
+
+MANUAL_OVERRIDE_KEYWORDS = ("turnout", "子代理", "委派", "外包", "subagent", "delegate")
 NEGATION_KEYWORDS = (
     "不要用",
     "别用",
@@ -67,30 +87,35 @@ _EN_NEGATION_RE = re.compile(
 )
 NATIVE_GATE_LIMITS: dict[str, dict[str, Any]] = {
     "conservative": {
-        "max_read_files": None,
-        "block_research": False,
-        "max_edit_lines": 120,
+        "max_read_files": 3,
+        "block_research": True,
+        "max_edit_lines": None,
+        "peripheral_edit_lines": None,
         "max_single_read_lines": None,
     },
     "balanced": {
-        "max_read_files": 3,
+        "max_read_files": 2,
         "block_research": True,
-        "max_edit_lines": 40,
+        "max_edit_lines": None,
+        "peripheral_edit_lines": 40,
         "max_single_read_lines": None,
     },
     "aggressive": {
         "max_read_files": 2,
         "block_research": True,
         "max_edit_lines": 30,
+        "peripheral_edit_lines": 30,
         "max_single_read_lines": 200,
     },
     "max": {
         "max_read_files": 1,
         "block_research": True,
-        "max_edit_lines": 20,
+        "max_edit_lines": 30,
+        "peripheral_edit_lines": 20,
         "max_single_read_lines": 150,
     },
 }
+CORE_DELEGATION_ASK_THRESHOLD = 3
 _EXEMPT_BASENAMES = {"agents.md", "gemini.md", "claude.md", "readme.md", "skill.md"}
 _EXEMPT_PATH_PREFIXES = ("docs/", ".agents/", ".gemini/")
 _FINISHED_JOB_STATUSES = ("completed", "failed", "timed_out", "stopped", "applied", "reverted")
@@ -98,12 +123,12 @@ _STATE_FILENAME = ".turnout_hook_state.json"
 _MAX_STATE_ENTRIES = 200
 _FAILURE_HISTORY_WINDOW_SEC = 1800
 _COMPACT_DELEGATION_HINTS: dict[str, str] = {
-    "conservative": "Delegate only broad ro/docs/medium single tasks.",
-    "balanced": "Delegate 4+ file ro, medium edits, tests & reviews.",
+    "conservative": "Assist: keep core edits in main; offload >3-file ro & research.",
+    "balanced": "Balanced: keep core refactors in main; offload >2-file ro & >40L test edits.",
     "aggressive": "Proactively delegate ro, edits, tests & docs in parallel.",
     "max": (
-        "Tech Lead: keep plan/verify/<=20L tweaks in main; "
-        "offload reads, reviews, coding & tests."
+        "Offload Max: keep plan/verify/<=30L tweaks in main; "
+        "offload reads, coding & tests."
     ),
 }
 _NATIVE_TOOL_NAMES = frozenset(
@@ -116,6 +141,7 @@ _NATIVE_TOOL_NAMES = frozenset(
         "write_file",
         "write_to_file",
         "invoke_subagent",
+        "run_command",
     }
 )
 _NATIVE_TOOL_PREFIXES = (
@@ -144,6 +170,7 @@ def _compute_state_fp(cfg: dict[str, Any], ready_backends: list[str]) -> str:
     dispatch_mode = str(cfg.get("dispatch_mode") or "auto")
     delegation_level = str(cfg.get("delegation_level") or "balanced")
     apply_policy = str(cfg.get("apply_policy") or "review")
+    acceptance_policy = str(cfg.get("acceptance_policy") or "auto")
     default_backend = str(cfg.get("default_backend") or "auto")
     routing = normalize_routing(cfg.get("routing"))
     raw_swarm = cfg.get("swarm")
@@ -158,6 +185,7 @@ def _compute_state_fp(cfg: dict[str, Any], ready_backends: list[str]) -> str:
             "dispatch_mode": dispatch_mode,
             "delegation_level": delegation_level,
             "apply_policy": apply_policy,
+            "acceptance_policy": acceptance_policy,
             "default_backend": default_backend,
             "routing": routing,
             "swarm": swarm,
@@ -173,6 +201,7 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
     dispatch_mode = str(cfg.get("dispatch_mode") or "auto")
     delegation_level = str(cfg.get("delegation_level") or "balanced")
     apply_policy = str(cfg.get("apply_policy") or "review")
+    acceptance_policy = str(cfg.get("acceptance_policy") or "auto")
     routing = normalize_routing(cfg.get("routing"))
     ready_backends = _ready_backends(cfg)
     fp = _compute_state_fp(cfg, ready_backends)
@@ -196,7 +225,7 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
         )
         system_msg = (
             f"[Turnout State] dispatch=auto delegation={delegation_level} apply={apply_policy} "
-            f"ready={ready_str} routing={routing_str}. {hint}"
+            f"accept={acceptance_policy} ready={ready_str} routing={routing_str}. {hint}"
         )
         raw_swarm = cfg.get("swarm")
         swarm_cfg = raw_swarm if isinstance(raw_swarm, dict) else {}
@@ -870,13 +899,44 @@ def _recent_host_fallback(conv_id: str, data_dir: Path | None) -> bool:
         return False
 
 
-def _has_turnout_context(text: str) -> bool:
+def _manual_override_keywords(cfg: dict[str, Any] | None = None) -> tuple[str, ...]:
+    keywords: list[str] = list(MANUAL_OVERRIDE_KEYWORDS)
+    seen = set(keywords)
+    try:
+        from server.adapters import registered_adapter_types
+
+        for adapter_type in registered_adapter_types():
+            clean = str(adapter_type or "").strip().lower()
+            if clean and clean not in seen:
+                seen.add(clean)
+                keywords.append(clean)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        sys.stderr.write(
+            "[agy-turnout] 无法读取适配器注册表，手动 override 关键字仅使用静态/配置后端名："
+            f"{exc}\n"
+        )
+    if isinstance(cfg, dict):
+        backends = cfg.get("backends")
+        if isinstance(backends, dict):
+            for name in backends:
+                clean = str(name or "").strip().lower()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    keywords.append(clean)
+    return tuple(keywords)
+
+
+def _has_turnout_context(text: str, cfg: dict[str, Any] | None = None) -> bool:
     lowered = text.lower()
-    return any(kw in lowered for kw in MANUAL_OVERRIDE_KEYWORDS)
+    return any(kw in lowered for kw in _manual_override_keywords(cfg))
 
 
 def _is_negated_occurrence(
-    text: str, index: int, *, strip_context: bool = True
+    text: str,
+    index: int,
+    *,
+    strip_context: bool = True,
+    context_keywords: tuple[str, ...] | None = None,
 ) -> bool:
     segment = text[:index]
     cut = 0
@@ -887,7 +947,7 @@ def _is_negated_occurrence(
     tail = segment[cut:]
     if strip_context:
         ctx_end = 0
-        for kw in MANUAL_OVERRIDE_KEYWORDS:
+        for kw in (context_keywords if context_keywords is not None else _manual_override_keywords()):
             pos = tail.rfind(kw)
             if pos != -1:
                 end = pos + len(kw)
@@ -906,7 +966,11 @@ def _is_negated_occurrence(
 
 
 def _has_non_negated_keyword(
-    text: str, keywords: tuple[str, ...], *, strip_context: bool = True
+    text: str,
+    keywords: tuple[str, ...],
+    *,
+    strip_context: bool = True,
+    context_keywords: tuple[str, ...] | None = None,
 ) -> bool:
     lowered = text.lower()
     for kw in keywords:
@@ -917,20 +981,24 @@ def _has_non_negated_keyword(
             if idx < 0:
                 break
             if not _is_negated_occurrence(
-                lowered, idx, strip_context=strip_context
+                lowered,
+                idx,
+                strip_context=strip_context,
+                context_keywords=context_keywords,
             ):
                 return True
             start = idx + max(1, len(kw_lower))
     return False
 
 
-def _has_negation(text: str) -> bool:
+def _has_negation(text: str, cfg: dict[str, Any] | None = None) -> bool:
     lowered = text.lower()
-    if not _has_turnout_context(lowered):
+    override_keywords = _manual_override_keywords(cfg)
+    if not any(kw in lowered for kw in override_keywords):
         return False
     if any(kw in lowered for kw in NEGATION_KEYWORDS):
         return True
-    for kw in MANUAL_OVERRIDE_KEYWORDS:
+    for kw in override_keywords:
         kw_lower = kw.lower()
         start = 0
         while True:
@@ -943,9 +1011,11 @@ def _has_negation(text: str) -> bool:
     return False
 
 
-def _instance_last_input_matches_override(last_input: str) -> bool:
+def _instance_last_input_matches_override(
+    last_input: str, cfg: dict[str, Any] | None = None
+) -> bool:
     lowered = last_input.lower()
-    if _has_negation(lowered):
+    if _has_negation(lowered, cfg):
         return True
     return _has_non_negated_keyword(lowered, NATIVE_BYPASS_KEYWORDS)
 
@@ -972,7 +1042,7 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
             return {"decision": "allow"}
 
         last_input = str(payload.get("lastUserInput") or "")
-        if _instance_last_input_matches_override(last_input):
+        if _instance_last_input_matches_override(last_input, cfg):
             return {"decision": "allow"}
 
         conv_id = str(payload.get("conversationId") or "").strip()
@@ -1081,6 +1151,22 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
             est_lines = int(info.get("est_lines") or 0)
             if est_lines < 0:
                 est_lines = 0
+            rel_str = str(raw_path or "")
+            if resolved is not None:
+                for root in roots:
+                    try:
+                        rel_str = resolved.relative_to(root).as_posix()
+                        break
+                    except ValueError:
+                        continue
+            is_periph = is_peripheral_path(rel_str)
+            effective_max_edit = (
+                limits.get("peripheral_edit_lines")
+                if is_periph
+                else limits.get("max_edit_lines")
+            )
+            if effective_max_edit is None:
+                return {"decision": "allow"}
             if conv_id:
                 state_path = _state_file_path(payload, data_dir)
                 fp = _compute_state_fp(cfg, ready_backends)
@@ -1091,8 +1177,8 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
                     entry = _ensure_state_entry(state, conv_id, fp)
                     dirty = _sync_turn_entry(entry, last_input)
                     edits = int(entry["turn_edit_lines"])
-                    max_edit_lines = limits.get("max_edit_lines")
-                    if max_edit_lines is not None and (edits + est_lines) > int(max_edit_lines):
+                    max_edit_lines = effective_max_edit
+                    if (edits + est_lines) > int(max_edit_lines):
                         if dirty:
                             _persist_state(state_path, state)
                         return {
@@ -1102,7 +1188,7 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
                                 f"{est_lines} line(s) exceeds per-user-turn budget "
                                 f"({edits + est_lines}/{max_edit_lines} lines). Split into a scoped "
                                 "turnout_run(mode='rw', task_type='edit', files=[...], prompt=...) with exact line "
-                                "ranges (<=10 steps) instead."
+                                "ranges instead."
                             ),
                         }
                     entry["turn_edit_lines"] = edits + est_lines
@@ -1115,9 +1201,83 @@ def _evaluate_native_gate(payload: dict[str, Any], data_dir: Path | None = None)
         return {"decision": "allow"}
 
 
+_WATCHDOG_CHAIN_SPLIT_RE = re.compile(r"&&|\|\||[;|&\r\n]")
+_WATCHDOG_TOKEN_RE = re.compile(r'"[^"]*"|\'[^\']*\'|[^\s"\']+')
+_WATCHDOG_CMD_RE = re.compile(
+    r"^(?:turnoutctl(?:\.(?:cmd|ps1|bat|exe))?|server\.ctl|ctl\.py)$",
+    re.IGNORECASE,
+)
+
+
+def _watchdog_subcommands(cmd: str) -> list[str]:
+    subcommands: list[str] = []
+    for segment in _WATCHDOG_CHAIN_SPLIT_RE.split(cmd):
+        if not segment or not segment.strip():
+            continue
+        tokens = [tok.strip("\"'") for tok in _WATCHDOG_TOKEN_RE.findall(segment)]
+        tokens = [tok for tok in tokens if tok]
+        cmd_index: int | None = None
+        for idx, tok in enumerate(tokens):
+            base = tok.replace("\\", "/").rsplit("/", 1)[-1]
+            if _WATCHDOG_CMD_RE.match(base):
+                cmd_index = idx
+                break
+        if cmd_index is None:
+            continue
+        skip_next = False
+        for tok in tokens[cmd_index + 1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in ("-d", "--data-dir"):
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            subcommands.append(tok.lower())
+            break
+    return subcommands
+
+
+def _evaluate_run_command_watchdog(tool_call: Any) -> dict[str, Any] | None:
+    if not isinstance(tool_call, dict):
+        return None
+    if _base_tool_name(tool_call.get("name")) != "run_command":
+        return None
+    raw_args = tool_call.get("args")
+    args = raw_args if isinstance(raw_args, dict) else {}
+    cmd = _first_str(args, ("CommandLine", "command_line", "command")) or ""
+    lowered = cmd.lower()
+    if "turnoutctl" not in lowered and "server.ctl" not in lowered and "ctl.py" not in lowered:
+        return {"decision": "allow"}
+    subcommands = _watchdog_subcommands(cmd)
+    if any(sub in ("stop", "discard") for sub in subcommands):
+        return {
+            "decision": "ask",
+            "reason": (
+                "[Turnout Watchdog] 主控尝试执行 turnoutctl stop/discard，可能中断进行中任务或丢弃未审变更。"
+                "请确认是否放行（或在 Turnout 面板中直接操作）。"
+            ),
+        }
+    if "await" in subcommands:
+        alarm = _first_int(args, ("NotificationTimeoutSeconds", "notification_timeout_seconds"))
+        if alarm is not None and alarm > 0:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "[Turnout Watchdog] 禁止对 turnoutctl await 设置 NotificationTimeoutSeconds 超时闹钟。"
+                    "请去掉 NotificationTimeoutSeconds 重试，由服务端双时钟看门狗统一裁决超时。"
+                ),
+            }
+    return {"decision": "allow"}
+
+
 def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
     record_session_context(payload, data_dir=data_dir)
     tool_call = payload.get("toolCall")
+    watchdog = _evaluate_run_command_watchdog(tool_call)
+    if watchdog is not None:
+        return watchdog
     is_run, is_wrapped, run_args, can_overwrite = _extract_turnout_run_call(tool_call)
     is_status = False
     if not is_run:
@@ -1144,10 +1304,14 @@ def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -
 
     if is_run and cfg.get("dispatch_mode") == "manual":
         last_input = str(payload.get("lastUserInput") or "").lower()
+        override_keywords = _manual_override_keywords(cfg)
         has_override = _has_non_negated_keyword(
-            last_input, MANUAL_OVERRIDE_KEYWORDS, strip_context=False
+            last_input,
+            override_keywords,
+            strip_context=False,
+            context_keywords=override_keywords,
         )
-        has_negation = _has_negation(last_input)
+        has_negation = _has_negation(last_input, cfg)
         if has_negation or not has_override:
             res: dict[str, Any] = {
                 "decision": "ask",
@@ -1156,6 +1320,49 @@ def handle_pre_tool_use(payload: dict[str, Any], data_dir: Path | None = None) -
             if overwrite:
                 res["overwrite"] = overwrite
             return res
+
+    if is_run and cfg.get("dispatch_mode") != "manual":
+        mode = str(run_args.get("mode") or "ro").strip().lower()
+        task_type = str(run_args.get("task_type") or "").strip().lower()
+        if mode == "rw" and task_type != "test":
+            raw_files = run_args.get("files")
+            core_files: list[str] = []
+            seen_files: set[str] = set()
+            if isinstance(raw_files, list):
+                for item in raw_files:
+                    if not isinstance(item, str):
+                        continue
+                    cleaned = item.strip()
+                    if not cleaned:
+                        continue
+                    norm_key = re.sub(r":\d+(?:-\d+)?$", "", cleaned.replace("\\", "/")).strip().lstrip("./").lower()
+                    if not norm_key or norm_key in seen_files:
+                        continue
+                    seen_files.add(norm_key)
+                    if not is_peripheral_path(cleaned):
+                        core_files.append(cleaned)
+            if len(core_files) >= CORE_DELEGATION_ASK_THRESHOLD:
+                last_input = str(payload.get("lastUserInput") or "")
+                override_keywords = _manual_override_keywords(cfg)
+                explicitly_authorized = _has_non_negated_keyword(
+                    last_input,
+                    override_keywords,
+                    strip_context=False,
+                    context_keywords=override_keywords,
+                ) and not _has_negation(last_input, cfg)
+                if not explicitly_authorized:
+                    more = "..." if len(core_files) > 4 else ""
+                    res = {
+                        "decision": "ask",
+                        "reason": (
+                            f"[Turnout Core Guard] 主控正尝试将涉及 {len(core_files)} 个核心源码文件"
+                            f"（{', '.join(core_files[:4])}{more}）的写任务外包给外部子代理。"
+                            "跨多文件核心改动建议由主控一气呵成以保持工程一体性；请确认是否放行外包。"
+                        ),
+                    }
+                    if overwrite:
+                        res["overwrite"] = overwrite
+                    return res
 
     res = {"decision": "allow"}
     if overwrite:

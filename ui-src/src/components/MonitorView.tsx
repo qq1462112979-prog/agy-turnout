@@ -12,10 +12,12 @@ import type {
   UiStateResponse,
 } from '../types';
 import {
+  type AcceptanceBadge,
   canApplyJob,
   canDiscardJob,
   canUndoJob,
   formatCacheHitRate,
+  formatDiffStatCompact,
   formatDuration,
   formatElapsed,
   formatErrorBadge,
@@ -23,15 +25,31 @@ import {
   formatSwarmIntensity,
   formatTokens,
   formatTps,
+  getAcceptanceBadgeClass,
+  getAcceptanceBadges,
   getJobCacheHitRate,
   getJobCacheReadTokens,
   getJobNonCacheTokens,
   getStatusMeta,
+  getSwarmRiskBadges,
   isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
 
 const STALL_THRESHOLD_MS = 45_000;
+
+function mergeJobRiskBadges(jobs: JobRecord[]): AcceptanceBadge[] {
+  const seen = new Set<string>();
+  const badges: AcceptanceBadge[] = [];
+  for (const job of jobs) {
+    for (const badge of getAcceptanceBadges(job)) {
+      if (seen.has(badge.key)) continue;
+      seen.add(badge.key);
+      badges.push(badge);
+    }
+  }
+  return badges;
+}
 
 export interface ActiveSwarmWave {
   swarmId: string;
@@ -576,6 +594,8 @@ function MonitorActiveRow({
   const headline = laneHeadline(job);
   const metrics = jobLaneMetrics(job);
   const busy = busyJobId === job.job_id;
+  const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
+  const riskBadges = getAcceptanceBadges(job);
 
   return (
     <div
@@ -612,6 +632,19 @@ function MonitorActiveRow({
           <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
             {job.backend}
           </span>
+          {riskBadges.map((badge) => (
+            <span
+              key={badge.key}
+              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
+            >
+              {badge.label}
+            </span>
+          ))}
+          {diffStat ? (
+            <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
+              {diffStat}
+            </span>
+          ) : null}
           <span className="min-w-0 truncate font-mono text-[10px] text-ink-subtle optical-tabular">
             #{formatShortId(job.job_id)}
           </span>
@@ -678,7 +711,7 @@ function MonitorHistoryRow({
   handlers: MonitorActionHandlers;
 }) {
   const meta = getStatusMeta(job.status);
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
   const errorBadgeClass =
     job.status === 'timed_out' || job.timeout_reason
       ? 'bg-status-warning/10 text-status-warning'
@@ -686,6 +719,8 @@ function MonitorHistoryRow({
   const headline = laneHeadline(job);
   const metrics = jobLaneMetrics(job);
   const busy = busyJobId === job.job_id;
+  const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
+  const riskBadges = getAcceptanceBadges(job);
 
   return (
     <div
@@ -724,6 +759,14 @@ function MonitorHistoryRow({
               {errorBadge}
             </span>
           ) : null}
+          {riskBadges.map((badge) => (
+            <span
+              key={badge.key}
+              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
+            >
+              {badge.label}
+            </span>
+          ))}
           {job.task_type ? (
             <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-muted whitespace-nowrap">
               {job.task_type}
@@ -732,6 +775,11 @@ function MonitorHistoryRow({
           <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
             {job.backend}
           </span>
+          {diffStat ? (
+            <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
+              {diffStat}
+            </span>
+          ) : null}
           <span className="min-w-0 truncate font-mono text-[10px] text-ink-subtle optical-tabular">
             #{formatShortId(job.job_id)}
           </span>
@@ -910,6 +958,36 @@ export function MonitorView({
           <div className="optical-luma-list border-t border-b border-divider divide-y divide-divider bg-surface-1">
             {activeSwarms.map((wave) => {
               const telemetry = waveTokenTelemetry(wave);
+              const swarmRiskBadges = wave.summary
+                ? getSwarmRiskBadges(wave.summary)
+                : mergeJobRiskBadges(wave.jobs);
+              const fallbackAdded = wave.jobs.reduce(
+                (total, job) => total + (job.change_fingerprint?.total_added ?? 0),
+                0,
+              );
+              const fallbackDeleted = wave.jobs.reduce(
+                (total, job) => total + (job.change_fingerprint?.total_deleted ?? 0),
+                0,
+              );
+              const waveAdded =
+                typeof wave.summary?.total_added === 'number' &&
+                Number.isFinite(wave.summary.total_added)
+                  ? wave.summary.total_added
+                  : fallbackAdded;
+              const waveDeleted =
+                typeof wave.summary?.total_deleted === 'number' &&
+                Number.isFinite(wave.summary.total_deleted)
+                  ? wave.summary.total_deleted
+                  : fallbackDeleted;
+              const waveChangedFiles =
+                typeof wave.summary?.changed_files_count === 'number' &&
+                wave.summary.changed_files_count > 0
+                  ? wave.summary.changed_files_count
+                  : 0;
+              const waveDiffLabel =
+                waveAdded > 0 || waveDeleted > 0
+                  ? `+${waveAdded}/-${waveDeleted}${waveChangedFiles > 0 ? ` · ${waveChangedFiles}文件` : ''}`
+                  : '';
               return (
                 <div key={`swarm:${wave.swarmId}`}>
                   <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 bg-surface-2/60 px-3 py-2">
@@ -925,6 +1003,19 @@ export function MonitorView({
                       <span className="shrink-0 text-[11px] text-ink-secondary whitespace-nowrap">
                         {waveCountsLabel(wave)}
                       </span>
+                      {waveDiffLabel ? (
+                        <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
+                          {waveDiffLabel}
+                        </span>
+                      ) : null}
+                      {swarmRiskBadges.map((badge) => (
+                        <span
+                          key={badge.key}
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
+                        >
+                          {badge.label}
+                        </span>
+                      ))}
                       {telemetry ? (
                         <span className="min-w-0 truncate text-[10px] text-ink-subtle optical-tabular">
                           {telemetry}

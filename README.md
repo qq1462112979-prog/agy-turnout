@@ -2,13 +2,13 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.5.0 已发布 —— 完成 Swarm 4 档并行编排（`off`/`light`/`standard`/`turbo`、背压队列、严格文件锁守卫、批量零 Token 控制）、Live Operations & Swarm Watchtower 监控视图（`任务 | 监控`、45s 静默停滞告警、吸底日志）、`session_id="auto"` 确定性暖会话复用与每后端 `warm_session_ttl_min`（默认 20 分钟）、Diff-First `review` 协议、`RO->RW`/`RW->RW` Worktree 复用、MCP 重启 Worker 接管，以及 Hook `/compact` 注入去重与 `[Turnout State]` 载荷瘦身（-56.5%）；284 个单元测试与 1003.1 KB 单文件离线面板构建全通过。
+> **当前状态**：v1.5.0 已发布 —— 完成 Swarm 4 档并行编排（`off`/`light`/`standard`/`turbo`、背压队列、严格文件锁守卫、批量零 Token 控制）、Live Operations & Swarm Watchtower 监控视图（`任务 | 监控`、45s 静默停滞告警、吸底日志）、`session_id="auto"` 确定性暖会话复用与每后端 `warm_session_ttl_min`（默认 20 分钟）、Diff-First `review` 协议、`RO->RW`/`RW->RW` Worktree 复用、MCP 重启 Worker 接管，以及 Hook `/compact` 注入去重与 `[Turnout State]` 载荷瘦身（-56.5%）；另已落地 `turnoutctl run`、仅回环本地 Web 面板桥接 `server/web_bridge.py` 与 v1.6 审查闭环 P0-1/P0-2（`files` 白名单守卫 + 客观变更指纹）；327 个单元测试（23 组）与 1007.8 KB 单文件离线面板构建全通过。
 
 ### 面板预览
 
 | 精简视图（流光任务队列） | 监控视图（摘要 / Diff / 实时日志） | 子代理与密钥配置抽屉 |
 | :---: | :---: | :---: |
-| ![精简视图](assets/panel-minimal.jpg) | ![监控视图](assets/panel-monitor.jpg) | ![配置抽屉](assets/panel-settings.jpg) |
+| ![精简视图](assets/panel-minimal.png) | ![监控视图](assets/panel-monitor.png) | ![配置抽屉](assets/panel-settings.png) |
 
 ## 1. 核心功能
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
@@ -59,13 +59,14 @@ agy plugin list --json
 
 ### 零 Token 本地控制 CLI
 ```bash
+turnoutctl run [--cwd <dir>] (--prompt <text> | --prompt-file <path|->) [--backend <name|auto>] [--tier cheap|strong] [--mode ro|rw] [--use-worktree | --no-use-worktree] [--session-id <id>] [--wait <0..300>] [--conv <id>] [--task-type <type>] [--files <path[,path]>...] [--context <text>] [--verify <cmd>] [--swarm-id <id>] [--json] # 直调 start_job() 启动后台子代理任务（--prompt-file - 从 stdin 读 UTF-8 并剔除 BOM；--files 可重复或逗号分隔，显式为空返回 INVALID_ARGUMENT；--cwd 规范为绝对路径，省略取当前目录；--wait 默认 0 异步返回）
 turnoutctl list [-c <conv_id>] [--limit <n>] [--json] # 列出最近任务与状态（可按对话 ID 过滤）
 turnoutctl status <job_id>               # 查看单任务状态 JSON
 turnoutctl await <job_id...> [--any] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待并汇总结果（退出码 0/1/124）
 turnoutctl watch <job_id>                # 实时跟踪日志（Ctrl+C 不杀任务；退出码 0/1）
 turnoutctl diff <job_id> [--json]        # 查看 Worktree 改动差异
 turnoutctl stop <job_id>                 # 停止运行中的任务进程组
-turnoutctl apply <job_id> [--force]      # 冲突检查 + 拍快照 + 合入主工作区
+turnoutctl apply <job_id> [--force]      # files 白名单校验 + 冲突检查 + 拍快照 + 合入主工作区（越界返回 OUT_OF_SCOPE_EDIT 并中止；--force 放行越界并记录 out_of_scope_override）
 turnoutctl undo <job_id> [--force]       # 校验 SHA-256 后无损撤回
 turnoutctl discard <job_id>              # 丢弃临时 Worktree 副本
 turnoutctl mode <auto|manual>            # 切换派活模式
@@ -84,6 +85,15 @@ turnoutctl cleanup                       # 清理过期日志与快照（保护�
 turnoutctl doctor                        # 环境自检
 ```
 
+### 本地 Web 面板桥接（可选，零第三方依赖）
+```bash
+# 启动仅回环可达的本地 HTTP 桥接（复用 ui/panel.html 与 ${PLUGIN_DATA}，默认 127.0.0.1:8765）
+python server/web_bridge.py --host 127.0.0.1 --port 8765
+# 浏览器打开 http://127.0.0.1:8765/ ；--host ::1 支持 IPv6 回环，--data-dir 可覆盖数据目录
+```
+- **令牌**：`--no-auth` 关闭校验（仅本机可信调试）；否则优先 `--token`，其次环境变量 `TURNOUT_WEB_TOKEN`，都未提供时自动生成并写入 `${PLUGIN_DATA}/web_token`（stdout 仅打印掩码前缀与路径）。`/api/health` 与面板 HTML 免令牌，其余 `/api/*` 均需 `X-Turnout-Token`。
+- **回环守卫**：仅允许绑定回环地址；Host 必须匹配回环地址与绑定端口，带 Origin 的请求必须精确命中同源回环 Origin（CORS 仅对精确匹配 Origin 返回），否则 403 `FORBIDDEN_HOST`/`FORBIDDEN_ORIGIN`。完整接口契约见 `docs/API_SPEC.md` 5.1 节。
+
 ## 4. 目录结构
 
 ```text
@@ -98,8 +108,9 @@ agy-turnout/
 ├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
+│   ├── web_bridge.py          # 仅回环监听的本地 Web 面板 HTTP 桥接（零第三方依赖）
 │   └── ...                    # config / secret_vault / hook_runner / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 14 组 unittest 自动化测试（216 用例）
+├── tests/                     # 23 组 unittest 自动化测试（327 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

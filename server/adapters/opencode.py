@@ -418,7 +418,7 @@ class OpenCodeAdapter(BackendAdapter):
             obj = _parse_json_object_line(raw_line)
             if obj is None:
                 kind = "error" if _looks_like_error(stripped) else "status"
-                _add(kind, "终端输出", stripped[:800])
+                _add(kind, "终端输出", stripped[:2000])
                 continue
 
             ev_type = str(obj.get("type") or "")
@@ -431,7 +431,7 @@ class OpenCodeAdapter(BackendAdapter):
             elif ev_type in ("thinking", "reasoning"):
                 if step_num == 0:
                     step_num = 1
-                _add("thinking", "推理思考", _extract_text(obj, part)[:800], step=step_num, timestamp_ms=ts)
+                _add("thinking", "推理思考", _extract_text(obj, part)[:4000], step=step_num, timestamp_ms=ts)
             elif ev_type in ("tool_use", "tool_call"):
                 if step_num == 0:
                     step_num = 1
@@ -453,14 +453,14 @@ class OpenCodeAdapter(BackendAdapter):
                 _add(
                     "tool",
                     f"调用工具 · {tool}",
-                    " | ".join(pieces)[:800],
+                    " | ".join(pieces)[:2000],
                     step=step_num,
                     timestamp_ms=ts,
                 )
             elif ev_type in ("text", "assistant", "message", "final"):
                 if step_num == 0:
                     step_num = 1
-                _add("text", "助手输出", _extract_text(obj, part)[:800], step=step_num, timestamp_ms=ts)
+                _add("text", "助手输出", _extract_text(obj, part)[:12000], step=step_num, timestamp_ms=ts)
             elif ev_type in ("step_finish", "step_end", "turn_end"):
                 if step_num == 0:
                     step_num = 1
@@ -470,17 +470,17 @@ class OpenCodeAdapter(BackendAdapter):
                 _add(
                     "step",
                     f"步骤 {step_num} 完成",
-                    reason[:800],
+                    reason[:2000],
                     step=step_num,
                     timestamp_ms=ts,
                     tokens=tokens,
                 )
             elif ev_type == "background_wait":
                 detail = _extract_background_detail(obj) or ""
-                _add("wait", "等待后台任务", detail[:800], timestamp_ms=ts)
+                _add("wait", "等待后台任务", detail[:2000], timestamp_ms=ts)
             elif ev_type == "error":
                 err_msg = _extract_error_message(obj, part)
-                _add("error", "执行错误", err_msg[:800], step=step_num or None, timestamp_ms=ts)
+                _add("error", "执行错误", err_msg[:12000], step=step_num or None, timestamp_ms=ts)
 
         trimmed = events[-max_events:]
         for idx, event in enumerate(trimmed, start=1):

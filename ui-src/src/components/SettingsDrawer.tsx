@@ -8,6 +8,7 @@ import {
 } from '../optical/react/index';
 import { useOpticalContext } from '../optical/react/OpticalProvider';
 import type {
+  AcceptancePolicy,
   AdapterOptionSpec,
   AdapterUiSchema,
   ApplyPolicy,
@@ -36,6 +37,7 @@ export interface SettingsDrawerProps {
   dispatchMode?: DispatchMode;
   delegationLevel?: DelegationLevel;
   applyPolicy?: ApplyPolicy;
+  acceptancePolicy?: AcceptancePolicy;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secretSlots?: SecretSlot[];
@@ -50,6 +52,7 @@ export interface SettingsDrawerProps {
     dispatch_mode?: DispatchMode;
     delegation_level?: DelegationLevel;
     apply_policy?: ApplyPolicy;
+    acceptance_policy?: AcceptancePolicy;
   }) => void | Promise<void>;
 }
 
@@ -70,7 +73,8 @@ const SWARM_INTENSITY_OPTIONS: readonly { value: SwarmIntensity; label: string }
   { value: 'turbo', label: '高强' },
 ];
 
-type TaskDispatchLevel = 'manual' | DelegationLevel;
+type TierLevel = 'conservative' | 'balanced' | 'max';
+type TaskDispatchLevel = 'manual' | TierLevel;
 
 const APPLY_POLICY_OPTIONS: readonly { value: ApplyPolicy; label: string }[] = [
   { value: 'review', label: '审阅合入' },
@@ -82,8 +86,42 @@ const APPLY_POLICY_HELP_ITEMS: readonly { value: ApplyPolicy; label: string; des
   { value: 'auto_apply', label: '自动合入', desc: '写任务完成即先拍快照并自动合入，可随时撤回' },
 ];
 
+const ACCEPTANCE_POLICY_OPTIONS: readonly { value: AcceptancePolicy; label: string }[] = [
+  { value: 'auto', label: '智能' },
+  { value: 'fast', label: '极速' },
+  { value: 'standard', label: '常规' },
+  { value: 'strict', label: '严格' },
+];
+
+const ACCEPTANCE_POLICY_HELP_ITEMS: readonly {
+  value: AcceptancePolicy;
+  label: string;
+  desc: string;
+}[] = [
+  {
+    value: 'auto',
+    label: '智能',
+    desc: '纯脚本按风险自动定档：低风险直过，多核心文件/跨文件影响/含业务标准时暂停合入回传审阅',
+  },
+  {
+    value: 'fast',
+    label: '极速',
+    desc: '仅执行机械闸门（越界、静态体检、冲突），零额外审阅等待',
+  },
+  {
+    value: 'standard',
+    label: '常规',
+    desc: '机械闸门放行，业务复审按需后置执行，有快照可随时撤回',
+  },
+  {
+    value: 'strict',
+    label: '严格',
+    desc: '全部写任务先审后合：暂停自动合入，回传 Diff 与影响面审阅后再应用',
+  },
+];
+
 export interface DelegationTierMeta {
-  level: DelegationLevel;
+  level: TierLevel;
   step: number;
   label: string;
   short: string;
@@ -94,30 +132,23 @@ const DELEGATION_TIERS: readonly DelegationTierMeta[] = [
   {
     level: 'conservative',
     step: 1,
-    label: '保守',
-    short: '保守',
-    desc: '微小改动留给主控，仅外包宽范围探索、文档或独立大模块',
+    label: '辅助',
+    short: '辅助',
+    desc: '核心源码永不拦截主控；超 3 文件只读/调研自动外包，外包 ≥3 个核心文件弹窗确认',
   },
   {
     level: 'balanced',
     step: 2,
-    label: '均衡',
-    short: '均衡',
-    desc: '常规多文件探索、编码与测试默认外包，主控拆解与终验',
-  },
-  {
-    level: 'aggressive',
-    step: 3,
-    label: '积极',
-    short: '积极',
-    desc: '除极简改动外优先并行外包，最大化节省主控上下文',
+    label: '省流',
+    short: '省流',
+    desc: '核心重构留给主控；超 2 文件只读与大段单测外包，外包 ≥3 个核心文件弹窗确认',
   },
   {
     level: 'max',
-    step: 4,
-    label: '全力',
-    short: '全力',
-    desc: '读码、排查、编码与测试全面外包，主控仅保留规划与终验',
+    step: 3,
+    label: '极限',
+    short: '极限',
+    desc: '极限省主控额度：读码与 >30 行改码均强制外包，主控仅保留规划与终验',
   },
 ];
 
@@ -132,14 +163,21 @@ const TASK_DISPATCH_OPTIONS: readonly { value: TaskDispatchLevel; label: string 
 const DISPATCH_HELP_ITEMS: readonly { value: TaskDispatchLevel; label: string; desc: string }[] = [
   { value: 'manual', label: '手动', desc: '仅由主控执行，除非你明确要求外部子代理介入' },
   ...DELEGATION_TIERS.map((tier) => ({
-    value: tier.level,
+    value: tier.level as TaskDispatchLevel,
     label: tier.label,
     desc: tier.desc,
   })),
 ];
 
+function normalizeTierLevel(level?: DelegationLevel | string): TierLevel {
+  if (level === 'conservative' || level === 'max') return level;
+  // Legacy 'aggressive' maps safely to balanced so the segmented control stays valid.
+  return 'balanced';
+}
+
 export function tierFromLevel(level?: DelegationLevel): DelegationTierMeta {
-  return DELEGATION_TIERS.find((t) => t.level === level) ?? DELEGATION_TIERS[1]!;
+  const normalized = normalizeTierLevel(level);
+  return DELEGATION_TIERS.find((t) => t.level === normalized) ?? DELEGATION_TIERS[1]!;
 }
 
 function timeoutConflictMessage(idleSec: number, hardSec: number): string | null {
@@ -468,6 +506,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     dispatchMode = 'auto',
     delegationLevel = 'balanced',
     applyPolicy = 'review',
+    acceptancePolicy = 'auto',
     backends: rawBackends,
     secrets: rawSecrets,
     secretSlots: rawSecretSlots = [],
@@ -483,11 +522,19 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   const optical = useOpticalContext();
   const { config, updateConfig } = useOpticalConfig();
-  const dispatchValue: TaskDispatchLevel = dispatchMode === 'manual' ? 'manual' : delegationLevel;
+  const dispatchValue: TaskDispatchLevel =
+    dispatchMode === 'manual' ? 'manual' : tierFromLevel(delegationLevel).level;
   const activeDispatchDesc =
     DISPATCH_HELP_ITEMS.find((item) => item.value === dispatchValue)?.desc ?? '';
+  const acceptancePolicyValue: AcceptancePolicy = ACCEPTANCE_POLICY_OPTIONS.some(
+    (item) => item.value === acceptancePolicy,
+  )
+    ? acceptancePolicy
+    : 'auto';
   const activeApplyDesc =
     APPLY_POLICY_HELP_ITEMS.find((item) => item.value === applyPolicy)?.desc ?? '';
+  const activeAcceptanceDesc =
+    ACCEPTANCE_POLICY_HELP_ITEMS.find((item) => item.value === acceptancePolicyValue)?.desc ?? '';
 
   const backends = useMemo(() => sanitizeBackends(rawBackends), [rawBackends]);
   const secrets = useMemo(() => sanitizeSecretsMap(rawSecrets), [rawSecrets]);
@@ -1988,6 +2035,18 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   }
                 }}
               />
+
+              <div className="border-t border-divider">
+                <InlineSegmentedRow
+                  label="验收策略"
+                  footerHint={activeAcceptanceDesc}
+                  options={ACCEPTANCE_POLICY_OPTIONS}
+                  value={acceptancePolicyValue}
+                  onChange={(next) => {
+                    void onSetModes({ acceptance_policy: next });
+                  }}
+                />
+              </div>
 
               <div className="border-t border-divider">
                 <InlineSegmentedRow

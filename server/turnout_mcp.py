@@ -65,6 +65,13 @@ from server.session_registry import (  # noqa: E402
     path_basename,
     resolve_session_workspace,
 )
+from server.acceptance import (  # noqa: E402
+    format_acceptance_compact,
+    format_acceptance_risk_compact,
+    format_impact_compact,
+    format_static_check_compact,
+)
+from server.worktree import format_change_fingerprint_compact  # noqa: E402
 
 APP_URI = "ui://agy-turnout/panel.html"
 APP_MIME = "text/html;profile=mcp-app"
@@ -102,12 +109,12 @@ TOOLS: list[dict[str, Any]] = [
     # --- 3 LLM-visible tools (keep descriptions compact for token budget <= 430) ---
     {
         "name": "turnout_list",
-        "description": "List modes and enabled backends.",
+        "description": "List modes/backends.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "turnout_run",
-        "description": "Delegate scoped task to external CLI (ro default; rw=worktree).",
+        "description": "Delegate task to external CLI.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -116,7 +123,7 @@ TOOLS: list[dict[str, Any]] = [
                 "backend": {"type": "string", "default": "auto"},
                 "tier": {"type": "string", "enum": ["cheap", "strong"], "default": "cheap"},
                 "mode": {"type": "string", "enum": ["ro", "rw"], "default": "ro"},
-                "use_worktree": {"type": "boolean", "description": "Default: rw=true, ro=false"},
+                "use_worktree": {"type": "boolean"},
                 "session_id": {"type": ["string", "null"]},
                 "conversation_id": {"type": ["string", "null"]},
                 "swarm_id": {"type": ["string", "null"]},
@@ -125,6 +132,8 @@ TOOLS: list[dict[str, Any]] = [
                 "files": {"type": "array", "items": {"type": "string"}},
                 "context": {"type": "string"},
                 "verify": {"type": "string"},
+                "criteria": {"type": "array", "items": {"type": "string"}},
+                "target_job_id": {"type": "string"},
             },
             "required": ["cwd", "prompt"],
             "additionalProperties": False,
@@ -133,7 +142,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "turnout_status",
-        "description": "Get job status/summary (empty opens panel).",
+        "description": "Job status (empty=panel).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -253,6 +262,7 @@ TOOLS: list[dict[str, Any]] = [
                 "delegation_level": {"type": "string", "enum": ["conservative", "balanced", "aggressive", "max"]},
                 "view_mode": {"type": "string", "enum": ["minimal", "monitor"]},
                 "apply_policy": {"type": "string", "enum": ["review", "auto_apply"]},
+                "acceptance_policy": {"type": "string", "enum": ["fast", "standard", "strict", "auto"]},
                 "swarm_intensity": {"type": "string", "enum": ["off", "light", "standard", "turbo"]},
             },
             "additionalProperties": False,
@@ -389,6 +399,29 @@ def _compact_job_text(result: dict[str, Any]) -> str:
     if result.get("session_id"):
         line2 += f" session={result['session_id']}"
     parts = [line1, line2]
+    fingerprint_text = format_change_fingerprint_compact(result.get("change_fingerprint"))
+    if fingerprint_text:
+        parts.append(fingerprint_text)
+    static_check = result.get("static_check")
+    if isinstance(static_check, dict) and static_check.get("passed") is False:
+        static_text = format_static_check_compact(static_check)
+        if static_text:
+            parts.append(static_text)
+    acceptance_text = format_acceptance_compact(result.get("acceptance_report"))
+    if acceptance_text:
+        parts.append(acceptance_text)
+    impact_text = format_impact_compact(result.get("impact_map"))
+    if impact_text:
+        parts.append(impact_text)
+    acc_risk = result.get("acceptance_risk")
+    if result.get("status") == "completed" and (
+        result.get("error_code") == "ACCEPTANCE_REVIEW_REQUIRED"
+        or (isinstance(acc_risk, dict) and acc_risk.get("requires_review_before_apply"))
+    ):
+        parts.append(
+            f"gate: ACCEPTANCE_REVIEW_REQUIRED ({format_acceptance_risk_compact(acc_risk)}) "
+            f"-> review diff & apply {result.get('job_id', '')}"
+        )
     usage = result.get("usage")
     if isinstance(usage, dict):
         usage_line = (
@@ -842,6 +875,7 @@ def _ui_state(
         "delegation_level": summary.get("delegation_level", "balanced"),
         "view_mode": summary["view_mode"],
         "apply_policy": summary.get("apply_policy", "review"),
+        "acceptance_policy": summary.get("acceptance_policy", "auto"),
         "swarm": cfg_swarm,
         "swarms": swarm_summaries,
         "routing": summary.get(
@@ -923,6 +957,11 @@ def handle_tool_call(
                 raise TurnoutError(
                     "INVALID_ARGUMENT", "task_type 必须为 edit/explore/review/test 之一。"
                 )
+            if task_type == "review" and mode != "ro":
+                raise TurnoutError(
+                    "INVALID_ARGUMENT",
+                    "task_type='review' 仅允许只读模式 (mode='ro')，禁止写权限",
+                )
             res = start_job(
                 cwd=cwd,
                 prompt=prompt,
@@ -939,6 +978,8 @@ def handle_tool_call(
                 context=params.get("context"),
                 verify=params.get("verify"),
                 swarm_id=params.get("swarm_id"),
+                criteria=params.get("criteria"),
+                target_job_id=params.get("target_job_id"),
             )
             return _ok_result(_compact_job_text(res), res)
 
@@ -1045,6 +1086,7 @@ def handle_tool_call(
                 view_mode=params.get("view_mode"),
                 delegation_level=params.get("delegation_level"),
                 apply_policy=params.get("apply_policy"),
+                acceptance_policy=params.get("acceptance_policy"),
                 swarm_intensity=params.get("swarm_intensity"),
             )
             return _ok_result("ok", res)

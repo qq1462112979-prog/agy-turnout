@@ -39,10 +39,18 @@ from server.jobs import (  # noqa: E402
     get_job_status,
     list_active_job_ids,
     list_jobs,
+    start_job,
     stop_job,
     tail_log_chunk,
     undo_job,
 )
+from server.acceptance import (  # noqa: E402
+    format_acceptance_compact,
+    format_acceptance_risk_compact,
+    format_impact_compact,
+    format_static_check_compact,
+)
+from server.worktree import format_change_fingerprint_compact  # noqa: E402
 
 _SUCCESS_JOB_STATUSES = frozenset({"completed", "applied"})
 _TERMINAL_JOB_STATUSES = frozenset(
@@ -192,6 +200,131 @@ def _swarm_jobs(swarm_id: str, record: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
+def _resolve_run_prompt(args: argparse.Namespace) -> str:
+    raw_prompt = getattr(args, "prompt", None)
+    prompt_file = getattr(args, "prompt_file", None)
+    if raw_prompt is not None and prompt_file is not None:
+        raise TurnoutError("INVALID_ARGUMENT", "--prompt 与 --prompt-file 不能同时使用。")
+    if prompt_file is not None:
+        if prompt_file == "-":
+            try:
+                stdin_buffer = getattr(sys.stdin, "buffer", None)
+                if stdin_buffer is not None:
+                    text = stdin_buffer.read().decode("utf-8-sig")
+                else:
+                    text = sys.stdin.read().lstrip("\ufeff")
+            except (OSError, UnicodeError) as exc:
+                raise TurnoutError(
+                    "INVALID_ARGUMENT",
+                    f"无法从 stdin 读取任务指令（需为 UTF-8 编码）：{exc}",
+                ) from exc
+        else:
+            try:
+                text = Path(prompt_file).read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise TurnoutError(
+                    "INVALID_ARGUMENT",
+                    f"无法读取 --prompt-file：{prompt_file}（{exc}）",
+                ) from exc
+    else:
+        text = raw_prompt or ""
+    if not text.strip():
+        raise TurnoutError("INVALID_ARGUMENT", "任务指令不能为空，请通过 --prompt 或 --prompt-file 提供。")
+    return text
+
+
+def _parse_files_arg(raw_files: list[str] | None) -> list[str] | None:
+    if raw_files is None:
+        return None
+    items: list[str] = []
+    for entry in raw_files:
+        for part in str(entry).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+    if not items:
+        raise TurnoutError(
+            "INVALID_ARGUMENT",
+            "--files 不能为空，请提供至少一个有效的目标文件路径。",
+        )
+    return items
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    prompt = _resolve_run_prompt(args)
+    files = _parse_files_arg(getattr(args, "files", None))
+    cwd = (
+        str(Path(args.cwd).expanduser().resolve())
+        if args.cwd
+        else str(Path.cwd())
+    )
+    res = start_job(
+        cwd=cwd,
+        prompt=prompt,
+        backend=args.backend,
+        tier=args.tier,
+        mode=args.mode,
+        use_worktree=args.use_worktree,
+        session_id=args.session_id,
+        wait_sec=args.wait_sec,
+        conversation_id=args.conv,
+        task_type=args.task_type,
+        files=files,
+        context=args.context,
+        verify=args.verify,
+        swarm_id=args.swarm_id,
+        criteria=args.criteria,
+        target_job_id=args.target_job_id,
+    )
+    status = str(res.get("status") or "")
+    exit_code = 1 if (status in _TERMINAL_JOB_STATUSES and status not in _SUCCESS_JOB_STATUSES) else 0
+    if args.json:
+        _print_json(res)
+        return exit_code
+    changed = res.get("changed_files") or []
+    sess = str(res.get("session_id") or "").strip()
+    sess_suffix = f" session={sess}" if sess else ""
+    wt = str(res.get("worktree_path") or "").strip()
+    wt_suffix = f" worktree={wt}" if wt else ""
+    print(
+        f"job={res.get('job_id')} status={status} backend={res.get('backend')} "
+        f"mode={res.get('mode')} auto_applied={bool(res.get('auto_applied', False))} "
+        f"changed={len(changed)}{sess_suffix}{wt_suffix}"
+    )
+    fingerprint_line = format_change_fingerprint_compact(res.get("change_fingerprint"))
+    if fingerprint_line:
+        print(fingerprint_line)
+    run_static_check = res.get("static_check")
+    if isinstance(run_static_check, dict) and run_static_check.get("passed") is False:
+        run_static_line = format_static_check_compact(run_static_check)
+        if run_static_line:
+            print(run_static_line)
+    run_acceptance_line = format_acceptance_compact(res.get("acceptance_report"))
+    if run_acceptance_line:
+        print(run_acceptance_line)
+    run_impact_line = format_impact_compact(res.get("impact_map"))
+    if run_impact_line:
+        print(run_impact_line)
+    run_acc_risk = res.get("acceptance_risk")
+    if status == "completed" and (
+        res.get("error_code") == "ACCEPTANCE_REVIEW_REQUIRED"
+        or (isinstance(run_acc_risk, dict) and run_acc_risk.get("requires_review_before_apply"))
+    ):
+        print(
+            f"gate: ACCEPTANCE_REVIEW_REQUIRED ({format_acceptance_risk_compact(run_acc_risk)}) "
+            f"-> review diff & apply {res.get('job_id', '')}"
+        )
+    if res.get("warning"):
+        print(f"warning: {res['warning']}")
+    if res.get("error"):
+        err = res["error"]
+        if isinstance(err, dict):
+            print(f"error: {err.get('code')} - {err.get('message')}")
+        else:
+            print(f"error: {err}")
+    return exit_code
+
+
 def _cmd_await(args: argparse.Namespace) -> int:
     job_ids = [str(jid) for jid in (getattr(args, "job_ids", None) or [])]
     swarm_id = getattr(args, "swarm", None)
@@ -244,6 +377,27 @@ def _cmd_await(args: argparse.Namespace) -> int:
         recoverable_suffix = " recoverable=true" if j.get("has_recoverable_changes") else ""
         sess = str(j.get("session_id") or "").strip()
         sess_suffix = f" session={sess}" if sess else ""
+        fingerprint_line = format_change_fingerprint_compact(j.get("change_fingerprint"))
+        await_static_check = j.get("static_check")
+        static_check_line = (
+            format_static_check_compact(await_static_check)
+            if isinstance(await_static_check, dict)
+            and await_static_check.get("passed") is False
+            else ""
+        )
+        acceptance_line = format_acceptance_compact(j.get("acceptance_report"))
+        impact_line = format_impact_compact(j.get("impact_map"))
+        await_acc_risk = j.get("acceptance_risk")
+        await_gate_line = (
+            f"gate: ACCEPTANCE_REVIEW_REQUIRED ({format_acceptance_risk_compact(await_acc_risk)}) "
+            f"-> review diff & apply {j.get('job_id', '')}"
+            if status == "completed"
+            and (
+                j.get("error_code") == "ACCEPTANCE_REVIEW_REQUIRED"
+                or (isinstance(await_acc_risk, dict) and await_acc_risk.get("requires_review_before_apply"))
+            )
+            else ""
+        )
         if brief and healthy:
             duration_ms = j.get("duration_ms") or 0
             try:
@@ -256,6 +410,16 @@ def _cmd_await(args: argparse.Namespace) -> int:
                 f"changed={len(changed)} dur={dur_s:.1f}s{sess_suffix}{recoverable_suffix}"
             )
             print(line)
+            if fingerprint_line:
+                print(fingerprint_line)
+            if static_check_line:
+                print(static_check_line)
+            if acceptance_line:
+                print(acceptance_line)
+            if impact_line:
+                print(impact_line)
+            if await_gate_line:
+                print(await_gate_line)
             if changed:
                 print(f"files={','.join(str(x) for x in changed)}")
             continue
@@ -264,6 +428,16 @@ def _cmd_await(args: argparse.Namespace) -> int:
             f"mode={j.get('mode')} auto_applied={bool(j.get('auto_applied', False))} "
             f"changed={len(changed)} duration_ms={j.get('duration_ms')}{sess_suffix}{recoverable_suffix}"
         )
+        if fingerprint_line:
+            print(fingerprint_line)
+        if static_check_line:
+            print(static_check_line)
+        if acceptance_line:
+            print(acceptance_line)
+        if impact_line:
+            print(impact_line)
+        if await_gate_line:
+            print(await_gate_line)
         if changed:
             print(f"changed_files: {', '.join(str(x) for x in changed)}")
         if j.get("warning"):
@@ -429,6 +603,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="turnoutctl", description="agy-turnout 零 Token 本地控制 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_run = sub.add_parser("run", help="启动后台子代理任务（与 turnout_run 共享核心）")
+    p_run.add_argument("--cwd", default=None, help="目标工作目录（默认当前目录）")
+    p_run.add_argument("--prompt", default=None, help="任务指令文本")
+    p_run.add_argument("--prompt-file", default=None, help="从文件读取任务指令，传 - 表示从 stdin 读取")
+    p_run.add_argument("--backend", default="auto", help="目标后端名或 auto")
+    p_run.add_argument("--tier", choices=("cheap", "strong"), default="cheap", help="路由档位")
+    p_run.add_argument("--mode", choices=("ro", "rw"), default="ro", help="运行模式")
+    p_run.add_argument(
+        "--use-worktree",
+        dest="use_worktree",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否使用/保留独立 Worktree（省略时按模式默认）",
+    )
+    p_run.add_argument("--session-id", default=None, help="同目录续接会话 ID")
+    p_run.add_argument(
+        "--wait",
+        dest="wait_sec",
+        type=int,
+        default=0,
+        help="最多同步等待秒数（0..300，默认 0 异步返回）",
+    )
+    p_run.add_argument("--conv", "--conversation", dest="conv", default=None, help="conversation_id")
+    p_run.add_argument("--task-type", default=None, help="任务类型（如 read/edit/review）")
+    p_run.add_argument("--files", action="append", default=None, help="允许改动的目标文件（可重复或逗号分隔）")
+    p_run.add_argument("--context", default=None, help="共享上下文文本")
+    p_run.add_argument("--verify", default=None, help="建议验收命令")
+    p_run.add_argument("--swarm-id", default=None, help="归属 Swarm ID")
+    p_run.add_argument("--criteria", action="append", default=None, help="业务验收条件（可重复指定多条）")
+    p_run.add_argument("--target-job", dest="target_job_id", default=None, help="独立审查关联的目标任务 ID（仅 task_type=review）")
+    p_run.add_argument("--json", action="store_true", help="输出完整 JSON")
+
     p_list = sub.add_parser("list", help="列出最近任务与状态")
     p_list.add_argument("--limit", type=int, default=30)
     p_list.add_argument("--json", action="store_true")
@@ -559,6 +765,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         cmd = args.command
+        if cmd == "run":
+            _require_range("--wait", args.wait_sec, 0, 300)
+            return _cmd_run(args)
         if cmd == "list":
             _require_range("--limit", args.limit, 1)
             return _cmd_list(args)
@@ -687,6 +896,25 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except TurnoutError as exc:
         print(json.dumps(exc.to_dict(), ensure_ascii=False), file=sys.stderr)
+        if exc.code == "OUT_OF_SCOPE_EDIT":
+            oos = [
+                str(p)
+                for p in (exc.details.get("out_of_scope_files") or [])
+                if isinstance(p, str) and p
+            ]
+            oos_text = f"越界文件：{', '.join(oos)}；" if oos else ""
+            print(
+                f"OUT_OF_SCOPE_EDIT: {oos_text}已中止合入，如确认覆盖请追加 --force。",
+                file=sys.stderr,
+            )
+        elif exc.code == "STATIC_CHECK_FAILED":
+            issues = exc.details.get("issues") if isinstance(exc.details, dict) else None
+            issue_count = len(issues) if isinstance(issues, list) else 0
+            print(
+                f"STATIC_CHECK_FAILED: 静态体检未通过（{issue_count} 项问题），"
+                "已中止合入，如确认覆盖请追加 --force。",
+                file=sys.stderr,
+            )
         return 1
     except Exception as exc:
         print(f"未预期错误：{type(exc).__name__}（详情已脱敏）", file=sys.stderr)

@@ -1,4 +1,11 @@
-import type { JobRecord, JobStatus, JobUsage } from '../types';
+import type {
+  ChangeFingerprint,
+  JobRecord,
+  JobStatus,
+  JobUsage,
+  SwarmSummary,
+  TurnoutErrorPayload,
+} from '../types';
 
 export interface StatusMeta {
   label: string;
@@ -74,23 +81,195 @@ export function formatTps(tps?: number | null): string {
 }
 
 export function formatErrorBadge(
-  error?: { code?: string; message?: string } | null,
-  timeoutReason?: string | null,
+  error?: TurnoutErrorPayload | null,
+  errorCode?: string | null,
 ): string | null {
   const code = error?.code;
   if (code === 'ORPHANED_JOB') return '连接失联';
   if (code === 'SUBAGENT_LIMIT_REACHED') return '额度受限';
   if (code === 'APPLY_CONFLICT') return '合入冲突';
-  if (timeoutReason === 'monitor_restart') return '监控重启';
-  if (timeoutReason === 'background_wait_grace_exit') return '后台宽限退出';
-  if (code === 'TIMEOUT' || timeoutReason === 'idle' || timeoutReason === 'max_steps') {
-    if (timeoutReason === 'idle') return '静默超时';
-    if (timeoutReason === 'max_steps') return '步数触顶';
+  if (code === 'OUT_OF_SCOPE_EDIT' || errorCode === 'OUT_OF_SCOPE_EDIT') return '越界拦截';
+  if (code === 'STATIC_CHECK_FAILED' || errorCode === 'STATIC_CHECK_FAILED') return '体检未过';
+  if (code === 'ACCEPTANCE_REVIEW_REQUIRED' || errorCode === 'ACCEPTANCE_REVIEW_REQUIRED') {
+    return '待审阅合入';
+  }
+  if (errorCode === 'monitor_restart') return '监控重启';
+  if (errorCode === 'background_wait_grace_exit') return '后台宽限退出';
+  if (code === 'TIMEOUT' || errorCode === 'idle' || errorCode === 'max_steps') {
+    if (errorCode === 'idle') return '静默超时';
+    if (errorCode === 'max_steps') return '步数触顶';
     if (code === 'TIMEOUT') return '执行超时';
   }
   if (code === 'RECURSION_LIMIT') return '递归拦截';
   if (code === 'ADAPTER_ERROR') return '适配器异常';
   return code || null;
+}
+
+export type AcceptanceBadgeTone = 'danger' | 'warning' | 'neutral' | 'success';
+
+export interface AcceptanceBadge {
+  key: string;
+  label: string;
+  tone: AcceptanceBadgeTone | 'error';
+  title?: string;
+}
+
+export function getAcceptanceBadgeClass(tone: AcceptanceBadgeTone | 'error'): string {
+  if (tone === 'danger' || tone === 'error') return 'bg-status-danger/10 text-status-danger';
+  if (tone === 'warning') return 'bg-status-warning/10 text-status-warning';
+  if (tone === 'success') return 'bg-status-success/10 text-status-success';
+  return 'bg-ink-subtle/10 text-ink-muted';
+}
+
+export function getAcceptanceBadges(
+  job: Pick<
+    JobRecord,
+    | 'change_fingerprint'
+    | 'out_of_scope_files'
+    | 'static_check'
+    | 'error_code'
+    | 'acceptance_report'
+    | 'acceptance_risk'
+    | 'status'
+  >,
+): AcceptanceBadge[] {
+  const flags = new Set(job.change_fingerprint?.flags ?? []);
+  const badges: AcceptanceBadge[] = [];
+  const seen = new Set<string>();
+  const pushBadge = (badge: AcceptanceBadge) => {
+    if (seen.has(badge.key)) return;
+    seen.add(badge.key);
+    badges.push(badge);
+  };
+  if (
+    flags.has('OUT_OF_SCOPE_EDIT') ||
+    (job.out_of_scope_files?.length ?? 0) > 0 ||
+    job.error_code === 'OUT_OF_SCOPE_EDIT'
+  ) {
+    pushBadge({ key: 'OUT_OF_SCOPE_EDIT', label: '越界', tone: 'warning' });
+  }
+  if (
+    flags.has('STATIC_CHECK_FAILED') ||
+    (job.static_check != null && !job.static_check.passed) ||
+    job.error_code === 'STATIC_CHECK_FAILED'
+  ) {
+    pushBadge({ key: 'STATIC_CHECK_FAILED', label: '体检未过', tone: 'error' });
+  }
+  const acceptanceRisk = job.acceptance_risk ?? null;
+  if (
+    job.error_code === 'ACCEPTANCE_REVIEW_REQUIRED' ||
+    (job.status === 'completed' && acceptanceRisk?.requires_review_before_apply === true)
+  ) {
+    pushBadge({
+      key: 'ACCEPTANCE_REVIEW_REQUIRED',
+      label: '待审阅合入',
+      tone: 'warning',
+      title:
+        acceptanceRisk?.risk_level === 'high'
+          ? '先审后合：高风险变更已暂停合入，请审阅 Diff 与影响面后再应用'
+          : '先审后合：已暂停自动合入，请审阅 Diff 与影响面后再应用',
+    });
+  }
+  const verdict = job.acceptance_report?.verdict;
+  if (verdict === 'fail') {
+    pushBadge({
+      key: 'ACCEPTANCE_FAILED',
+      label: '业务未达标',
+      tone: 'danger',
+      title: '独立审查判定业务验收未通过',
+    });
+  } else if (verdict === 'needs_verify') {
+    pushBadge({
+      key: 'ACCEPTANCE_NEEDS_VERIFY',
+      label: '待实测',
+      tone: 'warning',
+      title: '存在尚未实测核验的业务验收项',
+    });
+  } else if (verdict === 'self_reported') {
+    pushBadge({
+      key: 'ACCEPTANCE_SELF_REPORTED',
+      label: '仅自检',
+      tone: 'neutral',
+      title: '子代理自检通过，尚未经过独立审查核验',
+    });
+  } else if (verdict === 'pass') {
+    pushBadge({
+      key: 'ACCEPTANCE_PASSED',
+      label: '业务通过',
+      tone: 'success',
+      title: '独立审查逐条核验通过',
+    });
+  }
+  if (flags.has('TESTS_MODIFIED')) {
+    pushBadge({ key: 'TESTS_MODIFIED', label: '改测试', tone: 'warning' });
+  }
+  if (flags.has('LARGE_DELETION')) {
+    pushBadge({ key: 'LARGE_DELETION', label: '大删', tone: 'warning' });
+  }
+  return badges;
+}
+
+export function getSwarmRiskBadges(
+  swarm: Pick<
+    SwarmSummary,
+    | 'risk_flags'
+    | 'out_of_scope_count'
+    | 'static_check_failed_count'
+    | 'acceptance_failed_count'
+    | 'acceptance_needs_verify_count'
+  >,
+): AcceptanceBadge[] {
+  const flags = new Set(swarm.risk_flags ?? []);
+  const badges: AcceptanceBadge[] = [];
+  const seen = new Set<string>();
+  const pushBadge = (badge: AcceptanceBadge) => {
+    if (seen.has(badge.key)) return;
+    seen.add(badge.key);
+    badges.push(badge);
+  };
+  if (flags.has('OUT_OF_SCOPE_EDIT') || (swarm.out_of_scope_count ?? 0) > 0) {
+    pushBadge({ key: 'OUT_OF_SCOPE_EDIT', label: '越界', tone: 'warning' });
+  }
+  if (flags.has('STATIC_CHECK_FAILED') || (swarm.static_check_failed_count ?? 0) > 0) {
+    pushBadge({ key: 'STATIC_CHECK_FAILED', label: '体检未过', tone: 'error' });
+  }
+  const acceptanceFailedCount = swarm.acceptance_failed_count ?? 0;
+  if (flags.has('ACCEPTANCE_FAILED') || acceptanceFailedCount > 0) {
+    pushBadge({
+      key: 'ACCEPTANCE_FAILED',
+      label: acceptanceFailedCount > 0 ? `业务未达标 ×${acceptanceFailedCount}` : '业务未达标',
+      tone: 'danger',
+      title: '存在业务验收未达标的子任务',
+    });
+  }
+  const acceptanceNeedsVerifyCount = swarm.acceptance_needs_verify_count ?? 0;
+  if (flags.has('ACCEPTANCE_NEEDS_VERIFY') || acceptanceNeedsVerifyCount > 0) {
+    pushBadge({
+      key: 'ACCEPTANCE_NEEDS_VERIFY',
+      label: acceptanceNeedsVerifyCount > 0 ? `待实测 ×${acceptanceNeedsVerifyCount}` : '待实测',
+      tone: 'warning',
+      title: '存在待实测确认的子任务',
+    });
+  }
+  if (flags.has('TESTS_MODIFIED')) {
+    pushBadge({ key: 'TESTS_MODIFIED', label: '改测试', tone: 'warning' });
+  }
+  if (flags.has('LARGE_DELETION')) {
+    pushBadge({ key: 'LARGE_DELETION', label: '大删', tone: 'warning' });
+  }
+  return badges;
+}
+
+export function formatDiffStatCompact(fp?: ChangeFingerprint | null): string {
+  if (!fp || fp.files_changed <= 0) return '';
+  return `+${fp.total_added}/-${fp.total_deleted} · ${fp.files_changed}文件`;
+}
+
+export function formatStaticIssueKind(kind: string): string {
+  if (kind === 'conflict_marker') return '冲突标记';
+  if (kind === 'python_syntax') return 'Py语法';
+  if (kind === 'json_syntax') return 'JSON语法';
+  return kind;
 }
 
 export function formatTokens(n?: number | null): string {

@@ -646,7 +646,7 @@ class DshAdapter(BackendAdapter):
             obj = _parse_json_object_line(raw_line)
             if obj is None:
                 kind = "error" if _looks_like_error(stripped) else "status"
-                _add(kind, "终端输出", stripped[:800])
+                _add(kind, "终端输出", stripped[:2000])
                 continue
 
             ev_type = str(obj.get("type") or "")
@@ -663,7 +663,7 @@ class DshAdapter(BackendAdapter):
                     reason_val = obj.get("reason")
                     if reason_val is None:
                         reason_val = obj.get("detail")
-                    reason = _detail_text(reason_val, 800).strip()
+                    reason = _detail_text(reason_val, 2000).strip()
                     tokens = _extract_usage_tokens(obj.get("usage"))
                     _add(
                         "step",
@@ -676,12 +676,12 @@ class DshAdapter(BackendAdapter):
             elif ev_type == "thinking":
                 if step_num == 0:
                     step_num = 1
-                _add("thinking", "推理思考", _extract_text(obj)[:800], step=step_num, timestamp_ms=ts)
+                _add("thinking", "推理思考", _extract_text(obj)[:4000], step=step_num, timestamp_ms=ts)
             elif ev_type in ("tool_call", "tool_use"):
                 if step_num == 0:
                     step_num = 1
                 tool = _extract_tool_name(obj) or "工具"
-                target = _summarize_tool_input(_extract_tool_input(obj), 300)
+                target = _summarize_tool_input(_extract_tool_input(obj), 500)
                 status = str(obj.get("status") or "").strip()
                 pieces: list[str] = []
                 if target:
@@ -691,7 +691,7 @@ class DshAdapter(BackendAdapter):
                 _add(
                     "tool",
                     f"调用工具 · {tool}",
-                    " | ".join(pieces)[:800],
+                    " | ".join(pieces)[:2000],
                     step=step_num,
                     timestamp_ms=ts,
                 )
@@ -707,7 +707,7 @@ class DshAdapter(BackendAdapter):
                     result_val = obj.get("content")
                 if result_val is None:
                     result_val = obj.get("text")
-                result_text = _detail_text(result_val, 800).strip()
+                result_text = _detail_text(result_val, 2000).strip()
                 err_text = _extract_error_message(obj)
                 pieces = []
                 if result_text:
@@ -717,23 +717,23 @@ class DshAdapter(BackendAdapter):
                 _add(
                     "tool",
                     title,
-                    " | ".join(pieces)[:800],
+                    " | ".join(pieces)[:2000],
                     step=step_num,
                     timestamp_ms=ts,
                 )
             elif ev_type == "text":
                 if step_num == 0:
                     step_num = 1
-                _add("text", "助手输出", _extract_text(obj)[:800], step=step_num, timestamp_ms=ts)
+                _add("text", "助手输出", _extract_text(obj)[:12000], step=step_num, timestamp_ms=ts)
             elif ev_type == "final":
                 if step_num == 0:
                     step_num = 1
-                _add("text", "最终回复", _extract_text(obj)[:800], step=step_num, timestamp_ms=ts)
+                _add("text", "最终回复", _extract_text(obj)[:12000], step=step_num, timestamp_ms=ts)
             elif ev_type == "error":
                 _add(
                     "error",
                     "执行错误",
-                    _extract_error_message(obj)[:800],
+                    _extract_error_message(obj)[:12000],
                     step=step_num or None,
                     timestamp_ms=ts,
                 )

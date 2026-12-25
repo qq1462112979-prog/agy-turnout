@@ -11,12 +11,19 @@ import time
 from pathlib import Path
 from typing import Any
 
+from server.acceptance import (
+    ACCEPTANCE_FAILED_FLAG,
+    format_acceptance_compact,
+    format_impact_compact,
+    format_static_check_compact,
+)
 from server.config import TurnoutError, atomic_write_text, get_data_dir, validate_job_id
 from server.file_lock import (
     interprocess_file_lock,
     read_json_with_retry,
     read_text_with_retry,
 )
+from server.worktree import format_change_fingerprint_compact
 
 SWARM_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,47}$")
 SWARM_STATUSES: tuple[str, ...] = (
@@ -669,6 +676,18 @@ def compute_swarm_summary(swarm_record: dict, jobs: list[dict]) -> dict:
     non_cache_tokens = 0
     cache_read_tokens = 0
     changed_files: set[str] = set()
+    total_added = 0
+    total_deleted = 0
+    out_of_scope_count = 0
+    static_check_failed_count = 0
+    acceptance_failed_count = 0
+    acceptance_needs_verify_count = 0
+    seen_flags: list[str] = []
+
+    def _add_flag(flag: Any) -> None:
+        if isinstance(flag, str) and flag and flag not in seen_flags:
+            seen_flags.append(flag)
+
     for job in job_list:
         status = str(job.get("status") or "")
         if status in counts:
@@ -681,6 +700,44 @@ def compute_swarm_summary(swarm_record: dict, jobs: list[dict]) -> dict:
                 if isinstance(raw_file, str) and raw_file.strip():
                     norm = raw_file.strip().replace("\\", "/")
                     changed_files.add(norm.casefold() if os.name == "nt" else norm)
+            fp = job.get("change_fingerprint")
+            if isinstance(fp, dict):
+                total_added += _safe_int(fp.get("total_added"))
+                total_deleted += _safe_int(fp.get("total_deleted"))
+                for flag in fp.get("flags") or []:
+                    _add_flag(flag)
+            oos_files = job.get("out_of_scope_files")
+            fp_flags = fp.get("flags") if isinstance(fp, dict) else None
+            has_oos = (
+                bool(isinstance(oos_files, list) and any(oos_files))
+                or job.get("error_code") == "OUT_OF_SCOPE_EDIT"
+                or (isinstance(fp_flags, list) and "OUT_OF_SCOPE_EDIT" in fp_flags)
+            )
+            if has_oos:
+                out_of_scope_count += 1
+                _add_flag("OUT_OF_SCOPE_EDIT")
+            static_check = job.get("static_check")
+            if isinstance(static_check, dict) and static_check.get("passed") is False:
+                static_check_failed_count += 1
+                _add_flag("STATIC_CHECK_FAILED")
+            acceptance_report = job.get("acceptance_report")
+            if isinstance(acceptance_report, dict):
+                verdict = acceptance_report.get("verdict")
+                if verdict == "fail":
+                    acceptance_failed_count += 1
+                    _add_flag(ACCEPTANCE_FAILED_FLAG)
+                elif verdict == "needs_verify":
+                    acceptance_needs_verify_count += 1
+
+    priority_flags = (
+        ACCEPTANCE_FAILED_FLAG,
+        "OUT_OF_SCOPE_EDIT",
+        "STATIC_CHECK_FAILED",
+        "TESTS_MODIFIED",
+        "LARGE_DELETION",
+    )
+    risk_flags = [flag for flag in priority_flags if flag in seen_flags]
+    risk_flags.extend(flag for flag in seen_flags if flag not in risk_flags)
 
     total = len(job_list)
     has_active = counts["running"] > 0 or counts["queued"] > 0
@@ -704,6 +761,13 @@ def compute_swarm_summary(swarm_record: dict, jobs: list[dict]) -> dict:
         "non_cache_tokens": non_cache_tokens,
         "cache_read_tokens": cache_read_tokens,
         "changed_files_count": len(changed_files),
+        "total_added": total_added,
+        "total_deleted": total_deleted,
+        "out_of_scope_count": out_of_scope_count,
+        "static_check_failed_count": static_check_failed_count,
+        "acceptance_failed_count": acceptance_failed_count,
+        "acceptance_needs_verify_count": acceptance_needs_verify_count,
+        "risk_flags": risk_flags,
         "can_stop": has_active,
         "can_apply": can_apply,
         "can_undo": can_undo,
@@ -760,6 +824,22 @@ def format_swarm_brief(
             err_msg = str(error.get("message") or "")
             line += f" | error: {err_code}" + (f": {_truncate_text(err_msg, 160)}" if err_msg else "")
         lines.append(line)
+        fp = job.get("change_fingerprint")
+        if isinstance(fp, dict):
+            fp_line = format_change_fingerprint_compact(fp)
+            if fp_line:
+                lines.append(f"  {fp_line}")
+        static_check = job.get("static_check")
+        if isinstance(static_check, dict) and static_check.get("passed") is False:
+            sc_line = format_static_check_compact(static_check)
+            if sc_line:
+                lines.append(f"  {sc_line}")
+        acceptance_line = format_acceptance_compact(job.get("acceptance_report"))
+        if acceptance_line:
+            lines.append(f"  {acceptance_line}")
+        impact_line = format_impact_compact(job.get("impact_map"))
+        if impact_line:
+            lines.append(f"  {impact_line}")
     text = "\n".join(lines)
     if max_total_chars <= 0:
         return ""
@@ -954,6 +1034,14 @@ def apply_swarm(
                 "rollback_errors": rollback_errors,
             }
             if isinstance(exc, TurnoutError):
+                oos = exc.details.get("out_of_scope_files")
+                if isinstance(oos, list):
+                    rollback_info.setdefault("out_of_scope_files", list(oos))
+                if exc.code == "STATIC_CHECK_FAILED":
+                    if "issues" in exc.details:
+                        rollback_info["issues"] = exc.details.get("issues")
+                    if "static_check" in exc.details:
+                        rollback_info["static_check"] = exc.details.get("static_check")
                 exc.details.update(rollback_info)
             else:
                 setattr(exc, "rollback_info", rollback_info)

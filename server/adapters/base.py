@@ -171,7 +171,7 @@ def _parse_plain_log_events(raw_text: str, limit: int = 200) -> list[dict[str, A
             "index": idx,
             "kind": "status",
             "title": "输出",
-            "detail": line[:800],
+            "detail": line[:2000],
             "step": None,
             "timestamp_ms": None,
             "tokens": None,

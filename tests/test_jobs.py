@@ -556,6 +556,164 @@ class TestJobs(unittest.TestCase):
             self.assertEqual(missing["chunk"], "")
             self.assertEqual(missing["events"], [])
 
+    def test_tail_log_chunk_large_log_preserves_all_steps_and_cache(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir(parents=True)
+            logs = config.logs_dir(data)
+            logs.mkdir(parents=True, exist_ok=True)
+            log = logs / "job_tail_large.log"
+            lines: list[str] = []
+            padding = "X" * 5000
+            for step in range(1, 26):
+                lines.append(json.dumps({"type": "status", "phase": "step_start"}))
+                lines.append(json.dumps({"type": "thinking", "text": f"thinking {step}"}))
+                lines.append(
+                    json.dumps({"type": "tool_call", "name": "read", "arguments": {"file_path": f"f{step}.py"}})
+                )
+                lines.append(json.dumps({"type": "tool_result", "name": "read", "result": f"ok {step}"}))
+                for idx in range(5):
+                    lines.append(json.dumps({"type": "text", "text": f"step {step} part {idx} {padding}"}))
+                lines.append(json.dumps({"type": "status", "phase": "step_end", "reason": "stop"}))
+            log.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+            self.assertGreater(log.stat().st_size, 600 * 1024)
+            jobs.save_job(
+                {
+                    "job_id": "job_tail_large",
+                    "status": "completed",
+                    "backend": "dsh",
+                    "backend_type": "dsh",
+                    "log_path": str(log),
+                },
+                data_dir=data,
+            )
+
+            res = jobs.tail_log_chunk("job_tail_large", offset=0, limit_bytes=700000, data_dir=data)
+            events = res["events"]
+            self.assertLess(len(events), 250)
+            self.assertGreater(len(events), 1)
+            self.assertEqual(res["next_offset"], 262144)
+            self.assertFalse(res["eof"])
+            self.assertEqual([ev["index"] for ev in events], list(range(1, len(events) + 1)))
+            self.assertFalse(any("终端输出" in ev["title"] for ev in events))
+            steps = [ev["step"] for ev in events if ev["step"] is not None]
+            self.assertEqual(steps, sorted(steps))
+            self.assertGreaterEqual(steps[0], 1)
+            self.assertEqual(events[-1]["title"], "步骤 25 完成")
+            self.assertEqual(events[-1]["step"], 25)
+
+            first_title = events[0]["title"]
+            events[0]["title"] = "MUTATED"
+            cached = jobs.tail_log_chunk("job_tail_large", offset=0, limit_bytes=700000, data_dir=data)
+            self.assertEqual(cached["events"][0]["title"], first_title)
+            self.assertTrue(any(key[0] == str(log) for key in jobs._LOG_EVENTS_CACHE))
+
+            with log.open("a", encoding="utf-8", newline="") as fh:
+                fh.write(json.dumps({"type": "status", "phase": "step_start"}) + "\n")
+            grown = jobs.tail_log_chunk("job_tail_large", offset=0, limit_bytes=700000, data_dir=data)
+            self.assertEqual(grown["events"][-1]["title"], "步骤 26 · 开始推理")
+            self.assertEqual(grown["events"][-1]["step"], 26)
+            self.assertEqual(grown["events"][-1]["index"], len(grown["events"]))
+
+            secret_log = logs / "job_tail_secret.log"
+            secret_log.write_text(
+                json.dumps({"type": "text", "text": "token sk-abcdefghijklmnop"}) + "\n",
+                encoding="utf-8",
+            )
+            jobs.save_job(
+                {
+                    "job_id": "job_tail_secret",
+                    "status": "completed",
+                    "backend": "dsh",
+                    "backend_type": "dsh",
+                    "log_path": str(secret_log),
+                },
+                data_dir=data,
+            )
+            secret_res = jobs.tail_log_chunk("job_tail_secret", data_dir=data)
+            self.assertEqual(secret_res["events"][0]["title"], "助手输出")
+            self.assertTrue(any(key[0] == str(secret_log) for key in jobs._LOG_EVENTS_CACHE))
+            jobs._sanitize_log_in_place(secret_log)
+            self.assertFalse(any(key[0] == str(secret_log) for key in jobs._LOG_EVENTS_CACHE))
+            self.assertNotIn("sk-abcdefghijklmnop", secret_log.read_text(encoding="utf-8"))
+
+    def test_tail_log_chunk_bounds_huge_event_payload(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir(parents=True)
+            logs = config.logs_dir(data)
+            logs.mkdir(parents=True, exist_ok=True)
+            log = logs / "job_tail_huge_events.log"
+            detail = "Y" * 10000
+            lines: list[str] = []
+            for step in range(1, 101):
+                lines.append(json.dumps({"type": "status", "phase": "step_start"}))
+                lines.append(json.dumps({"type": "text", "text": f"step {step} {detail}"}))
+            raw = ("\n".join(lines) + "\n").encode("utf-8")
+            self.assertGreater(len(raw), 1_000_000)
+            log.write_bytes(raw)
+            jobs.save_job(
+                {
+                    "job_id": "job_tail_huge",
+                    "status": "completed",
+                    "backend": "dsh",
+                    "backend_type": "dsh",
+                    "log_path": str(log),
+                },
+                data_dir=data,
+            )
+
+            res = jobs.tail_log_chunk("job_tail_huge", offset=0, data_dir=data)
+            serialized = json.dumps(res, ensure_ascii=False)
+            self.assertLess(len(serialized.encode("utf-8")), 600_000)
+            events = res["events"]
+            self.assertGreater(len(events), 1)
+            self.assertLess(len(events), 200)
+            self.assertEqual([ev["index"] for ev in events], list(range(1, len(events) + 1)))
+            self.assertGreater(events[0]["step"], 1)
+            self.assertEqual(events[-2]["title"], "步骤 100 · 开始推理")
+            self.assertEqual(events[-2]["step"], 100)
+            self.assertEqual(events[-1]["title"], "助手输出")
+            self.assertEqual(events[-1]["step"], 100)
+            self.assertEqual(events[-1]["detail"], f"step 100 {detail}")
+
+    def test_tail_log_chunk_growing_log_reuses_single_cache_key(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir(parents=True)
+            logs = config.logs_dir(data)
+            logs.mkdir(parents=True, exist_ok=True)
+            log = logs / "job_tail_growing.log"
+            log.write_text(json.dumps({"type": "status", "phase": "step_start"}) + "\n", encoding="utf-8")
+            jobs.save_job(
+                {
+                    "job_id": "job_tail_growing",
+                    "status": "running",
+                    "backend": "dsh",
+                    "backend_type": "dsh",
+                    "log_path": str(log),
+                },
+                data_dir=data,
+            )
+            expected_key = (str(log), 2000)
+
+            for step in range(1, 7):
+                if step > 1:
+                    with log.open("a", encoding="utf-8", newline="") as fh:
+                        fh.write(json.dumps({"type": "status", "phase": "step_start"}) + "\n")
+                res = jobs.tail_log_chunk("job_tail_growing", offset=0, data_dir=data)
+                self.assertEqual(res["events"][-1]["step"], step)
+                matching = [key for key in jobs._LOG_EVENTS_CACHE if key[0] == str(log)]
+                self.assertEqual(matching, [expected_key])
+                self.assertIn(expected_key, jobs._LOG_EVENTS_CACHE)
+                self.assertEqual(jobs._LOG_EVENTS_CACHE[expected_key][0], log.stat().st_size)
+
     def test_compact_job_text_emits_tps_and_report_required(self) -> None:
         from server import turnout_mcp
 
