@@ -12,6 +12,7 @@ import errno
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -19,7 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-if os.name == "nt":
+if sys.platform == "win32":
     import msvcrt
 else:
     import fcntl
@@ -75,7 +76,7 @@ def _is_lock_contention(exc: OSError) -> bool:
 
 def _try_os_lock(handle: Any) -> bool:
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
@@ -88,7 +89,7 @@ def _try_os_lock(handle: Any) -> bool:
 
 
 def _release_os_lock(handle: Any) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     else:
@@ -133,7 +134,7 @@ def interprocess_file_lock(
         # Binary mode: the lock byte must not undergo text newline translation.
         handle = open(lock_path, "a+b")
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 handle.seek(0, os.SEEK_END)
                 if handle.tell() == 0:
                     handle.write(b"\0")

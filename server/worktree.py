@@ -1133,6 +1133,14 @@ def _is_safe_removal_target(repo_resolved: Path, target_resolved: Path, allowed_
     return True
 
 
+def prune_worktrees(repo_root: Path) -> None:
+    """Best-effort `git worktree prune` for a repository that may no longer exist."""
+    try:
+        _run_git(repo_root, ["worktree", "prune"], check=False)
+    except (OSError, TurnoutError):
+        pass
+
+
 def remove_worktree(repo_root: Path, worktree_path: Path, data_dir: Path | None = None) -> None:
     ddir = data_dir or get_data_dir()
     if worktree_path.is_symlink():

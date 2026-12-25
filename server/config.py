@@ -425,7 +425,8 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     limits["idle_timeout_sec"] = idle
 
     hard = _coerce_int(limits.get("default_timeout_sec"))
-    raw_limits = raw.get("limits") if isinstance(raw.get("limits"), dict) else {}
+    raw_limits_value = raw.get("limits")
+    raw_limits = raw_limits_value if isinstance(raw_limits_value, dict) else {}
     if "default_timeout_sec" in raw_limits and (
         hard is None or not (hard == 0 or 30 <= hard <= 3600)
     ):
@@ -489,7 +490,8 @@ def set_modes(
             cfg["apply_policy"] = normalized
         if default_backend is not None:
             val = str(default_backend).strip()
-            backends = cfg.get("backends") if isinstance(cfg.get("backends"), dict) else {}
+            backends_value = cfg.get("backends")
+            backends = backends_value if isinstance(backends_value, dict) else {}
             if val != "auto" and val not in backends:
                 raise TurnoutError("INVALID_ARGUMENT", f"未知默认后端：{val}")
             cfg["default_backend"] = val
@@ -830,7 +832,8 @@ def probe_backends(cfg: dict[str, Any], data_dir: Path | None = None) -> list[di
             for k in env_keys
             if str(k).strip()
         }
-        models = bcfg.get("models") if isinstance(bcfg.get("models"), dict) else {}
+        models_value = bcfg.get("models")
+        models = models_value if isinstance(models_value, dict) else {}
         option_keys = sorted(get_allowed_mode_options(btype) or get_allowed_mode_options())
         results.append(
             {

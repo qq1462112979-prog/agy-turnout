@@ -4,12 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：**v2 P1 前端模块化、Vitest 底座与独立 Web Bridge HTTP 适配完成** —— 经 Turnout v2 两波次 4 路并行实测 100% 自动验收合入：① 拆解 `SettingsDrawer.tsx`（2,078L→1,104L）为 `settings/normalize.ts`、`SettingsPrimitives.tsx` 与 4 个区块子组件；② 拆解 `App.tsx`（1,772L→1,217L）为 `utils/scope.ts`、`hooks/useJobDetails.ts` 与 `hooks/useJobActions.ts`；③ 补齐 `server/web_bridge.py` `GET /api/models` 与 `ui-src/src/api.ts` 回环 HTTP 客户端适配（`/api/health` 自动探测 + `X-Turnout-Token`）；④ 落地前端 `vitest` 单测（4 组 98 用例，517ms）并接入 CI，`ui/panel.html` **1016.4 KB**（`tsc --noEmit` 0 错误）。
+- **当前阶段**：**v2 P0 + P1 + P2 全面收口** —— 本轮完成全部 P2 工程演进与体验修复：① 修复 `LogDiffViewer` 步间倒序/步内正序混排错觉（改为全程严格正序 + 自动吸底）；② 新增零依赖并行单测 `tests/run_parallel.py` 接入 CI（23 组 318 用例由 179s 压至 45s，5.45x）；③ 新增 `pyproject.toml` 并清零 `server/` 全部 77 处 Windows/Linux 双平台 `mypy` 报错接入 CI；④ `cleanup_expired()` 补齐超期/无快照 `applied` Worktree 自动清理与 `git worktree prune`；⑤ 自研零依赖轻量 SEP-1865 `postMessage` 桥接 `ui-src/src/mcpBridge.ts` 替换 `@modelcontextprotocol/ext-apps`（卸载 95 包、消除 `zod` v4），单文件 `ui/panel.html` 由 1016 KB 压至 **578.0 KB**（Vitest **108/108**，`tsc` 0 错）。
 - **下一步动作**：
-  1. 确认目标版本号（`2.0.0` / `1.7.0` / 保持 `1.6.0`）并提交 v2 + P0 + P1 干净基线，运行 `rdp-deploy.cmd` 同步部署并重载本机插件；
-  2. 进入 P2 演进：CI 接入 `mypy`、优化 Python 单测与 Windows Worktree 启动耗时、`ui/panel.html` 体积压缩与可选 `sqlite3` 索引。
+  1. 同步部署本机插件并重载验证新面板（578 KB、验证页签、执行过程正序吸底、防闪黑框与 `verify` 心跳）；
+  2. 后续按需规划 v2.0 发版版本号（`plugin.json` / `server/__init__.py`）或扩展 `codex` / `claude` 新后端适配器。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：确认本次基线提交的目标版本号及是否立即执行提交与同步部署。
+- **待用户决策**：确认是否升级版本号至 `2.0.0` 并打 Tag 发布。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -45,7 +45,7 @@
 - [x] **v2 二轮清淤与 `jobs.py` 模块化拆解**：清零 `queued` 死队列、`criteria`/`target_job_id`/`[SELF_*]`、`STATIC_CHECK_FAILED`、僵尸字段及前端 `compact` 死分支/`acceptance_report` 卡片；越界校验统一收口 `server/acceptance.py`；`worktree.py` 精简为纯 `diff_stat`（砍 `LARGE_DELETION`/`TESTS_MODIFIED` 风险标）；`hook_runner.py` 复用 `file_lock.py`；单体 `server/jobs.py`（3,703L）拆解为 `jobs.py`（884L 兼容门面）+ `job_process.py`（202L）+ `job_store.py`（978L）+ `job_monitor.py`（1094L）+ `job_actions.py`（436L）；删除失效旧测试 `test_acceptance_stage_b.py` 与 `test_v16_review_guard.py`；`ui/panel.html` 降至 **1000.2 KB**（`tsc --noEmit` 0 错误）
 - [x] 工程重构 阶段 1（前端设置拆分）：`SettingsDrawer.tsx`（2,078L→1,104L）抽离 `settings/normalize.ts`、`SettingsPrimitives.tsx` 及 4 个区块子组件（Optical Lens DOM/CSS 零变更）
 - [x] 工程重构 阶段 4（前端 Hook 化、Vitest 单测与 Web Bridge HTTP 适配）：`App.tsx`（1,772L→1,217L）抽离 `utils/scope.ts`、`hooks/useJobDetails.ts` 与 `hooks/useJobActions.ts`；补齐 `web_bridge.py` `/api/models` 与 `api.ts` 回环 HTTP 适配；引入 `vitest`（4 组 98 用例）并接入 `.github/workflows/ci.yml`
-- [ ] 工程演进 P2（中长期）：CI 已接入轻量 `ruff --select E,F --ignore E501` 与前端 `vitest`；待补 `mypy` 静态门禁、优化 Python 单测与 Windows Worktree 启动耗时、评估 `jobs` 元数据索引迁至标准库 `sqlite3` 及 `ui/panel.html` 体积压缩（目标 500–600 KB）
+- [x] 工程演进 P2（已完成）：零依赖并行单测 `tests/run_parallel.py`（5.45x）与双平台 0 错 `mypy server` 均接入 CI；`cleanup_expired()` 落地超期/无快照 `applied` Worktree 自动清理与 `git worktree prune`；以零依赖轻量 SEP-1865 桥接 `ui-src/src/mcpBridge.ts` 替换 `@modelcontextprotocol/ext-apps`，`ui/panel.html` 由 1016 KB 压缩至 **578.0 KB**（Vitest 108/108）；实测 `list_jobs(200)=28ms` 暂不需要 `sqlite3` 索引
 - [x] 跨宿主适配 P1（Gemini App 接入）：仓库内已完成 `turnoutctl run`（`server/ctl.py` 直调 `start_job()`，`--prompt-file -` 支持 stdin UTF-8/BOM、`--files` 显式为空报 `INVALID_ARGUMENT`、`--cwd` 规范为绝对路径；`tests/test_ctl_run.py` 10 项通过）；配套 `agy-turnout-cli` 自定义 Skill 不在本仓库内（本仓库仅含 `skills/turnout/SKILL.md`），由外部使用环境按需维护（实测注意：Gemini App 命令沙箱会重定向 `USERPROFILE`，需显式传 `AGY_TURNOUT_DATA_DIR` 并确保后端 CLI 在沙箱 `PATH` 内）
 - [x] 跨宿主适配 P2（可选本地 Web 控制面）：新增零第三方依赖、仅监听回环地址（默认 `127.0.0.1`，支持 `::1`）的 `server/web_bridge.py`（复用 `ui/panel.html` 与 `${PLUGIN_DATA}`，`X-Turnout-Token` 保护除 `/api/health` 与面板 HTML 外的接口，Host/Origin 精确匹配回环与绑定端口、CORS 仅精确同源 Origin，自动生成令牌写入 `${PLUGIN_DATA}/web_token` 且输出掩码）及 `tests/test_web_bridge.py`（7/7 通过）
 
@@ -100,6 +100,7 @@
 | Windows GUI 宿主子进程闪黑框 | Antigravity Desktop 无控制台窗口，`server/` 调用 `git`/`cmd`/`taskkill` 未带 `CREATE_NO_WINDOW` 时每次都会闪现 `conhost.exe` 窗口 | `server/config.py` 提供 `hidden_window_creationflags()` 统一附加 `CREATE_NO_WINDOW`（严禁与 `DETACHED_PROCESS` 混用），全仓非 detached `subprocess` 调用全量接入 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-26`：完成 **v2 P2 全面收口与「执行过程」正序吸底修复** —— [LogDiffViewer.tsx](file:///f:/CustomTools/agy-turnout/ui-src/src/components/LogDiffViewer.tsx) 改为全程正序 + 自动吸底；新增零依赖并行单测 `tests/run_parallel.py` 接入 CI（23 组 318 用例 45.3s，5.45x）；新增 `pyproject.toml` 清零 `server/` 77 处双平台 `mypy` 报错接入 CI；`cleanup_expired()` 落地超期/无快照 `applied` Worktree 清理与 `git worktree prune`（+4 单测）；自研零依赖 SEP-1865 桥接 `ui-src/src/mcpBridge.ts` 替换 `@modelcontextprotocol/ext-apps`（卸 95 包、清 `zod` v4），单文件 `ui/panel.html` 降至 **578.0 KB**（-43.1%，Vitest 108/108）。
 - `2026-12-26`：完成 **v2 P1 前端模块化、Vitest 底座与独立 Web Bridge HTTP 适配** —— 经 Turnout v2 两波次 4 路文件正交并行实测 100% 一次 `verify=pass` 自动合入：`SettingsDrawer.tsx`（2,078L→1,104L）拆分为 `settings/normalize.ts`、`SettingsPrimitives.tsx` 与 4 个区块子组件；`App.tsx`（1,772L→1,217L）拆分为 `utils/scope.ts`、`hooks/useJobDetails.ts`、`hooks/useJobActions.ts`；`server/web_bridge.py` 新增 `GET /api/models`（`test_web_bridge` 8/8），`ui-src/src/api.ts` 补齐回环 HTTP 探测、`X-Turnout-Token` 鉴权与全路由映射；接入 `vitest`（4 组 **98/98** 用例，517ms）至 CI，单文件产物 `ui/panel.html` **1016.4 KB**（`tsc --noEmit` 0 错误）。
 - `2026-12-26`：完成 **v2 P0 实战硬化与 Turnout v2 真机验收** —— 通过 live Turnout v2 并行实测落地前端 `stale_process` 过期提醒条（47.8s，`node_modules` Junction + `npm run build` + `verify=pass` + `apply=auto` 一次通过）与后端 `PYTHONDONTWRITEBYTECODE=1` + MCP 磁盘指纹过期检测；实测期间现场捕获并根治两项 `verify` 致命缺陷（`run_verify_command` 改 `Popen` + `stdin=DEVNULL` + 超时强杀进程树、`job_monitor.py` 增 15s `verify` 心跳防 120s 孤儿误判）；全量对齐 `PRD.md`/`README.md`/`API_SPEC.md`/`WORKFLOW.md`。
 - `2026-12-26`：完成 **v2 二轮清淤 + `server/jobs.py` 五模块拆解** —— 清理后端 `queued` 死队列、`criteria`/`target_job_id`/`[SELF_*]`、`STATIC_CHECK_FAILED`、僵尸字段与前端 `compact` 死分支/`acceptance_report` 验收清单；统一双轨越界校验至 `server/acceptance.py`；`worktree.py` 变更指纹精简为纯每文件 `diff_stat`；`hook_runner.py` 复用 `file_lock.py`；经 Turnout 子代理在隔离 Worktree 中将 3,703 行 `server/jobs.py` 拆解为 `jobs.py`（884L 兼容门面）+ `job_process.py`（202L）+ `job_store.py`（978L）+ `job_monitor.py`（1094L）+ `job_actions.py`（436L）并保持 100% `mock.patch("server.jobs.*")` 兼容；`ui/panel.html` 降至 **1000.2 KB**（`tsc --noEmit` 0 错误），全仓 310 条单测全绿。

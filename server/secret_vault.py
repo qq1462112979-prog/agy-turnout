@@ -264,6 +264,8 @@ def _parse_slot_timestamp(item: dict[str, Any], field: str, fallback: float) -> 
     if field not in item or item.get(field) is None:
         return fallback
     raw_ts = item.get(field)
+    if raw_ts is None:
+        return fallback
     if isinstance(raw_ts, bool):
         raise ValueError("boolean timestamp is invalid")
     ts = float(raw_ts)

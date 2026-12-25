@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 # Support running directly via `python server/turnout_mcp.py`
 _ROOT = Path(__file__).resolve().parent.parent
@@ -386,7 +386,8 @@ def _compact_list_text(summary: dict[str, Any]) -> str:
     if apply_policy == "auto_apply":
         apply_policy = "auto"
     ready_text = ",".join(ready) if ready else "none"
-    routing = summary.get("routing") if isinstance(summary.get("routing"), dict) else {}
+    routing_value = summary.get("routing")
+    routing = routing_value if isinstance(routing_value, dict) else {}
     active_routes: list[tuple[str, str]] = []
     for slot in ("cheap", "strong", "ro"):
         val = routing.get(slot, "auto")
@@ -601,6 +602,28 @@ def _validate_session_id(params: dict[str, Any]) -> str | None:
                 "INVALID_ARGUMENT", "session_id 包含非法字符（空白、控制符或引号/命令元字符）。"
             )
     return value
+
+
+@overload
+def _parse_int(
+    value: Any,
+    field: str,
+    *,
+    default: int,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int: ...
+
+
+@overload
+def _parse_int(
+    value: Any,
+    field: str,
+    *,
+    default: None = None,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int | None: ...
 
 
 def _parse_int(
@@ -1311,9 +1334,9 @@ def serve_stdio() -> int:
                 if async_call:
                     executor.submit(_process_tools_call, msg)
                     continue
-            resp = _safe_handle_request(msg)
-            if resp is not None:
-                _write_json_line(resp)
+            result_resp = _safe_handle_request(msg)
+            if result_resp is not None:
+                _write_json_line(result_resp)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
     return 0

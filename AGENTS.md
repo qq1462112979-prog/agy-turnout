@@ -9,7 +9,7 @@
 ## 2. 技术栈与依赖锁定
 - **宿主与协议**：Antigravity（Desktop/CLI，插件 v1，MCP Apps / SEP-1865）。
 - **后端核心**：Python 3.10+ 标准库，运行时零第三方依赖。
-- **UI 面板**：`ui-src/`（React 19 + Tailwind v4 + `@modelcontextprotocol/ext-apps` + `vite-plugin-singlefile` + Optical Lens SSOT）编译为单文件离线 `ui/panel.html`（运行时零构建、零外网）。
+- **UI 面板**：`ui-src/`（React 19 + Tailwind v4 + 自研轻量零依赖 SEP-1865 `postMessage` 桥接 `mcpBridge.ts` + Optical Lens SSOT + `vite-plugin-singlefile`）编译为单文件离线 `ui/panel.html`（运行时零构建、零外网）。
 - **状态外置**：配置/任务/日志/快照/Worktree 一律存 `${PLUGIN_DATA}`，禁写代码仓或插件静态目录；未经确认禁引入运行时第三方依赖或更换核心框架。
 
 ## 3. 目录分层边界

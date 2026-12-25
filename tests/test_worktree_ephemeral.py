@@ -1,11 +1,13 @@
 import hashlib
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from server.config import TurnoutError, worktrees_dir
+from server import jobs
+from server.config import TurnoutError, snapshots_dir, worktrees_dir
 from server.snapshot import apply_worktree_changes, sha256_file, undo_snapshot
 from server.worktree import (
     create_worktree,
@@ -597,6 +599,116 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 ),
                 "nope\n",
             )
+
+    def _create_applied_job(
+        self,
+        data: Path,
+        repo: Path,
+        job_id: str,
+        *,
+        age_seconds: float = 0.0,
+        with_snapshot: bool = True,
+        handed_off_to: str | None = None,
+    ) -> tuple[Path, dict]:
+        wt, _repo_root, _commit = create_worktree(job_id, repo, data_dir=data, worktree_base="head")
+        snap_id = job_id if with_snapshot else None
+        if with_snapshot:
+            (snapshots_dir(data) / job_id).mkdir(parents=True, exist_ok=True)
+        ts = time.time() - age_seconds
+        job = {
+            "job_id": job_id,
+            "status": "applied",
+            "mode": "rw",
+            "backend": "dsh",
+            "changed_files": [],
+            "repo_root": str(repo.resolve()),
+            "worktree_path": str(wt),
+            "snapshot_id": snap_id,
+            "created_at": ts,
+            "finished_at": ts,
+            "log_path": str(data / "logs" / f"{job_id}.log"),
+        }
+        if handed_off_to is not None:
+            job["worktree_handed_off_to"] = handed_off_to
+        jobs.save_job(job, data_dir=data)
+        return wt, job
+
+    def test_cleanup_expired_keeps_fresh_applied_worktree_with_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+            wt, _ = self._create_applied_job(data, repo, "job_applied_fresh")
+            try:
+                result = jobs.cleanup_expired(data_dir=data)
+                self.assertEqual(result["removed_applied_worktrees"], 0)
+                self.assertTrue(wt.exists())
+                stored = jobs.load_job("job_applied_fresh", data_dir=data)
+                self.assertEqual(Path(str(stored["worktree_path"])).resolve(), wt.resolve())
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_cleanup_expired_removes_old_applied_worktree(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+            wt, _ = self._create_applied_job(
+                data, repo, "job_applied_old", age_seconds=30 * 86400
+            )
+            result = jobs.cleanup_expired(data_dir=data)
+            self.assertEqual(result["removed_applied_worktrees"], 1)
+            self.assertFalse(wt.exists())
+            stored = jobs.load_job("job_applied_old", data_dir=data)
+            self.assertIsNone(stored.get("worktree_path"))
+
+    def test_cleanup_expired_removes_applied_worktree_with_missing_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+            wt, _ = self._create_applied_job(
+                data, repo, "job_applied_nosnap", with_snapshot=False
+            )
+            result = jobs.cleanup_expired(data_dir=data)
+            self.assertEqual(result["removed_applied_worktrees"], 1)
+            self.assertFalse(wt.exists())
+            stored = jobs.load_job("job_applied_nosnap", data_dir=data)
+            self.assertIsNone(stored.get("worktree_path"))
+
+    def test_cleanup_expired_preserves_handed_off_applied_worktree(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+            wt, _ = self._create_applied_job(
+                data,
+                repo,
+                "job_applied_handed",
+                age_seconds=30 * 86400,
+                with_snapshot=False,
+                handed_off_to="job_successor",
+            )
+            try:
+                result = jobs.cleanup_expired(data_dir=data)
+                self.assertEqual(result["removed_applied_worktrees"], 0)
+                self.assertTrue(wt.exists())
+                stored = jobs.load_job("job_applied_handed", data_dir=data)
+                self.assertEqual(Path(str(stored["worktree_path"])).resolve(), wt.resolve())
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
 
 
 if __name__ == "__main__":

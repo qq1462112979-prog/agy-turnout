@@ -19,7 +19,7 @@
 ## 2. 运行环境与前置配置
 - **目标平台**：Google Antigravity（Desktop App 与 CLI；插件规范 v1，兼容 MCP Apps / SEP-1865）
 - **操作系统**：优先支持 Windows 原生环境，兼顾 macOS / Linux / WSL
-- **运行时与依赖**：Python 3.10+ 标准库（目标运行时零第三方依赖；UI 若采用开发期预打包 `@modelcontextprotocol/ext-apps`，仅开发构建期需 Node.js）
+- **运行时与依赖**：Python 3.10+ 标准库（目标运行时零第三方依赖；UI 采用自研轻量零依赖 SEP-1865 `postMessage` 桥接预打包为单文件离线 `ui/panel.html`，仅开发构建期需 Node.js）
 - **外部前提**：本地需自行安装并完成授权的 `opencode`（含 OpenCode Go 订阅通道）或 `dsh`（DeepSeek Harness）CLI；插件不上传、不转发也不向大模型回显任何 API Key / OAuth Token（面板可选填写的 Key 仅保存在本机 `${PLUGIN_DATA}/secrets_vault.json`）
 - **运行期配置**：代码实现完成后，将配置模板复制至 `${PLUGIN_DATA}/config.json` 并按需启用对应后端（默认全部 `enabled: false`）
 
@@ -110,7 +110,7 @@ agy-turnout/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   ├── web_bridge.py          # 仅回环监听的本地 Web 面板 HTTP 桥接（零第三方依赖）
 │   └── ...                    # config / secret_vault / hook_runner / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 自动化测试矩阵（343 用例）
+├── tests/                     # 自动化测试矩阵（23 组 / 318 用例，支持 tests/run_parallel.py 并行）
 ├── docs/                      # PRD.md / API_SPEC.md / WORKFLOW.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

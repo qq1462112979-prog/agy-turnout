@@ -42,6 +42,10 @@ _DANGEROUS_RO_FLAGS = frozenset(
 _REGISTRY: dict[str, BackendAdapter] = {}
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def register_adapter(adapter: BackendAdapter) -> BackendAdapter:
     """Register (or replace) a backend adapter by its normalized adapter_type."""
     key = str(adapter.adapter_type).strip().lower()
@@ -157,7 +161,7 @@ def _norm_route_entry(raw: Any, slot: str) -> dict[str, str]:
 
 
 def _pick_model(bcfg: dict[str, Any], tier: str) -> str:
-    models = bcfg.get("models") if isinstance(bcfg.get("models"), dict) else {}
+    models = _as_dict(bcfg.get("models"))
     value = str(models.get(tier, "") or "").strip()
     if value:
         return value
@@ -169,7 +173,7 @@ def _pick_model(bcfg: dict[str, Any], tier: str) -> str:
 
 
 def _pick_fallback_model(bcfg: dict[str, Any], tier: str) -> str:
-    models = bcfg.get("models") if isinstance(bcfg.get("models"), dict) else {}
+    models = _as_dict(bcfg.get("models"))
     default = str(bcfg.get("default_model", "") or "").strip()
     if default:
         return default
@@ -197,7 +201,7 @@ def resolve_route(
 
     requested = str(requested or "auto").strip() or "auto"
 
-    routing_raw = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+    routing_raw = _as_dict(cfg.get("routing"))
     routing: dict[str, dict[str, str]] = {
         slot: _norm_route_entry(routing_raw.get(slot), slot)
         for slot in ("cheap", "strong", "ro")

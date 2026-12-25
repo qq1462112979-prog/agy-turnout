@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -241,11 +241,9 @@ def _resolve_session_reuse(
                 target_repo_root = detect_repo_root(target_cwd)
             except TurnoutError:
                 target_repo_root = None
-            repo_matches = bool(
-                target_repo_root is not None
-                and _same_path_any(prior.get("repo_root"), target_repo_root)
-            )
-            if not repo_matches:
+            if target_repo_root is None or not _same_path_any(
+                prior.get("repo_root"), target_repo_root
+            ):
                 raise TurnoutError(
                     "INVALID_STATE",
                     "原会话关联的 Worktree 不属于当前仓库，无法复用；请不传 session_id 新建 RW 任务。",
@@ -324,14 +322,15 @@ def _resolve_session_reuse(
             reuse_repo_root = Path(str(prior.get("repo_root")))
             reuse_run_cwd = _resolve_reused_run_cwd(prior, prior_wt)
         elif mode == "ro":
-            prior_wt = prior.get("worktree_path")
+            ro_prior_wt_raw = prior.get("worktree_path")
+            ro_prior_wt = Path(str(ro_prior_wt_raw)) if ro_prior_wt_raw else None
             prior_wt_reusable = bool(
-                prior_wt
-                and Path(str(prior_wt)).exists()
+                ro_prior_wt is not None
+                and ro_prior_wt.exists()
                 and not prior.get("worktree_handed_off_to")
             )
             repo_matches = False
-            if prior_wt:
+            if ro_prior_wt is not None:
                 try:
                     target_repo_root = detect_repo_root(target_cwd)
                 except TurnoutError:
@@ -340,21 +339,26 @@ def _resolve_session_reuse(
                     target_repo_root is not None
                     and _same_path_any(prior.get("repo_root"), target_repo_root)
                 )
-            if prior_wt_reusable and repo_matches and allow_ro_reuse:
+            if (
+                prior_wt_reusable
+                and repo_matches
+                and allow_ro_reuse
+                and ro_prior_wt is not None
+            ):
                 if (
                     prior.get("status") == "running"
-                    or _find_running_job_using_worktree(prior_wt, ddir) is not None
+                    or _find_running_job_using_worktree(ro_prior_wt, ddir) is not None
                 ):
                     raise TurnoutError(
                         "INVALID_STATE",
                         "原会话任务仍在运行或 Worktree 正被占用，无法复用其 Worktree。",
                     )
                 reuse_prior_job_id = str(prior["job_id"])
-                reuse_wt_path = Path(str(prior_wt))
+                reuse_wt_path = ro_prior_wt
                 reuse_base_commit = prior.get("base_commit")
                 reuse_repo_root = Path(str(prior.get("repo_root")))
                 reuse_run_cwd = _resolve_reused_run_cwd(prior, reuse_wt_path)
-            elif effective_use_worktree and not prior_wt:
+            elif effective_use_worktree and ro_prior_wt is None:
                 raise TurnoutError(
                     "INVALID_STATE",
                     "无法将无 Worktree 的会话续接到新 Worktree；请保持同目录或新开会话。",
@@ -448,7 +452,7 @@ def _launch_job_process(
     norm_context = effective_context.strip() if isinstance(effective_context, str) else ""
     norm_verify = verify.strip() if isinstance(verify, str) else ""
     effective_prompt = assemble_worker_prompt(
-        prompt,
+        raw_prompt,
         task_type=task_type,
         files=files,
         context=effective_context if effective_context else None,
@@ -534,6 +538,8 @@ def _launch_job_process(
                     if initial_warning
                     else wt_warning_text
                 )
+            if wt_path is None:
+                raise TurnoutError("WORKTREE_ERROR", "创建 Worktree 未返回有效路径。")
             run_cwd = wt_path
 
         ro_pre_dirty: list[str] | None = None
@@ -549,7 +555,7 @@ def _launch_job_process(
             except TurnoutError:
                 ro_pre_dirty = None
 
-        reuse_lock = nullcontext()
+        reuse_lock: AbstractContextManager[None] = nullcontext()
         if reuse_wt_path is not None and (sync_needed or reuse_prior_job_id is not None):
             if repo_root is None:
                 raise TurnoutError("INVALID_STATE", "复用 Worktree 缺少仓库根目录，无法安全续接。")
@@ -562,7 +568,8 @@ def _launch_job_process(
             if reuse_prior_job_id is not None:
                 latest_prior = load_job(reuse_prior_job_id, ddir)
                 if (
-                    _normalize_fs_path(latest_prior.get("worktree_path"))
+                    reuse_wt_path is None
+                    or _normalize_fs_path(latest_prior.get("worktree_path"))
                     != _normalize_fs_path(reuse_wt_path)
                     or not reuse_wt_path.exists()
                 ):

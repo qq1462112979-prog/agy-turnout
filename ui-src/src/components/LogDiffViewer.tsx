@@ -49,7 +49,7 @@ export interface LogDiffViewerProps {
 
 const RAW_LOG_VISIBLE_LINES = 400;
 const TIMELINE_PAGE_SIZE = 200;
-const PIN_TOP_THRESHOLD_PX = 24;
+const PIN_BOTTOM_THRESHOLD_PX = 28;
 const VERIFY_OUTPUT_PREVIEW_CHARS = 500;
 const TOOLBAR_BUTTON_CLASS =
   'optical-btn-ghost inline-flex items-center justify-center rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
@@ -172,28 +172,6 @@ function mergeConvergedTimeline(
     }
   });
   return appended.length > 0 ? [...events, ...appended] : events;
-}
-
-function orderEventsByNewestStep(events: LogEvent[]): LogEvent[] {
-  if (events.length <= 1) return [...events];
-  const groups: LogEvent[][] = [];
-  let currentStep: number | null = null;
-  for (const ev of events) {
-    const step = typeof ev.step === 'number' && Number.isFinite(ev.step) ? ev.step : null;
-    if (step !== null && groups.length > 0 && currentStep === step) {
-      const lastGroup = groups[groups.length - 1];
-      if (lastGroup) lastGroup.push(ev);
-    } else {
-      groups.push([ev]);
-    }
-    currentStep = step;
-  }
-  const ordered: LogEvent[] = [];
-  for (let i = groups.length - 1; i >= 0; i -= 1) {
-    const group = groups[i];
-    if (group) ordered.push(...group);
-  }
-  return ordered;
 }
 
 function LiveActivityHeader({ job, nowMs }: { job: JobRecord; nowMs?: number }) {
@@ -447,7 +425,7 @@ export function LogDiffViewer({
   const [verifyOutputExpanded, setVerifyOutputExpanded] = useState(false);
   const fileRailRef = useRef<HTMLDivElement | null>(null);
   const logsScrollRef = useRef<HTMLDivElement | null>(null);
-  const pinnedTopRef = useRef(true);
+  const pinnedBottomRef = useRef(true);
   const copyResetTimerRef = useRef<number | null>(null);
 
   const clearCopyResetTimer = () => {
@@ -466,14 +444,14 @@ export function LogDiffViewer({
     setPromptExpanded(false);
     setPromptMode('business');
     setVerifyOutputExpanded(false);
-    pinnedTopRef.current = true;
+    pinnedBottomRef.current = true;
   }, [job?.job_id]);
 
   useEffect(() => {
-    pinnedTopRef.current = true;
+    pinnedBottomRef.current = true;
     if (activeTab !== 'logs') return;
     const viewport = logsScrollRef.current?.querySelector<HTMLElement>('.optical-scroll-viewport');
-    if (viewport) viewport.scrollTop = 0;
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
   }, [job?.job_id, activeTab]);
 
   useEffect(() => {
@@ -481,7 +459,8 @@ export function LogDiffViewer({
     const viewport = logsScrollRef.current?.querySelector<HTMLElement>('.optical-scroll-viewport');
     if (!viewport) return;
     const handleScroll = () => {
-      pinnedTopRef.current = viewport.scrollTop <= PIN_TOP_THRESHOLD_PX;
+      const distFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      pinnedBottomRef.current = distFromBottom <= PIN_BOTTOM_THRESHOLD_PX;
     };
     viewport.addEventListener('scroll', handleScroll, { passive: true });
     return () => viewport.removeEventListener('scroll', handleScroll);
@@ -489,11 +468,10 @@ export function LogDiffViewer({
 
   useEffect(() => {
     if (activeTab !== 'logs') return;
-    if (!job || job.status !== 'running') return;
     const viewport = logsScrollRef.current?.querySelector<HTMLElement>('.optical-scroll-viewport');
     if (!viewport) return;
-    if (pinnedTopRef.current) {
-      viewport.scrollTop = 0;
+    if (pinnedBottomRef.current) {
+      viewport.scrollTop = viewport.scrollHeight;
     }
   }, [
     activeTab,
@@ -697,14 +675,14 @@ export function LogDiffViewer({
   const rawRecentActivities = (job.recent_activities ?? []).filter(
     (act): act is JobActivity => Boolean(act && typeof act === 'object'),
   );
-  const summaryActivityEvents = orderEventsByNewestStep(
-    rawRecentActivities.slice(-8).map((act, idx) => activityToLogEvent(act, idx)),
-  );
+  const summaryActivityEvents = rawRecentActivities
+    .slice(-8)
+    .map((act, idx) => activityToLogEvent(act, idx));
   const timelineEvents = mergeConvergedTimeline(logEvents, rawRecentActivities, isActiveJob);
   const visibleTimelineEvents =
     timelineEvents.length > timelineLimit ? timelineEvents.slice(-timelineLimit) : timelineEvents;
   const hiddenTimelineCount = timelineEvents.length - visibleTimelineEvents.length;
-  const orderedTimelineEvents = orderEventsByNewestStep(visibleTimelineEvents);
+  const orderedTimelineEvents = visibleTimelineEvents;
   const showRawFallback =
     !logLoading && orderedTimelineEvents.length === 0 && logText.trim().length > 0;
   const copyPayload = getCopyPayload();
@@ -1382,18 +1360,12 @@ export function LogDiffViewer({
               ) : null}
               {orderedTimelineEvents.length > 0 ? (
                 <div className="min-w-0 space-y-1.5 pb-4">
-                  {orderedTimelineEvents.map((ev, orderedIdx) => (
-                    <ActivityEventRow
-                      key={`${ev.index ?? orderedIdx}-${ev.kind}-${ev.step ?? 'x'}-${ev.timestamp_ms ?? orderedIdx}`}
-                      event={ev}
-                      embedded={embedded}
-                    />
-                  ))}
                   {hiddenTimelineCount > 0 ? (
-                    <div className="flex justify-center pt-1">
+                    <div className="flex justify-center pb-1">
                       <button
                         type="button"
                         onClick={() => {
+                          pinnedBottomRef.current = false;
                           setTimelineLimit((prev) => prev + TIMELINE_PAGE_SIZE);
                         }}
                         className="optical-btn-ghost rounded-full px-2.5 py-1 text-[10px] whitespace-nowrap cursor-pointer"
@@ -1402,6 +1374,13 @@ export function LogDiffViewer({
                       </button>
                     </div>
                   ) : null}
+                  {orderedTimelineEvents.map((ev, orderedIdx) => (
+                    <ActivityEventRow
+                      key={`${ev.index ?? orderedIdx}-${ev.kind}-${ev.step ?? 'x'}-${ev.timestamp_ms ?? orderedIdx}`}
+                      event={ev}
+                      embedded={embedded}
+                    />
+                  ))}
                 </div>
               ) : showRawFallback ? (
                 <>

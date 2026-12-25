@@ -273,7 +273,7 @@ def _start_monitor_thread(
         current: dict[str, Any] | None = None
         handle: Any = None
         fallback_exit = False
-        if reattached and os.name == "nt":
+        if reattached and pid is not None and os.name == "nt":
             handle = _jobs._open_process_handle(pid)
 
         def _finalization_heartbeat(stop_event: threading.Event, activity: str) -> None:
@@ -673,7 +673,7 @@ def _start_monitor_thread(
                         and not current.get("worktree_handed_off_to")
                         and repo_root
                     )
-                    if can_auto_apply:
+                    if can_auto_apply and repo_root is not None:
                         max_snap = int(
                             latest_cfg.get("limits", {}).get(
                                 "max_snapshot_file_bytes", 10485760

@@ -29,6 +29,10 @@ _OPENCODE_BLOCKED_RO_FLAGS = frozenset(("--auto", "--agent", "--worktree", "-w")
 _TOOL_INPUT_KEYS = ("filePath", "path", "pattern", "command", "description")
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _compact_text(value: Any, limit: int = 200) -> str:
     if not isinstance(value, str):
         return ""
@@ -54,7 +58,7 @@ def _extract_tool_name(obj: dict[str, Any], part: dict[str, Any]) -> str:
 
 
 def _extract_tool_input(obj: dict[str, Any], part: dict[str, Any]) -> Any:
-    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    state = _as_dict(part.get("state"))
     if isinstance(state.get("input"), (dict, str)):
         return state.get("input")
     for key in ("input", "args", "arguments"):
@@ -312,7 +316,7 @@ class OpenCodeAdapter(BackendAdapter):
         if obj is None:
             return StreamSignal()
         ev_type = str(obj.get("type") or "")
-        part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+        part = _as_dict(obj.get("part"))
         if ev_type == "step_start":
             return StreamSignal(
                 is_step_end=False,
@@ -425,7 +429,7 @@ class OpenCodeAdapter(BackendAdapter):
                 continue
 
             ev_type = str(obj.get("type") or "")
-            part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+            part = _as_dict(obj.get("part"))
             ts = _extract_timestamp_ms(obj)
 
             if ev_type == "step_start":
@@ -439,11 +443,13 @@ class OpenCodeAdapter(BackendAdapter):
                 if step_num == 0:
                     step_num = 1
                 tool = _extract_tool_name(obj, part) or "工具"
-                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                state = _as_dict(part.get("state"))
                 target = _summarize_tool_input(_extract_tool_input(obj, part), 300)
                 status = str(state.get("status") or obj.get("status") or "").strip()
-                output = state.get("output") if isinstance(state.get("output"), str) else ""
-                err = state.get("error") if isinstance(state.get("error"), str) else ""
+                output_raw = state.get("output")
+                output = output_raw if isinstance(output_raw, str) else ""
+                err_raw = state.get("error")
+                err = err_raw if isinstance(err_raw, str) else ""
                 pieces: list[str] = []
                 if target:
                     pieces.append(target)
@@ -518,7 +524,7 @@ class OpenCodeAdapter(BackendAdapter):
                 session_id = sid
 
             etype = evt.get("type")
-            part = evt.get("part") if isinstance(evt.get("part"), dict) else {}
+            part = _as_dict(evt.get("part"))
 
             if etype == "text" and isinstance(part.get("text"), str):
                 texts.append(part["text"])
@@ -531,7 +537,7 @@ class OpenCodeAdapter(BackendAdapter):
                 in_tok += _safe_int(tokens.get("input"))
                 out_tok += _safe_int(tokens.get("output"))
                 reason_tok += _safe_int(tokens.get("reasoning"))
-                cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+                cache = _as_dict(tokens.get("cache"))
                 cache_read += _safe_int(cache.get("read"))
                 cache_write += _safe_int(cache.get("write"))
             if "cost" in part and part.get("cost") is not None:

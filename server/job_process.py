@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ def terminate_process_tree(proc: Any, grace_sec: float = 3.0) -> None:
 
     if proc.poll() is not None:
         return
-    if os.name == "nt":
+    if sys.platform == "win32":
         from server.config import hidden_window_creationflags
 
         _jobs.subprocess.run(
@@ -57,7 +58,7 @@ def _terminate_external_process(pid: Any, grace_sec: float = 1.0) -> None:
 
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return
-    if os.name == "nt":
+    if sys.platform == "win32":
         from server.config import hidden_window_creationflags
 
         _jobs.subprocess.run(
@@ -73,10 +74,10 @@ def _terminate_external_process(pid: Any, grace_sec: float = 1.0) -> None:
         pgid = os.getpgid(pid)
     except (ProcessLookupError, OSError):
         pgid = None
-    use_group = pgid is not None and pgid > 0 and pgid != os.getpgrp()
+    group_id = pgid if pgid is not None and pgid > 0 and pgid != os.getpgrp() else None
     try:
-        if use_group:
-            os.killpg(pgid, signal.SIGTERM)  # type: ignore[arg-type]
+        if group_id is not None:
+            os.killpg(group_id, signal.SIGTERM)
         else:
             os.kill(pid, signal.SIGTERM)
     except (ProcessLookupError, OSError):
@@ -88,8 +89,8 @@ def _terminate_external_process(pid: Any, grace_sec: float = 1.0) -> None:
             return
         _jobs.time.sleep(0.05)
     try:
-        if use_group:
-            os.killpg(pgid, signal.SIGKILL)  # type: ignore[arg-type]
+        if group_id is not None:
+            os.killpg(group_id, signal.SIGKILL)
         else:
             os.kill(pid, signal.SIGKILL)
     except (ProcessLookupError, OSError):
@@ -98,7 +99,7 @@ def _terminate_external_process(pid: Any, grace_sec: float = 1.0) -> None:
 
 def _open_process_handle(pid: int) -> Any | None:
     """Open a Windows process handle allowing liveness + exact exit-code queries."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return None
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None
@@ -118,7 +119,7 @@ def _open_process_handle(pid: int) -> Any | None:
 
 def _poll_process_handle(handle: Any) -> int | None:
     """Return None while running (WAIT_TIMEOUT), or exact int exit code when exited."""
-    if handle is None or os.name != "nt":
+    if handle is None or sys.platform != "win32":
         return None
     import ctypes
     from ctypes import wintypes
@@ -143,7 +144,7 @@ def _poll_process_handle(handle: Any) -> int | None:
 
 def _close_process_handle(handle: Any) -> None:
     """Close a previously opened Windows process handle; safe no-op elsewhere."""
-    if handle is None or os.name != "nt":
+    if handle is None or sys.platform != "win32":
         return
     import ctypes
     from ctypes import wintypes
@@ -161,7 +162,7 @@ def _is_pid_alive(pid: int | None) -> bool:
     """Return True if OS process `pid` is still running (cross-platform, zero subprocess)."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
 

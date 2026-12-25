@@ -325,7 +325,7 @@ class BackendAdapter(ABC):
         self,
         name: str,
         bcfg: dict[str, Any],
-        exe: str,
+        exe: str | Sequence[str],
         prompt: str,
         model: str,
         mode: str,
@@ -340,7 +340,7 @@ class BackendAdapter(ABC):
         self,
         name: str,
         bcfg: dict[str, Any],
-        exe: str | None,
+        exe: str | Sequence[str] | None,
         env: dict[str, str],
     ) -> dict[str, Any]:
         """Return available models for UI dropdowns and CLI queries."""

@@ -20,6 +20,7 @@ from server.file_lock import (
     repo_lock_path,
     require_file_lock,
 )
+from server.worktree import prune_worktrees
 
 
 def get_job_status(
@@ -361,7 +362,7 @@ def discard_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
 
 
 def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
-    """Remove expired logs and snapshots safely without deleting active worktrees."""
+    """Remove expired logs, snapshots, and stale worktrees safely without deleting active worktrees."""
     import server.jobs as _jobs
 
     cfg, _, _ = load_config(data_dir)
@@ -372,6 +373,8 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
     removed_logs = 0
     removed_snaps = 0
     removed_ro_worktrees = 0
+    removed_applied_worktrees = 0
+    pruned_repos: set[Path] = set()
     all_jobs = _jobs.list_jobs(limit=500, data_dir=data_dir)
 
     for item in all_jobs:
@@ -416,6 +419,8 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
         job["worktree_path"] = None
         _jobs.save_job(job, data_dir)
         removed_ro_worktrees += 1
+        if rr_now:
+            pruned_repos.add(Path(str(rr_now)))
 
     sroot = snapshots_dir(data_dir)
     if sroot.exists():
@@ -429,8 +434,46 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
                 shutil.rmtree(sdir, ignore_errors=True)
                 removed_snaps += 1
 
+    for item in all_jobs:
+        if item.get("status") != "applied":
+            continue
+        if not item.get("worktree_path") or item.get("worktree_handed_off_to"):
+            continue
+        age_days = (now - float(item.get("finished_at") or item.get("created_at") or now)) / 86400.0
+        snap_id = item.get("snapshot_id")
+        snap_missing = not snap_id or not (sroot / str(snap_id)).exists()
+        if not (age_days > snap_days or snap_missing):
+            continue
+        try:
+            job = _jobs.load_job(str(item["job_id"]), data_dir)
+        except TurnoutError:
+            continue
+        if job.get("status") != "applied":
+            continue
+        if job.get("worktree_handed_off_to") or not job.get("worktree_path"):
+            continue
+        wt_now = Path(str(job["worktree_path"]))
+        rr_now = job.get("repo_root")
+        try:
+            _jobs.remove_worktree(
+                Path(str(rr_now)) if rr_now else wt_now.parent,
+                wt_now,
+                data_dir=data_dir,
+            )
+        except (OSError, TurnoutError):
+            continue
+        job["worktree_path"] = None
+        _jobs.save_job(job, data_dir)
+        removed_applied_worktrees += 1
+        if rr_now:
+            pruned_repos.add(Path(str(rr_now)))
+
+    for repo in pruned_repos:
+        prune_worktrees(repo)
+
     return {
         "removed_logs": removed_logs,
         "removed_snapshots": removed_snaps,
         "removed_ro_worktrees": removed_ro_worktrees,
+        "removed_applied_worktrees": removed_applied_worktrees,
     }

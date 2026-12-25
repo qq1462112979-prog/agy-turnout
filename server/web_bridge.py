@@ -134,8 +134,13 @@ def _write_token_file(data_dir: Path, token: str) -> Path:
     return token_path
 
 
+def _first_query_param(query: dict[str, list[str]], name: str) -> str | None:
+    values = query.get(name)
+    return values[0] if values else None
+
+
 def _parse_int_param(query: dict[str, list[str]], name: str, default: int, minimum: int, maximum: int) -> int:
-    raw = (query.get(name) or [None])[0]
+    raw = _first_query_param(query, name)
     if raw is None or raw == "":
         return default
     try:
@@ -333,7 +338,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 limit = _parse_int_param(query, "limit", 30, 1, 200)
-                conv = (query.get("conversation_id") or [None])[0]
+                conv = _first_query_param(query, "conversation_id")
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -353,7 +358,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/jobs":
                 limit = _parse_int_param(query, "limit", 30, 1, 200)
-                conv = (query.get("conversation_id") or [None])[0]
+                conv = _first_query_param(query, "conversation_id")
                 self._send_json(HTTPStatus.OK, {"jobs": list_jobs(limit=limit, conversation_id=conv, data_dir=ddir)})
                 return
 

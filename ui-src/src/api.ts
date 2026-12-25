@@ -1,4 +1,4 @@
-import { App } from '@modelcontextprotocol/ext-apps';
+import { McpAppClient } from './mcpBridge';
 import type {
   ActionConflictError,
   ApplyPolicy,
@@ -477,7 +477,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 export class TurnoutBridge {
-  private app: App | null = null;
+  private app: McpAppClient | null = null;
   private connected = false;
   private connectPromise: Promise<void> | null = null;
   private isStandalonePreview = false;
@@ -679,7 +679,7 @@ export class TurnoutBridge {
     }
     this.isStandalonePreview = false;
 
-    const app = new App({ name: 'agy-turnout', version: '1.0.0' }, {});
+    const app = new McpAppClient({ name: 'agy-turnout', version: '1.0.0' }, {});
     const resolveSurface = (): HostSurface => {
       if (this.hostSurface !== 'unknown') {
         return this.hostSurface;
@@ -691,20 +691,21 @@ export class TurnoutBridge {
       return detected;
     };
     app.ontoolinput = (input) => {
-      const args = (input as { arguments?: Record<string, unknown> } | undefined)?.arguments;
+      const args = input?.arguments;
       if (args && typeof args === 'object') {
-        events.onToolInput?.(args, resolveSurface());
+        events.onToolInput?.(args as Record<string, unknown>, resolveSurface());
       }
     };
     app.ontoolresult = (result) => {
-      const sc = (result as unknown as RawToolResult)?.structuredContent;
+      const sc = result?.structuredContent;
       if (isPlainObject(sc)) {
         events.onToolResult?.(sc, resolveSurface());
       }
     };
     app.onhostcontextchanged = (ctx) => {
-      if (ctx.theme === 'light' || ctx.theme === 'dark') {
-        events.onHostTheme?.(ctx.theme);
+      const theme = ctx.theme;
+      if (theme === 'light' || theme === 'dark') {
+        events.onHostTheme?.(theme);
       }
       const detected = detectHostSurface(ctx);
       if (detected !== 'unknown') {
@@ -737,8 +738,9 @@ export class TurnoutBridge {
     this.connected = true;
     this.transportMode = 'mcp';
     const ctx = app.getHostContext();
-    if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
-      events.onHostTheme?.(ctx.theme);
+    const theme = ctx?.theme;
+    if (theme === 'light' || theme === 'dark') {
+      events.onHostTheme?.(theme);
     }
     const detected = detectHostSurface(ctx);
     if (detected !== 'unknown') {

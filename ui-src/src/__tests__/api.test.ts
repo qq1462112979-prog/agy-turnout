@@ -10,6 +10,7 @@ import {
   TurnoutBridge,
   TurnoutApiError,
 } from '../api';
+import { McpAppClient } from '../mcpBridge';
 
 interface FakeResponseInit {
   status?: number;
@@ -612,5 +613,321 @@ describe('TurnoutBridge HTTP transport', () => {
       code: 'HTTP_ERROR',
       message: '无法连接本地 Web 桥接：connection refused',
     });
+  });
+});
+
+interface IframeMockOptions {
+  parentEqualsWindow?: boolean;
+  noParent?: boolean;
+}
+
+function installIframeWindow(options: IframeMockOptions = {}) {
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
+  const parent = { postMessage: vi.fn() };
+  const win: Record<string, unknown> = {
+    addEventListener: (type: string, cb: (event: unknown) => void) => {
+      const set = listeners.get(type) ?? new Set<(event: unknown) => void>();
+      set.add(cb);
+      listeners.set(type, set);
+    },
+    removeEventListener: (type: string, cb: (event: unknown) => void) => {
+      listeners.get(type)?.delete(cb);
+    },
+  };
+  win.self = win;
+  if (options.parentEqualsWindow) {
+    win.parent = win;
+  } else if (options.noParent) {
+    win.parent = null;
+  } else {
+    win.parent = parent;
+  }
+  vi.stubGlobal('window', win);
+  const dispatch = (data: unknown) => {
+    for (const cb of [...(listeners.get('message') ?? [])]) {
+      cb({ data });
+    }
+  };
+  return { win, parent, dispatch, listeners };
+}
+
+type HostResponder = (msg: Record<string, unknown>, dispatch: (data: unknown) => void) => void;
+
+function installIframeHost(
+  responder?: HostResponder,
+  options: IframeMockOptions = {},
+) {
+  const host = installIframeWindow(options);
+  if (responder) {
+    host.parent.postMessage.mockImplementation((message: Record<string, unknown>) => {
+      responder(message, host.dispatch);
+    });
+  }
+  return host;
+}
+
+function initializeResponder(hostContext: Record<string, unknown> = { theme: 'dark' }): HostResponder {
+  return (msg, dispatch) => {
+    if (msg.method === 'ui/initialize') {
+      dispatch({ jsonrpc: '2.0', id: msg.id, result: { hostContext } });
+    }
+  };
+}
+
+describe('McpAppClient', () => {
+  it('performs ui/initialize handshake and sends initialized notification', async () => {
+    const { parent } = installIframeHost(
+      initializeResponder({ theme: 'dark', containerDimensions: { maxHeight: 480 } }),
+    );
+    const client = new McpAppClient({ name: 'agy-turnout', version: '1.0.0' });
+
+    const result = await client.connect(1000);
+
+    expect(result).toEqual({ hostContext: { theme: 'dark', containerDimensions: { maxHeight: 480 } } });
+    expect(client.getHostContext()).toEqual({
+      theme: 'dark',
+      containerDimensions: { maxHeight: 480 },
+    });
+    expect(parent.postMessage).toHaveBeenCalledTimes(2);
+
+    const initMsg = parent.postMessage.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    expect(initMsg).toMatchObject({
+      jsonrpc: '2.0',
+      method: 'ui/initialize',
+      params: {
+        appCapabilities: {},
+        appInfo: { name: 'agy-turnout', version: '1.0.0' },
+        protocolVersion: '2026-01-26',
+      },
+    });
+    expect(typeof initMsg?.id).toBe('number');
+    expect(parent.postMessage.mock.calls[0]?.[1]).toBe('*');
+    expect(parent.postMessage.mock.calls[1]?.[0]).toEqual({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/initialized',
+    });
+    client.close();
+  });
+
+  it('rejects when window is missing, parent is missing, or parent equals window', async () => {
+    vi.stubGlobal('window', undefined);
+    const noWindow = new McpAppClient({ name: 'a', version: '1' });
+    await expect(noWindow.connect(10)).rejects.toThrow(/iframe/i);
+
+    installIframeWindow({ parentEqualsWindow: true });
+    const sameParent = new McpAppClient({ name: 'a', version: '1' });
+    await expect(sameParent.connect(10)).rejects.toThrow(/iframe/i);
+
+    installIframeWindow({ noParent: true });
+    const missingParent = new McpAppClient({ name: 'a', version: '1' });
+    await expect(missingParent.connect(10)).rejects.toThrow(/iframe/i);
+  });
+
+  it('rejects cleanly when ui/initialize times out and cleans up listener', async () => {
+    const { listeners } = installIframeHost();
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    await expect(client.connect(10)).rejects.toThrow(/timed out/i);
+    expect(listeners.get('message')?.size ?? 0).toBe(0);
+  });
+
+  it('merges host-context-changed into stored host context and notifies callback', async () => {
+    const { dispatch } = installIframeHost(
+      initializeResponder({ theme: 'dark', layout: 'panel' }),
+    );
+    const onhostcontextchanged = vi.fn();
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    client.onhostcontextchanged = onhostcontextchanged;
+    await client.connect(1000);
+
+    expect(client.getHostContext()).toEqual({ theme: 'dark', layout: 'panel' });
+    dispatch({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/host-context-changed',
+      params: { theme: 'light', extra: true },
+    });
+
+    expect(client.getHostContext()).toEqual({ theme: 'light', layout: 'panel', extra: true });
+    expect(onhostcontextchanged).toHaveBeenCalledWith({ theme: 'light', extra: true });
+    client.close();
+  });
+
+  it('dispatches tool-input and tool-result notifications to callbacks', async () => {
+    const { dispatch } = installIframeHost(initializeResponder());
+    const ontoolinput = vi.fn();
+    const ontoolresult = vi.fn();
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    client.ontoolinput = ontoolinput;
+    client.ontoolresult = ontoolresult;
+    await client.connect(1000);
+
+    dispatch({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-input',
+      params: { arguments: { job_id: 'job_1' } },
+    });
+    dispatch({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: { structuredContent: { ok: true } },
+    });
+
+    expect(ontoolinput).toHaveBeenCalledWith({ arguments: { job_id: 'job_1' } });
+    expect(ontoolresult).toHaveBeenCalledWith({ structuredContent: { ok: true } });
+    client.close();
+  });
+
+  it('callServerTool sends tools/call and resolves with result', async () => {
+    const { parent } = installIframeHost((msg, dispatch) => {
+      if (msg.method === 'ui/initialize') {
+        dispatch({ jsonrpc: '2.0', id: msg.id, result: { hostContext: {} } });
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        dispatch({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true } },
+        });
+      }
+    });
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    await client.connect(1000);
+
+    const result = await client.callServerTool(
+      { name: 'turnout_ui_save_settings', arguments: { default_backend: 'codex' } },
+      1000,
+    );
+
+    expect(result).toEqual({
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { saved: true },
+    });
+    const callMsg = parent.postMessage.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .find((msg) => msg.method === 'tools/call');
+    expect(callMsg).toMatchObject({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      params: { name: 'turnout_ui_save_settings', arguments: { default_backend: 'codex' } },
+    });
+    client.close();
+  });
+
+  it('callServerTool rejects with JSON-RPC error message and code', async () => {
+    installIframeHost((msg, dispatch) => {
+      if (msg.method === 'ui/initialize') {
+        dispatch({ jsonrpc: '2.0', id: msg.id, result: { hostContext: {} } });
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        dispatch({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32602, message: 'Invalid params' },
+        });
+      }
+    });
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    await client.connect(1000);
+
+    await expect(client.callServerTool({ name: 'bad_tool' }, 1000)).rejects.toMatchObject({
+      message: 'Invalid params (code -32602)',
+      code: -32602,
+    });
+    client.close();
+  });
+
+  it('replies to ui/resource-teardown after awaiting onteardown and answers ping', async () => {
+    const { parent, dispatch } = installIframeHost(initializeResponder());
+    let releaseTeardown: (() => void) | undefined;
+    const onteardown = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseTeardown = resolve;
+        }),
+    );
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    client.onteardown = onteardown;
+    await client.connect(1000);
+    expect(parent.postMessage).toHaveBeenCalledTimes(2);
+
+    dispatch({ jsonrpc: '2.0', id: 'td-1', method: 'ui/resource-teardown', params: {} });
+    expect(onteardown).toHaveBeenCalledTimes(1);
+    expect(parent.postMessage).toHaveBeenCalledTimes(2);
+
+    releaseTeardown?.();
+    await vi.waitFor(() => {
+      expect(parent.postMessage.mock.calls.at(-1)?.[0]).toEqual({
+        jsonrpc: '2.0',
+        id: 'td-1',
+        result: {},
+      });
+    });
+
+    dispatch({ jsonrpc: '2.0', id: 77, method: 'ping' });
+    await vi.waitFor(() => {
+      expect(parent.postMessage.mock.calls.at(-1)?.[0]).toEqual({
+        jsonrpc: '2.0',
+        id: 77,
+        result: {},
+      });
+    });
+    client.close();
+  });
+
+  it('close cleans up listener, rejects pending requests, and ignores later notifications', async () => {
+    const { parent, dispatch, listeners } = installIframeHost(initializeResponder());
+    const ontoolinput = vi.fn();
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    client.ontoolinput = ontoolinput;
+    await client.connect(1000);
+
+    const pending = client.callServerTool({ name: 'turnout_ui_state' }, 5000);
+    expect(parent.postMessage).toHaveBeenCalledTimes(3);
+    client.close();
+    await expect(pending).rejects.toThrow(/closed/i);
+    expect(listeners.get('message')?.size ?? 0).toBe(0);
+
+    dispatch({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-input',
+      params: { arguments: { job_id: 'job_1' } },
+    });
+    expect(ontoolinput).not.toHaveBeenCalled();
+    await expect(client.callServerTool({ name: 'turnout_ui_state' }, 100)).rejects.toThrow(
+      /closed/i,
+    );
+  });
+
+  it('attaches ResizeObserver after connect, sends size-changed, and disconnects on close', async () => {
+    let roCallback:
+      | ((entries: Array<{ contentRect: { width: number; height: number } }>) => void)
+      | undefined;
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    class FakeResizeObserver {
+      constructor(cb: (entries: Array<{ contentRect: { width: number; height: number } }>) => void) {
+        roCallback = cb;
+      }
+      observe = observe;
+      disconnect = disconnect;
+      unobserve = vi.fn();
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('document', { documentElement: {} });
+    const { parent } = installIframeHost(initializeResponder());
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    await client.connect(1000);
+
+    expect(observe).toHaveBeenCalledTimes(1);
+    roCallback?.([{ contentRect: { width: 800.4, height: 600.6 } }]);
+    expect(parent.postMessage.mock.calls.at(-1)?.[0]).toEqual({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/size-changed',
+      params: { width: 800, height: 601 },
+    });
+
+    client.close();
+    expect(disconnect).toHaveBeenCalledTimes(1);
   });
 });
