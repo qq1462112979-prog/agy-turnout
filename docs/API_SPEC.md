@@ -1,7 +1,7 @@
 # agy-turnout 契约规范（MCP / App UI / CLI / Config / Snapshot）
 
 > 本文件是跨模块联调与协议实现的唯一事实来源（SSOT）。任何工具名、参数、返回结构、字段名或错误码变更必须同步更新本文件。
-> **状态**：v1.5.0 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / Swarm 并行编排 / 监控视图 Watchtower / App UI / CLI / 双后端契约均已完成实测验证，并加固跨进程文件锁与错误码契约）；v1.6 审查闭环 P0-1/P0-2、阶段 A 可信验收底座与**阶段 B 业务目标验收核心闭环**（`criteria` / `target_job_id` / 零 Token `impact_map` / Business-First `acceptance_report` 与紧凑回传）已增补，跨宿主 `turnoutctl run` 与仅回环本地 Web 桥接 `server/web_bridge.py` 已落地。
+> **状态**：v1.6.0 生效基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / Swarm 并行编排 / 监控视图 Watchtower / App UI / CLI / 双后端契约 / 跨进程文件锁 / 审查闭环 P0-1·P0-2 + 阶段 A/B 业务目标验收 + V2 任务类型分发·看门狗硬门禁·`acceptance_policy` 先审后合 + 跨宿主 `turnoutctl run` 与本地回环 `server/web_bridge.py` 均已落地验证；实时业务流程图谱见 [WORKFLOW.md](WORKFLOW.md)）。
 
 ---
 
@@ -12,7 +12,7 @@
 - **UI 资源规范**：
   - URI：`ui://agy-turnout/panel.html`
   - MIME 类型：**必须严格为** `text/html;profile=mcp-app`
-  - 大小上限：10 MiB（本项目目标 `< 1.2 MiB`，实测约 1033.5 KB，单文件自包含 React + MCP Apps SDK 与 Geist 双字体 Latin 子集，遵循默认 CSP）
+  - 大小上限：10 MiB（本项目目标 `< 1.2 MiB`，实测约 1037.5 KB，单文件自包含 React + MCP Apps SDK 与 Geist 双字体 Latin 子集，遵循默认 CSP）
   - 宿主硬约束：同一 App 最多 **24 个在途 `tools/call`**；关闭/重载 iframe 时宿主**不发送 `ui/resource-teardown`**，而是直接中止在途请求；`CallToolResult` 存入 trajectory 上限为 **1 MiB**。
 - **回包分层规则（重要）**：
   - `content`：面向主控 LLM 的精简文本摘要（严控 Token，不含冗长元数据或完整日志）。
@@ -27,7 +27,7 @@
 {
   "name": "agy-turnout",
   "displayName": "agy-turnout",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback.",
   "logo": "assets/logo.svg"
 }

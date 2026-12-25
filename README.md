@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.5.0 已发布 —— 完成 Swarm 4 档并行编排（`off`/`light`/`standard`/`turbo`、背压队列、严格文件锁守卫、批量零 Token 控制）、Live Operations & Swarm Watchtower 监控视图（`任务 | 监控`、45s 静默停滞告警、吸底日志）、`session_id="auto"` 确定性暖会话复用与每后端 `warm_session_ttl_min`（默认 20 分钟）、Diff-First `review` 协议、`RO->RW`/`RW->RW` Worktree 复用、MCP 重启 Worker 接管，以及 Hook `/compact` 注入去重与 `[Turnout State]` 载荷瘦身（-56.5%）；另已落地 `turnoutctl run`、仅回环本地 Web 面板桥接 `server/web_bridge.py` 与 v1.6 审查闭环 P0-1/P0-2（`files` 白名单守卫 + 客观变更指纹）；327 个单元测试（23 组）与 1007.8 KB 单文件离线面板构建全通过。
+> **当前状态**：v1.6.0 已就绪 —— 完成审查与业务目标验收闭环（`files` 白名单守卫 `OUT_OF_SCOPE_EDIT`、低 Token 客观变更指纹、零依赖静态体检 `STATIC_CHECK_FAILED`、跨文件 `impact_map` 与来源严格隔离的 `criteria`/`target_job_id` 业务核验）、V2 按任务类型与耦合度分流重构（废除辅助/省流档核心源码改码行数手铐、新增 `≥3` 核心文件外包确认闸门与 `run_command` 看门狗硬门禁、4 档 `acceptance_policy` 智能先审后合 `ACCEPTANCE_REVIEW_REQUIRED`）、Swarm 4 档并行编排、Live Operations 监控视图、暖会话自动复用、`turnoutctl run` 与仅回环本地 Web 桥接 `server/web_bridge.py`；394 个单元测试与 1037.5 KB 单文件离线面板构建全通过；实时核心工作流图谱见 [docs/WORKFLOW.md](docs/WORKFLOW.md)。
 
 ### 面板预览
 
@@ -110,8 +110,8 @@ agy-turnout/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   ├── web_bridge.py          # 仅回环监听的本地 Web 面板 HTTP 桥接（零第三方依赖）
 │   └── ...                    # config / secret_vault / hook_runner / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 23 组 unittest 自动化测试（327 用例）
-├── docs/                      # PRD.md / API_SPEC.md / PROGRESS.md / archive/
+├── tests/                     # 自动化测试矩阵（394 用例）
+├── docs/                      # PRD.md / API_SPEC.md / WORKFLOW.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md
 └── AGENTS.md

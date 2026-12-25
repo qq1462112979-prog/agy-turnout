@@ -4,13 +4,12 @@
 > 新对话启动时先读本文件，快速恢复当前状态与已确认铁律，严禁擅自回退第 3 节方案。
 
 ## 1. 当前状态
-- **当前阶段**：`v1.5.0` 基线 + `v1.6` 阶段 A/B 业务目标验收闭环 + **V2 分发与先审后合工作流重构**已全部落地 —— `ui/panel.html` **1037.5 KB**（`tsc --noEmit` 0 错误）。V2 核心交付：① 废除 `conservative`（辅助）/`balanced`（省流）对核心源码的改码行数手铐，终结“简单留主控、大改踢弱代理”的复杂度倒挂（仅 `max` 极限省额度保留 >30 行核心门禁，`balanced` 仅对 `tests/` 周边大改启用 >40 行门禁）；② `PreToolUse` 新增 `≥3` 核心源码文件外包 `ask` 确认闸门与 `run_command` 看门狗硬门禁（`turnoutctl await` 设闹钟 `deny`、`stop/discard` 弹窗 `ask`）；③ 新增与 `apply_policy` 正交的 4 档 `acceptance_policy`（`auto` 默认 / `fast` / `standard` / `strict`）及纯脚本风险评估 `evaluate_acceptance_risk`，命中高风险或 `strict` 时以 `ACCEPTANCE_REVIEW_REQUIRED` 暂停 `auto_apply` 回传主控/人工审阅后手动 `apply`（方案 1A）；④ 面板 `02 / 执行策略` 升级 4 档任务分发 + 4 档验收策略控件与高风险待审阅卡；⑤ `tests/test_workflow_v2.py` 全覆盖。
+- **当前阶段**：`v1.6.0` 正式封版发布 —— 审查闭环 P0-1/P0-2 + 阶段 A/B 业务目标验收 + **V2 分发与先审后合工作流重构（ADR-15）** + 实时业务逻辑架构图谱 `docs/WORKFLOW.md` 已全部落地，版本号对齐 `1.6.0`，全仓 **394/394 单测通过**，`ui/panel.html` **1037.5 KB**（`tsc --noEmit` 0 错误）。
 - **下一步动作**：
-  1. 本机部署拷贝同步至 `%USERPROFILE%\.gemini\config\plugins\agy-turnout` 并重启/刷新 MCP 验证实时生效；
-  2. 视实战需求决定是否继续投入阶段 C 剩余项（蜂群两级验收/真实命令验证）或封版进入低维护期；
-  3. 用户最终验收并提交 `v1.6` 发行。
+  1. 视实战需求决定是否继续投入阶段 C 剩余项（蜂群两级验收 / 真实行为验证命令证据 / UI 一键打回返工）或封版进入低维护期；
+  2. 如有长期维护诉求，按 ADR-13 分阶段推进 `SettingsDrawer.tsx` 与 `server/jobs.py` 模块化拆分。
 - **当前阻塞项**：本机无 `agy` CLI（仅 Desktop 应用）。
-- **待用户决策**：① 确认是否将当前 V2 改动拷贝部署到本机插件目录并提交 Git；② 确认后续进入稳定收口维护还是继续做工程模块化拆分（ADR-13）。
+- **待用户决策**：确认 `v1.6.0` 后进入稳定收口维护、优先做阶段 C 剩余项，还是推进 ADR-13 工程模块化拆分。
 
 ## 2. 模块与 PoC 进度清单
 - [x] 项目初始化（`git init` + `.gitignore`）与 L3 规范文档建档（基线提交 `8f21251`）
@@ -99,6 +98,7 @@
 | 主控严禁充当运行期看门狗 | 主控给 `turnoutctl await` 设短提醒闹钟并在运行中途凭直觉 `stop`/`discard`，会误杀正在自测/收尾的正常子代理并丢失临时改动 | 规则/Skill 软约束 + `hooks.json`/`hook_runner.py` `PreToolUse(run_command)` 纯脚本硬门禁双保险：`turnoutctl await` 携带 `NotificationTimeoutSeconds` 直接 `deny`，主控调用 `turnoutctl`/`server.ctl`/`ctl.py` 的 `stop`/`discard` 强制弹窗 `ask`（面板按钮不受影响），运行期超时裁决唯一归属服务端双时钟看门狗 |
 
 ## 4. 近期里程碑（滚动保留最近 5-8 条）
+- `2026-12-25`：发布 `v1.6.0` 并新增实时业务逻辑架构文档 `docs/WORKFLOW.md`（纳入 `AGENTS.md` 白名单，含四层控制面、V2 分发与 Hook 门禁、任务/Worktree/Swarm 运行时、验收风险分级与快照状态机 5 张 Mermaid 图谱及代码锚点速查表）；版本号全量对齐 `1.6.0`（`plugin.json` / `server/__init__.py` / `README.md` / `docs/API_SPEC.md`），推送 `main`、`v1.6.0` Tag 与 GitHub Release。
 - `2026-12-25`：落地 V2 任务分发与先审后合工作流重构（ADR-15）——废除 `conservative`/`balanced` 对核心源码的改码行数手铐、`PreToolUse` 新增 `≥3` 核心源码文件外包 `ask` 确认闸门与 `run_command` 看门狗硬门禁（`await` 禁闹钟 `deny` + `stop/discard` 弹窗 `ask`）；新增 4 档 `acceptance_policy`（`auto`/`fast`/`standard`/`strict`）与零 LLM 风险分类器 `evaluate_acceptance_risk`，命中高风险时以 `ACCEPTANCE_REVIEW_REQUIRED` 暂停 `auto_apply` 回传主控/人工审阅后无 `--force` 手动合入（方案 1A）；前端 `ui/panel.html`（1037.5 KB，`tsc --noEmit` 0 错误）同步上线 4 档分发文案与 4 档「验收策略」控件及待审阅提示卡；`tests/test_workflow_v2.py` 全量覆盖。
 - `2026-12-25`：落地 v1.6 阶段 B 业务目标验收核心闭环，并将分发滑块优化方向（ADR-15）规划入档（暂不实施）——`server/acceptance.py` 新增 `normalize_criteria`、零依赖跨文件影响地图 `build_impact_map`/`format_impact_compact` 与按 `source` 严格隔离的 `parse_acceptance_report`/`format_acceptance_compact`（独立审查拒认 `[SELF_*]`、自检永不升格 `pass`、漏审条款 fail-closed `unverified`）；`jobs.py`/`turnout_mcp.py`/`ctl.py`/`swarm.py` 接入 `criteria`/`target_job_id`（Business-First + Diff-First 独立核验、自动注入原目标/清单/影响地图、锁保护双向回挂与二次复审清旧标、MCP Schema 严守 `<=430` tokens、Swarm 聚合 `acceptance_failed_count`/`acceptance_needs_verify_count` 与紧凑文本行）；前端 `ui-src/` 新增业务验收徽标、摘要逐条业务验收清单与证据卡、受影响外部文件列表及数组守卫；经独立审查修复 2 项 Blocker + 3 项 Minor 后，`tests/test_acceptance_stage_b.py` 新增 32 项，全仓 25 组 **380/380 单测通过**、`ui/panel.html` **1033.5 KB**（`tsc --noEmit` 0 错误）。
 - `2026-12-25`：落地 v1.6 阶段 A 可信验收底座——`server/acceptance.py` 零依赖静态体检、`STATIC_CHECK_FAILED` 门禁、`task_type="review"` 强制 `mode="ro"`、`ro` 写泄漏加固、Swarm 摘要聚合与前端验收徽标/统一强制确认弹窗/Diff 越界排序高亮；`tests/test_acceptance_stage_a.py` 17 项新增，348/348 单测通过、`ui/panel.html` 1027.1 KB。

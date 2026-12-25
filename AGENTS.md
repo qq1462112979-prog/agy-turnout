@@ -4,7 +4,7 @@
 
 ## 1. 会话启动必读（仅主控适用）
 > **子代理豁免**：Turnout 派发的定向外部子任务以工单为准，免读 `docs/PROGRESS.md` 或代改白名单文档。
-- 新对话开工前读 `docs/PROGRESS.md`；功能/边界调整读 `docs/PRD.md`；跨模块接口/MCP/UI/CLI/快照变更读 `docs/API_SPEC.md`。
+- 新对话开工前读 `docs/PROGRESS.md`；功能/边界调整读 `docs/PRD.md`；跨模块接口/MCP/UI/CLI/快照变更读 `docs/API_SPEC.md`；分发/执行/验收核心链路调优读 `docs/WORKFLOW.md`。
 
 ## 2. 技术栈与依赖锁定
 - **宿主与协议**：Antigravity（Desktop/CLI，插件 v1，MCP Apps / SEP-1865）。
@@ -31,5 +31,5 @@
 3. 破坏性修改已有 MCP 工具契约、新增 LLM 可见工具（突破 3 个上限）或删除核心模块。
 
 ## 6. 文档白名单与改动同步（强制）
-- **白名单**：仅维护 `README.md`、`AGENTS.md`、`docs/PRD.md`、`docs/PROGRESS.md`（≤150 行）、`docs/API_SPEC.md`，严禁新建杂散总结/说明/日志文档。
-- **同步触发**（命中当轮必须同步并在回复末尾一句话汇报）：功能/架构调整 → `docs/PRD.md`；接口/CLI/Schema/快照/错误码变更 → `docs/API_SPEC.md`；阶段里程碑/PoC/避坑 → `docs/PROGRESS.md`；安装/操作变更 → `README.md`；全局边界/铁律 → `AGENTS.md`。
+- **白名单**：仅维护 `README.md`、`AGENTS.md`、`docs/PRD.md`、`docs/PROGRESS.md`（≤150 行）、`docs/API_SPEC.md`、`docs/WORKFLOW.md`，严禁新建杂散总结/说明/日志文档。
+- **同步触发**（命中当轮必须同步并在回复末尾一句话汇报）：功能/架构调整 → `docs/PRD.md`；接口/CLI/Schema/快照/错误码变更 → `docs/API_SPEC.md`；分发/执行/验收实时工作流变更 → `docs/WORKFLOW.md`；阶段里程碑/PoC/避坑 → `docs/PROGRESS.md`；安装/操作变更 → `README.md`；全局边界/铁律 → `AGENTS.md`。
