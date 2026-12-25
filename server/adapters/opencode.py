@@ -285,6 +285,8 @@ class OpenCodeAdapter(BackendAdapter):
             raise TurnoutError("NO_BACKEND_AVAILABLE", f"后端 {name} 不可用：未找到可执行文件。")
         exe_prefix = normalize_exe_prefix(exe)
         try:
+            from server.config import hidden_window_creationflags
+
             proc = subprocess.run(
                 [*exe_prefix, "models"],
                 capture_output=True,
@@ -295,6 +297,7 @@ class OpenCodeAdapter(BackendAdapter):
                 shell=False,
                 timeout=15,
                 check=False,
+                creationflags=hidden_window_creationflags(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise TurnoutError("ADAPTER_ERROR", f"获取模型列表失败：{exc}") from exc

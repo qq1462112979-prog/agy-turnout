@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v1.6.0 已就绪 —— 完成审查与业务目标验收闭环（`files` 白名单守卫 `OUT_OF_SCOPE_EDIT`、低 Token 客观变更指纹、零依赖静态体检 `STATIC_CHECK_FAILED`、跨文件 `impact_map` 与来源严格隔离的 `criteria`/`target_job_id` 业务核验）、V2 按任务类型与耦合度分流重构（废除辅助/省流档核心源码改码行数手铐、新增 `≥3` 核心文件外包确认闸门与 `run_command` 看门狗硬门禁、4 档 `acceptance_policy` 智能先审后合 `ACCEPTANCE_REVIEW_REQUIRED`）、Swarm 4 档并行编排、Live Operations 监控视图、暖会话自动复用、`turnoutctl run` 与仅回环本地 Web 桥接 `server/web_bridge.py`；394 个单元测试与 1037.5 KB 单文件离线面板构建全通过；实时核心工作流图谱见 [docs/WORKFLOW.md](docs/WORKFLOW.md)。
+> **当前状态**：v2 Orchestrator-Worker 精简基线与 P0 稳定性硬化就绪 —— 完成两轮大减法与 `server/jobs.py` 五模块拆解，彻底移除 `PreToolUse` 主控原生读写门禁、启发式风险打分与 `swarm.py` 重编排；收敛为二态触发（`auto`/`manual`）与二态合入（`review`/`auto`），打通 Worktree 内可执行 `verify` 独立验证闭环（含 `node_modules` 零拷贝链接、`PYTHONDONTWRITEBYTECODE=1`、超时进程树回收与监控心跳）、MCP 磁盘过期进程检测与面板提醒；全仓单元测试与约 **1000.6 KB** 单文件离线面板（`tsc --noEmit` 0 错误）全通过；实时核心工作流图谱见 [docs/WORKFLOW.md](docs/WORKFLOW.md)。
 
 ### 面板预览
 
@@ -14,7 +14,7 @@
 - **低 Token 任务委派**：仅向主控模型暴露 3 个精简 MCP 工具（`turnout_list`、`turnout_run`、`turnout_status`），大段输出与测试日志落盘，仅回传精简摘要。
 - **双模式零 Token 控制面**：通过 MCP App 交互面板（`ui://agy-turnout/panel.html`）或本地命令行 `turnoutctl` 执行停止、实时日志查看、Diff 预览、合入、撤回、丢弃与模式切换，全程不触发主控模型轮次。
 - **隔离执行与可选自动合入**：写任务默认在独立 Git Worktree 副本内执行；支持「审阅合入」与「自动合入」两种后门策略——合入主工作区前一律拍摄文件级 SHA-256 原子快照，随时可一键无损撤回，遇到人工改动冲突时自动回退为待审阅状态并告警。
-- **统一任务路由表、双时钟看门狗与作用域隔离**：支持 `opencode`（OpenCode Go）与 `dsh`（DeepSeek Harness，含 `danger-full-access` 预设适配 Windows Worktree）双后端；连接层与任务路由表彻底解耦，目标不可用自动降级并告警；内置静音超时（90s）+ 总时长上限（300s）双时钟看门狗与部分改动审阅抢救；任务按 `conversation_id` / `repo_root` 隔离，面板支持「当前对话 / 当前项目 / 全部」一键切换与联动 Token 统计；内置可关闭的 80-token 无头工人前置声明防仓库规则误伤；MCP 服务端以线程池并发派发 `turnout_run`、`turnout_ui_models` 及 `wait_sec>0` 的 `turnout_status`（其余工具线性执行），配置/任务/快照写入由跨进程文件锁保护。
+- **统一任务路由表、双时钟看门狗与作用域隔离**：支持 `opencode`（OpenCode Go）与 `dsh`（DeepSeek Harness，含 `danger-full-access` 预设适配 Windows Worktree）双后端；连接层与任务路由表彻底解耦，目标不可用自动降级并告警；内置静音超时（默认 300s）+ 可选总时长上限（默认 0 不限）双时钟看门狗与部分改动审阅抢救；任务按 `conversation_id` / `repo_root` 隔离，面板支持「当前对话 / 当前项目 / 全部」一键切换与联动 Token 统计；内置可关闭的 80-token 无头工人前置声明防仓库规则误伤；MCP 服务端以线程池并发派发 `turnout_run`、`turnout_ui_models` 及 `wait_sec>0` 的 `turnout_status`（其余工具线性执行），配置/任务/快照写入由跨进程文件锁保护。
 
 ## 2. 运行环境与前置配置
 - **目标平台**：Google Antigravity（Desktop App 与 CLI；插件规范 v1，兼容 MCP Apps / SEP-1865）
@@ -59,18 +59,18 @@ agy plugin list --json
 
 ### 零 Token 本地控制 CLI
 ```bash
-turnoutctl run [--cwd <dir>] (--prompt <text> | --prompt-file <path|->) [--backend <name|auto>] [--tier cheap|strong] [--mode ro|rw] [--use-worktree | --no-use-worktree] [--session-id <id>] [--wait <0..300>] [--conv <id>] [--task-type <type>] [--files <path[,path]>...] [--context <text>] [--verify <cmd>] [--swarm-id <id>] [--json] # 直调 start_job() 启动后台子代理任务（--prompt-file - 从 stdin 读 UTF-8 并剔除 BOM；--files 可重复或逗号分隔，显式为空返回 INVALID_ARGUMENT；--cwd 规范为绝对路径，省略取当前目录；--wait 默认 0 异步返回）
+turnoutctl run [--cwd <dir>] (--prompt <text> | --prompt-file <path|->) [--backend <name|auto>] [--tier cheap|strong] [--mode ro|rw] [--use-worktree | --no-use-worktree] [--session-id <id>] [--wait <0..300>] [--conv <id>] [--task-type <type>] [--files <path[,path]>...] [--context <text>] [--verify <cmd>] [--json] # 直调 start_job() 启动后台子代理任务（--prompt-file - 从 stdin 读 UTF-8 并剔除 BOM；--files 可重复或逗号分隔，显式为空返回 INVALID_ARGUMENT；--cwd 规范为绝对路径，省略取当前目录；--wait 默认 0 异步返回）
 turnoutctl list [-c <conv_id>] [--limit <n>] [--json] # 列出最近任务与状态（可按对话 ID 过滤）
 turnoutctl status <job_id>               # 查看单任务状态 JSON
 turnoutctl await <job_id...> [--any] [--timeout <sec>] [--tail <n>] [--json] # 零 Token 阻塞等待并汇总结果（退出码 0/1/124）
 turnoutctl watch <job_id>                # 实时跟踪日志（Ctrl+C 不杀任务；退出码 0/1）
 turnoutctl diff <job_id> [--json]        # 查看 Worktree 改动差异
 turnoutctl stop <job_id>                 # 停止运行中的任务进程组
-turnoutctl apply <job_id> [--force]      # files 白名单校验 + 冲突检查 + 拍快照 + 合入主工作区（越界返回 OUT_OF_SCOPE_EDIT 并中止；--force 放行越界并记录 out_of_scope_override）
+turnoutctl apply <job_id> [--force]      # files 白名单校验 + 冲突检查 + 拍快照 + 合入主工作区（越界或 verify 未通过时阻断自动合入并保留 Worktree）
 turnoutctl undo <job_id> [--force]       # 校验 SHA-256 后无损撤回
 turnoutctl discard <job_id>              # 丢弃临时 Worktree 副本
-turnoutctl mode <auto|manual>            # 切换派活模式
-turnoutctl apply-policy <review|auto_apply> # 切换写任务合入策略（审阅/自动合入）
+turnoutctl mode <auto|manual>            # 切换触发模式（自主派发 / 仅手动）
+turnoutctl apply-policy <review|auto>    # 切换写任务合入策略（先审后合 / 验证后自动合入，兼容 auto_apply）
 turnoutctl view <minimal|monitor>        # 切换显示模式
 turnoutctl models [backend]              # 列出指定后端可用模型
 turnoutctl config show                   # 查看当前配置与密钥就绪状态（不显示明文）
@@ -91,7 +91,7 @@ turnoutctl doctor                        # 环境自检
 python server/web_bridge.py --host 127.0.0.1 --port 8765
 # 浏览器打开 http://127.0.0.1:8765/ ；--host ::1 支持 IPv6 回环，--data-dir 可覆盖数据目录
 ```
-- **令牌**：`--no-auth` 关闭校验（仅本机可信调试）；否则优先 `--token`，其次环境变量 `TURNOUT_WEB_TOKEN`，都未提供时自动生成并写入 `${PLUGIN_DATA}/web_token`（stdout 仅打印掩码前缀与路径）。`/api/health` 与面板 HTML 免令牌，其余 `/api/*` 均需 `X-Turnout-Token`。
+- **令牌**：`--no-auth` 关闭校验（仅本机可信调试）；否则优先 `--token`，其次环境变量 `TURNOUT_WEB_TOKEN`，都未提供时自动生成并写入 `${PLUGIN_DATA}/web_token`（stdout 仅打印掩码前缀与路径）。`/api/health` 与面板 HTML 免令牌，其余 `/api/*`（含 `GET /api/models`）均需 `X-Turnout-Token`；独立浏览器打开时前端会自动探测回环 `/api/health`，支持 `?token=`/`#token=` 自动存入 `sessionStorage` 并清理地址栏，或在 401 时弹窗提示输入令牌。
 - **回环守卫**：仅允许绑定回环地址；Host 必须匹配回环地址与绑定端口，带 Origin 的请求必须精确命中同源回环 Origin（CORS 仅对精确匹配 Origin 返回），否则 403 `FORBIDDEN_HOST`/`FORBIDDEN_ORIGIN`。完整接口契约见 `docs/API_SPEC.md` 5.1 节。
 
 ## 4. 目录结构
@@ -105,12 +105,12 @@ agy-turnout/
 │   ├── turnoutctl             # POSIX 入口
 │   └── turnoutctl.cmd         # Windows 包装脚本
 ├── ui/panel.html              # 单文件离线 SEP-1865 MCP App 监控与控制面板
-├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码
+├── ui-src/                    # 开发期 React + Optical Lens SSOT 面板源码（含 Vitest 单元测试）
 ├── server/
 │   ├── adapters/              # 可插拔 Agent 适配器包（base / opencode / dsh / 注册表）
 │   ├── web_bridge.py          # 仅回环监听的本地 Web 面板 HTTP 桥接（零第三方依赖）
 │   └── ...                    # config / secret_vault / hook_runner / worktree / snapshot / jobs / ctl / turnout_mcp
-├── tests/                     # 自动化测试矩阵（394 用例）
+├── tests/                     # 自动化测试矩阵（343 用例）
 ├── docs/                      # PRD.md / API_SPEC.md / WORKFLOW.md / PROGRESS.md / archive/
 ├── LICENSE                    # MIT 开源协议
 ├── README.md

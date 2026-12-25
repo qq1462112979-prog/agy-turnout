@@ -11,7 +11,7 @@ from server import adapters, config, hook_runner, secret_vault
 
 
 class TestOverrideSecretScope(unittest.TestCase):
-    def test_native_gate_propagates_cfg_for_dynamic_override_keywords(self) -> None:
+    def test_manual_override_keywords_propagate_dynamic_backend_names(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp) / "data"
             ws = Path(tmp) / "ws"
@@ -19,8 +19,7 @@ class TestOverrideSecretScope(unittest.TestCase):
             ddir.mkdir(parents=True)
 
             cfg = copy.deepcopy(config.DEFAULT_CONFIG)
-            cfg["dispatch_mode"] = "auto"
-            cfg["delegation_level"] = "max"
+            cfg["dispatch_mode"] = "manual"
             backend = copy.deepcopy(cfg["backends"]["opencode"])
             backend["enabled"] = True
             backend["command"] = "customrelay"
@@ -29,40 +28,37 @@ class TestOverrideSecretScope(unittest.TestCase):
 
             base_payload = {
                 "toolCall": {
-                    "name": "invoke_subagent",
-                    "args": {"TypeName": "research"},
+                    "name": "turnout_run",
+                    "args": {"cwd": str(ws), "prompt": "do work"},
                 },
                 "conversationId": "conv-custom-override",
                 "workspacePaths": [str(ws)],
                 "cwd": str(ws),
             }
-            with mock.patch.object(
-                hook_runner,
-                "resolve_executable",
-                return_value=("C:/fake/relay.exe", None),
-            ):
-                denied = hook_runner._evaluate_native_gate(
-                    dict(base_payload, lastUserInput="please handle this"),
-                    ddir,
-                )
-                self.assertEqual(denied["decision"], "deny")
 
-                allowed = hook_runner._evaluate_native_gate(
-                    dict(base_payload, lastUserInput="don't use customrelay"),
-                    ddir,
-                )
-                self.assertEqual(allowed["decision"], "allow")
+            denied = hook_runner.handle_pre_tool_use(
+                dict(base_payload, lastUserInput="please handle this"),
+                ddir,
+            )
+            self.assertEqual(denied["decision"], "ask")
 
-            self.assertFalse(
-                hook_runner._instance_last_input_matches_override(
-                    "don't use customrelay", None
-                )
+            negated = hook_runner.handle_pre_tool_use(
+                dict(base_payload, lastUserInput="don't use customrelay"),
+                ddir,
             )
-            self.assertTrue(
-                hook_runner._instance_last_input_matches_override(
-                    "don't use customrelay", cfg
-                )
+            self.assertEqual(negated["decision"], "ask")
+
+            allowed = hook_runner.handle_pre_tool_use(
+                dict(base_payload, lastUserInput="please use customrelay for this"),
+                ddir,
             )
+            self.assertEqual(allowed["decision"], "allow")
+
+            allowed_generic = hook_runner.handle_pre_tool_use(
+                dict(base_payload, lastUserInput="请委派这个任务"),
+                ddir,
+            )
+            self.assertEqual(allowed_generic["decision"], "allow")
 
     def test_infer_backend_unknown_key_returns_wildcard(self) -> None:
         self.assertIn("opencode", adapters.registered_adapter_types())

@@ -4,7 +4,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,10 +14,8 @@ from server import config, hook_runner
 
 class TestHooks(unittest.TestCase):
     @contextmanager
-    def _ready_gate(self, ddir: Path, level: str = "max", dispatch: str = "auto"):
-        config.set_modes(
-            dispatch_mode=dispatch, delegation_level=level, data_dir=ddir
-        )
+    def _ready_gate(self, ddir: Path, dispatch: str = "auto"):
+        config.set_modes(dispatch_mode=dispatch, data_dir=ddir)
         config.save_backend_settings(
             backend="opencode", enabled=True, data_dir=ddir
         )
@@ -50,14 +47,6 @@ class TestHooks(unittest.TestCase):
             payload["artifactDirectoryPath"] = str(artifact)
         return payload
 
-    @staticmethod
-    def _write_lines(path: Path, count: int) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            "\n".join(f"line {i}" for i in range(count)) + "\n",
-            encoding="utf-8",
-        )
-
     def test_pre_invocation_injects_once_and_reinjects_on_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)
@@ -68,7 +57,12 @@ class TestHooks(unittest.TestCase):
             steps = first["injectSteps"]
             self.assertEqual(len(steps), 1)
             msg = steps[0]["systemMessage"]["systemMessage"]
-            self.assertIn("[Turnout State] dispatch=auto", msg)
+            self.assertIn(
+                "[Turnout State] dispatch=auto apply=review ready=none "
+                "routing=cheap=auto,strong=auto,ro=follow_cheap.",
+                msg,
+            )
+            self.assertIn("Orchestrator-Worker:", msg)
 
             second = hook_runner.handle_pre_invocation(payload, ddir)
             self.assertEqual(second, {})
@@ -76,13 +70,46 @@ class TestHooks(unittest.TestCase):
             config.set_modes(dispatch_mode="manual", data_dir=ddir)
             changed = hook_runner.handle_pre_invocation(payload, ddir)
             self.assertIn("injectSteps", changed)
+            msg_manual = changed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("[Turnout State] dispatch=manual apply=review", msg_manual)
+            self.assertIn("Do NOT auto-delegate to Turnout", msg_manual)
             self.assertEqual(hook_runner.handle_pre_invocation(payload, ddir), {})
 
-            config.set_modes(dispatch_mode="auto", delegation_level="aggressive", data_dir=ddir)
-            level_changed = hook_runner.handle_pre_invocation(payload, ddir)
-            self.assertIn("injectSteps", level_changed)
-            msg2 = level_changed["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("delegation=aggressive", msg2)
+            config.set_modes(
+                dispatch_mode="auto", apply_policy="auto_apply", data_dir=ddir
+            )
+            apply_changed = hook_runner.handle_pre_invocation(payload, ddir)
+            self.assertIn("injectSteps", apply_changed)
+            msg_apply = apply_changed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("dispatch=auto apply=auto", msg_apply)
+            self.assertEqual(hook_runner.handle_pre_invocation(payload, ddir), {})
+
+            config.save_backend_settings(
+                routing={"cheap": "opencode"}, data_dir=ddir
+            )
+            route_changed = hook_runner.handle_pre_invocation(payload, ddir)
+            self.assertIn("injectSteps", route_changed)
+            msg_route = route_changed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("routing=cheap=opencode", msg_route)
+            self.assertEqual(hook_runner.handle_pre_invocation(payload, ddir), {})
+
+            config.save_backend_settings(
+                backend="opencode", enabled=True, data_dir=ddir
+            )
+            with mock.patch.object(
+                hook_runner,
+                "resolve_executable",
+                return_value=("C:/fake/opencode.exe", None),
+            ):
+                ready_changed = hook_runner.handle_pre_invocation(payload, ddir)
+                self.assertIn("injectSteps", ready_changed)
+                msg_ready = ready_changed["injectSteps"][0]["systemMessage"][
+                    "systemMessage"
+                ]
+                self.assertIn("ready=opencode", msg_ready)
+                self.assertEqual(
+                    hook_runner.handle_pre_invocation(payload, ddir), {}
+                )
 
     def test_pre_invocation_manual_directive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -196,8 +223,6 @@ class TestHooks(unittest.TestCase):
             ddir = Path(tmp)
             config.set_modes(
                 dispatch_mode="auto",
-                delegation_level="max",
-                swarm_intensity="turbo",
                 data_dir=ddir,
             )
             cfg, _, _ = config.load_config(ddir)
@@ -205,9 +230,13 @@ class TestHooks(unittest.TestCase):
             self.assertLess(len(msg), 420)
             self.assertNotIn("WaitMsBeforeAsync=500", msg)
             self.assertNotIn("Prefer structured task_type/files", msg)
-            self.assertIn("[Turnout State] dispatch=auto", msg)
-            self.assertIn("delegation=max", msg)
-            self.assertIn("Swarm=turbo(max=6)", msg)
+            self.assertNotIn("delegation=", msg)
+            self.assertNotIn("Swarm=", msg)
+            self.assertIn("[Turnout State] dispatch=auto apply=review ready=none", msg)
+            self.assertIn(
+                "routing=cheap=auto,strong=auto,ro=follow_cheap", msg
+            )
+            self.assertIn("Orchestrator-Worker:", msg)
 
     def test_pre_invocation_periodic_and_reset_reinjection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,6 +366,45 @@ class TestHooks(unittest.TestCase):
             res = hook_runner.handle_pre_tool_use(payload, ddir)
             self.assertEqual(res, {"decision": "allow"})
 
+    def test_pre_tool_use_always_allows_native_tools_in_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp) / "data"
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            config.set_modes(dispatch_mode="auto", data_dir=ddir)
+            cases = (
+                ("read_file", {"Path": str(ws / "src" / "a.py"), "StartLine": 1, "EndLine": 500}),
+                ("view_file", {"Path": str(ws / "src" / "a.py"), "StartLine": 1, "EndLine": 500}),
+                ("edit_file", {"Path": str(ws / "src" / "a.py"), "Target": "old", "Replacement": "new\n" * 100}),
+                ("write_file", {"Path": str(ws / "src" / "w.py"), "Content": "x\n" * 100}),
+                ("replace_file_content", {"TargetFile": "a.py", "ReplacementContent": "new\n" * 100}),
+                ("write_to_file", {"TargetFile": "w.py", "Content": "x\n" * 100}),
+                ("invoke_subagent", {"TypeName": "research"}),
+            )
+            for idx, (name, args) in enumerate(cases):
+                res = hook_runner.handle_pre_tool_use(
+                    self._payload(ws, name, args, conv=f"c-native-{idx}"), ddir
+                )
+                self.assertEqual(res, {"decision": "allow"}, msg=name)
+
+            multi_core = {
+                "prompt": "refactor",
+                "files": ["a.py", "b.py", "c.py"],
+            }
+            no_conv = hook_runner.handle_pre_tool_use(
+                {
+                    "toolCall": {"name": "turnout_run", "args": multi_core},
+                    "lastUserInput": "do the task",
+                },
+                ddir,
+            )
+            self.assertEqual(no_conv, {"decision": "allow"})
+            with_conv = hook_runner.handle_pre_tool_use(
+                self._payload(ws, "turnout_run", multi_core, conv="c-multi"), ddir
+            )
+            self.assertEqual(with_conv["decision"], "allow")
+            self.assertEqual(with_conv["overwrite"], {"conversation_id": "c-multi"})
+
     def test_pre_tool_use_overwrite_direct_and_wrapped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)
@@ -452,6 +520,10 @@ class TestHooks(unittest.TestCase):
                 "not turnout now",
                 "without turnout",
                 "never use subagent",
+                "不要直接改",
+                "别直接改",
+                "这个函数不用改",
+                "拒绝外包",
             )
             for text in texts:
                 res = hook_runner.handle_pre_tool_use(
@@ -464,6 +536,25 @@ class TestHooks(unittest.TestCase):
                 )
                 self.assertEqual(res["decision"], "ask", msg=text)
                 self.assertEqual(res["overwrite"], {"conversation_id": "c-neg"})
+
+            negated = hook_runner.handle_pre_tool_use(
+                {
+                    "toolCall": tool_call,
+                    "conversationId": "c-neg-ok",
+                    "lastUserInput": "不要用 turnout，我自己改",
+                },
+                ddir,
+            )
+            self.assertEqual(negated["decision"], "ask")
+            override = hook_runner.handle_pre_tool_use(
+                {
+                    "toolCall": tool_call,
+                    "conversationId": "c-neg-ok",
+                    "lastUserInput": "请用子代理处理",
+                },
+                ddir,
+            )
+            self.assertEqual(override["decision"], "allow")
 
     def test_pre_tool_use_wrapped_arguments_string_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -539,6 +630,80 @@ class TestHooks(unittest.TestCase):
             "Turnout hook internal error; please confirm tool call.",
         )
 
+    def test_pre_tool_use_watchdog_stop_discard_and_await(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            for cmd in (
+                "turnoutctl stop job_1",
+                "turnoutctl discard job_1",
+                "python server/ctl.py stop job_1",
+                "turnoutctl.ps1 -d data stop job_1 && echo done",
+            ):
+                res = hook_runner.handle_pre_tool_use(
+                    {
+                        "toolCall": {
+                            "name": "run_command",
+                            "args": {"CommandLine": cmd},
+                        },
+                        "conversationId": "c-watch",
+                        "lastUserInput": "run",
+                    },
+                    ddir,
+                )
+                self.assertEqual(res["decision"], "ask", msg=cmd)
+                self.assertIn("turnoutctl stop/discard", res["reason"])
+
+            deny = hook_runner.handle_pre_tool_use(
+                {
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "turnoutctl await job_1",
+                            "NotificationTimeoutSeconds": 30,
+                        },
+                    },
+                    "conversationId": "c-watch",
+                    "lastUserInput": "run",
+                },
+                ddir,
+            )
+            self.assertEqual(deny["decision"], "deny")
+            self.assertIn("NotificationTimeoutSeconds", deny["reason"])
+
+            deny_wrapped = hook_runner.handle_pre_tool_use(
+                {
+                    "toolCall": {
+                        "name": "default_api:run_command",
+                        "args": {
+                            "CommandLine": "python server/ctl.py await job_1",
+                            "notification_timeout_seconds": 5,
+                        },
+                    },
+                    "conversationId": "c-watch",
+                    "lastUserInput": "run",
+                },
+                ddir,
+            )
+            self.assertEqual(deny_wrapped["decision"], "deny")
+
+            for cmd, extra in (
+                ("turnoutctl await job_1", {}),
+                ("turnoutctl await job_1", {"NotificationTimeoutSeconds": 0}),
+                ("turnoutctl status job_1", {}),
+                ("echo hello", {}),
+            ):
+                args = {"CommandLine": cmd}
+                args.update(extra)
+                res = hook_runner.handle_pre_tool_use(
+                    {
+                        "toolCall": {"name": "run_command", "args": args},
+                        "conversationId": "c-watch",
+                        "lastUserInput": "run",
+                    },
+                    ddir,
+                )
+                self.assertEqual(res, {"decision": "allow"}, msg=(cmd, extra))
+
     def test_script_runs_from_non_plugin_cwd(self) -> None:
         plugin_root = Path(__file__).resolve().parent.parent
         script = plugin_root / "server" / "hook_runner.py"
@@ -570,721 +735,6 @@ class TestHooks(unittest.TestCase):
             msg = result["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("[Turnout State]", msg)
 
-    def test_native_gate_research_subagent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            research = {"TypeName": "research"}
-            for level in ("conservative", "balanced", "max"):
-                with self._ready_gate(ddir, level=level):
-                    denied = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "invoke_subagent",
-                            research,
-                            conv=f"c-research-{level}",
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(denied["decision"], "deny", msg=level)
-                    self.assertIn("turnout_run(mode='ro'", denied["reason"])
-                    browser = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "invoke_subagent",
-                            {"TypeName": "browser"},
-                            conv=f"c-browser-{level}",
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(browser, {"decision": "allow"}, msg=level)
-            with self._ready_gate(ddir, level="max", dispatch="manual"):
-                manual = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "invoke_subagent",
-                        research,
-                        conv="c-research-manual",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(manual, {"decision": "allow"})
-
-    def test_native_gate_read_file_unique_budget_in_max(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            a_path = str(ws / "src" / "a.py")
-            b_path = str(ws / "src" / "b.py")
-            with self._ready_gate(ddir, level="max"):
-                first = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "read_file",
-                        {"Path": a_path, "StartLine": 1, "EndLine": 5},
-                        conv="c-read-budget",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(first, {"decision": "allow"})
-                for start in (6, 11):
-                    repeated = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {
-                                "Path": a_path,
-                                "StartLine": start,
-                                "EndLine": start + 4,
-                            },
-                            conv="c-read-budget",
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(repeated, {"decision": "allow"})
-                second = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "view_file",
-                        {"AbsolutePath": b_path, "StartLine": 1, "EndLine": 5},
-                        conv="c-read-budget",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(second["decision"], "deny")
-                self.assertIn("1/1", second["reason"])
-                self.assertIn("this user turn", second["reason"])
-                self.assertIn("turnout_run(mode='ro'", second["reason"])
-                self.assertIn("Get-Content", second["reason"])
-                self.assertIn("Select-String", second["reason"])
-
-    def test_native_gate_single_read_line_cap_in_max(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            big = ws / "src" / "big.py"
-            small = ws / "src" / "small.py"
-            self._write_lines(big, 151)
-            self._write_lines(small, 150)
-            with self._ready_gate(ddir, level="max"):
-                explicit = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "read_file",
-                        {"Path": str(big), "StartLine": 1, "EndLine": 151},
-                        conv="c-cap-explicit",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(explicit["decision"], "deny")
-                self.assertIn("150-line cap", explicit["reason"])
-                self.assertIn("Get-Content", explicit["reason"])
-                self.assertIn("Select-String", explicit["reason"])
-                self.assertIn("session_id", explicit["reason"])
-                omitted = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "read_file",
-                        {"Path": str(big)},
-                        conv="c-cap-omitted",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(omitted["decision"], "deny")
-                self.assertIn("150-line cap", omitted["reason"])
-                small_res = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "view_file",
-                        {"Path": str(small)},
-                        conv="c-cap-small",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(small_res, {"decision": "allow"})
-                boundary = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "read_file",
-                        {"Path": str(big), "StartLine": 1, "EndLine": 150},
-                        conv="c-cap-boundary",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(boundary, {"decision": "allow"})
-
-    def test_native_gate_turn_reset_on_pre_invocation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            state_path = ddir / ".turnout_hook_state.json"
-            a_path = str(ws / "src" / "a.py")
-            b_path = str(ws / "src" / "b.py")
-            big_edit = {"Path": a_path, "Target": "old", "Replacement": "new\n" * 15}
-            with self._ready_gate(ddir, level="max"):
-                conv = "c-reset-invocation"
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": a_path, "StartLine": 1, "EndLine": 5},
-                            conv=conv,
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(ws, "edit_file", big_edit, conv=conv), ddir
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": b_path, "StartLine": 1, "EndLine": 5},
-                            conv=conv,
-                        ),
-                        ddir,
-                    )["decision"],
-                    "deny",
-                )
-                hook_runner.handle_pre_invocation(
-                    {
-                        "conversationId": conv,
-                        "invocationNum": 0,
-                        "lastUserInput": "do the task",
-                    },
-                    ddir,
-                )
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-                self.assertEqual(state[conv]["turn_read_files"], [])
-                self.assertEqual(state[conv]["turn_edit_lines"], 0)
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": b_path, "StartLine": 1, "EndLine": 5},
-                            conv=conv,
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(ws, "edit_file", big_edit, conv=conv), ddir
-                    ),
-                    {"decision": "allow"},
-                )
-
-                conv2 = "c-reset-input"
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": a_path, "StartLine": 1, "EndLine": 5},
-                            conv=conv2,
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(ws, "edit_file", big_edit, conv=conv2), ddir
-                    ),
-                    {"decision": "allow"},
-                )
-                hook_runner.handle_pre_invocation(
-                    {
-                        "conversationId": conv2,
-                        "invocationNum": 1,
-                        "lastUserInput": "a different request",
-                    },
-                    ddir,
-                )
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-                self.assertEqual(state[conv2]["turn_read_files"], [])
-                self.assertEqual(state[conv2]["turn_edit_lines"], 0)
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": b_path, "StartLine": 1, "EndLine": 5},
-                            conv=conv2,
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(ws, "edit_file", big_edit, conv=conv2), ddir
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "edit_file",
-                            {
-                                "Path": a_path,
-                                "Target": "old",
-                                "Replacement": "new\n" * 16,
-                            },
-                            conv=conv2,
-                        ),
-                        ddir,
-                    )["decision"],
-                    "deny",
-                )
-
-    def test_native_gate_edit_line_budget_and_anti_salami(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            state_path = ddir / ".turnout_hook_state.json"
-            a_path = str(ws / "src" / "a.py")
-            r_path = str(ws / "src" / "r.py")
-            w_path = str(ws / "src" / "w.py")
-            with self._ready_gate(ddir, level="max"):
-                large = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "edit_file",
-                        {"Path": a_path, "Target": "old", "Replacement": "new\n" * 31},
-                        conv="c-edit-large",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(large["decision"], "deny")
-                self.assertIn("turnout_run(mode='rw'", large["reason"])
-
-                conv = "c-salami"
-                small = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "edit_file",
-                        {"Path": a_path, "Target": "old", "Replacement": "new\n" * 10},
-                        conv=conv,
-                    ),
-                    ddir,
-                )
-                self.assertEqual(small, {"decision": "allow"})
-                cumulative = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "edit_file",
-                        {"Path": a_path, "Target": "old", "Replacement": "new\n" * 21},
-                        conv=conv,
-                    ),
-                    ddir,
-                )
-                self.assertEqual(cumulative["decision"], "deny")
-                self.assertIn("31/30", cumulative["reason"])
-                self.assertIn("turnout_run(mode='rw'", cumulative["reason"])
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-                self.assertEqual(state[conv]["turn_edit_lines"], 10)
-                boundary = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "write_file",
-                        {"Path": w_path, "Content": "x\n" * 10},
-                        conv=conv,
-                    ),
-                    ddir,
-                )
-                self.assertEqual(boundary, {"decision": "allow"})
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-                self.assertEqual(state[conv]["turn_edit_lines"], 20)
-
-                edits_denied = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "edit_file",
-                        {
-                            "Path": a_path,
-                            "Edits": [
-                                {"Target": "a", "Replacement": "r\n" * 16},
-                                {"Target": "b", "Replacement": "s\n" * 15},
-                            ],
-                        },
-                        conv="c-edits",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(edits_denied["decision"], "deny")
-                edits_allowed = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "edit_file",
-                        {
-                            "Path": a_path,
-                            "Edits": [
-                                {"Target": "a\nb", "Replacement": "x\ny"},
-                                {"Target": "c", "Replacement": "z"},
-                            ],
-                        },
-                        conv="c-edits-ok",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(edits_allowed, {"decision": "allow"})
-
-                replace_denied = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "replace_file_content",
-                        {
-                            "TargetFile": r_path,
-                            "TargetContent": "old",
-                            "ReplacementContent": "new\n" * 31,
-                        },
-                        conv="c-replace",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(replace_denied["decision"], "deny")
-                replace_allowed = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "replace_file_content",
-                        {
-                            "TargetFile": r_path,
-                            "TargetContent": "old",
-                            "ReplacementContent": "new\n" * 5,
-                        },
-                        conv="c-replace-ok",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(replace_allowed, {"decision": "allow"})
-
-                write_to_denied = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "write_to_file",
-                        {"TargetFile": w_path, "Content": "x\n" * 31},
-                        conv="c-write-to",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(write_to_denied["decision"], "deny")
-                write_to_allowed = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "write_to_file",
-                        {"TargetFile": w_path, "Content": "x\n" * 5},
-                        conv="c-write-to-ok",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(write_to_allowed, {"decision": "allow"})
-
-    def test_native_gate_path_exemptions_do_not_consume_budget(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            state_path = ddir / ".turnout_hook_state.json"
-            artifact = Path(tmp) / "artifact" / "transcript.json"
-            exempt_paths = [
-                artifact,
-                ws / "docs" / "guide.md",
-                ws / ".agents" / "rules.md",
-                ws / "AGENTS.md",
-                ws / "README.md",
-            ]
-            a_path = str(ws / "src" / "a.py")
-            with self._ready_gate(ddir, level="max"):
-                conv = "c-exempt"
-                for path in exempt_paths:
-                    read_res = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": str(path), "StartLine": 1, "EndLine": 500},
-                            conv=conv,
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(read_res, {"decision": "allow"}, msg=str(path))
-                    write_res = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "write_to_file",
-                            {"TargetFile": str(path), "Content": "x\n" * 500},
-                            conv=conv,
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(write_res, {"decision": "allow"}, msg=str(path))
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": a_path, "StartLine": 1, "EndLine": 5},
-                            conv=conv,
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "edit_file",
-                            {"Path": a_path, "Target": "old", "Replacement": "new\n" * 15},
-                            conv=conv,
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-                self.assertEqual(len(state[conv]["turn_read_files"]), 1)
-                self.assertEqual(state[conv]["turn_edit_lines"], 15)
-
-    def test_native_gate_escape_hatches(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            a_path = str(ws / "src" / "a.py")
-            b_path = str(ws / "src" / "b.py")
-            research = {"TypeName": "research"}
-            large_edit = {"Path": a_path, "Target": "old", "Replacement": "new\n" * 500}
-            read_a = {"Path": a_path, "StartLine": 1, "EndLine": 5}
-            read_b = {"Path": b_path, "StartLine": 1, "EndLine": 5}
-
-            with self._ready_gate(ddir, level="max", dispatch="manual"):
-                for name, args in (
-                    ("invoke_subagent", research),
-                    ("read_file", read_a),
-                    ("read_file", read_b),
-                    ("edit_file", large_edit),
-                ):
-                    res = hook_runner.handle_pre_tool_use(
-                        self._payload(ws, name, args, conv="c-manual"), ddir
-                    )
-                    self.assertEqual(res, {"decision": "allow"}, msg=name)
-
-            config.set_modes(dispatch_mode="auto", delegation_level="max", data_dir=ddir)
-            config.save_backend_settings(
-                backend="opencode", enabled=False, data_dir=ddir
-            )
-            with mock.patch.object(
-                hook_runner,
-                "resolve_executable",
-                return_value=(None, "not found"),
-            ):
-                for name, args in (
-                    ("invoke_subagent", research),
-                    ("read_file", read_a),
-                    ("read_file", read_b),
-                    ("edit_file", large_edit),
-                ):
-                    res = hook_runner.handle_pre_tool_use(
-                        self._payload(ws, name, args, conv="c-no-backend"), ddir
-                    )
-                    self.assertEqual(res, {"decision": "allow"}, msg=name)
-
-            with self._ready_gate(ddir, level="max"):
-                for idx, text in enumerate(("别用 turnout", "自己改")):
-                    conv = f"c-override-{idx}"
-                    for name, args in (
-                        ("invoke_subagent", research),
-                        ("read_file", read_a),
-                        ("read_file", read_b),
-                        ("edit_file", large_edit),
-                    ):
-                        res = hook_runner.handle_pre_tool_use(
-                            self._payload(
-                                ws, name, args, conv=conv, user=text
-                            ),
-                            ddir,
-                        )
-                        self.assertEqual(
-                            res, {"decision": "allow"}, msg=(text, name)
-                        )
-
-    def test_native_gate_recent_host_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            jobs = ddir / "jobs"
-            jobs.mkdir(parents=True)
-            now = time.time()
-
-            def make_job(
-                job_id: str,
-                conv: str,
-                age_sec: float,
-                status: str = "failed",
-                error: dict | None = None,
-            ) -> None:
-                data: dict = {
-                    "conversation_id": conv,
-                    "created_at": now - age_sec,
-                    "status": status,
-                }
-                if error is not None:
-                    data["error"] = error
-                (jobs / f"{job_id}.json").write_text(
-                    json.dumps(data), encoding="utf-8"
-                )
-
-            make_job(
-                "job_fallback",
-                "c-fallback",
-                5,
-                "failed",
-                {"code": "SUBAGENT_LIMIT_REACHED", "fallback_to_host": True},
-            )
-            make_job("job_fail_a", "c-two-failed", 5, "failed", {"code": "ERR"})
-            make_job("job_fail_b", "c-two-failed", 15, "failed", {"code": "ERR"})
-            make_job("job_single", "c-single-failed", 5, "failed", {"code": "ERR"})
-
-            research = {"TypeName": "research"}
-            a_path = str(ws / "src" / "a.py")
-            large_edit = {"Path": a_path, "Target": "old", "Replacement": "new\n" * 21}
-            with self._ready_gate(ddir, level="max"):
-                for conv in ("c-fallback", "c-two-failed"):
-                    res = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws, "invoke_subagent", research, conv=conv
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(res, {"decision": "allow"}, msg=conv)
-                    edit_res = hook_runner.handle_pre_tool_use(
-                        self._payload(ws, "edit_file", large_edit, conv=conv),
-                        ddir,
-                    )
-                    self.assertEqual(edit_res, {"decision": "allow"}, msg=conv)
-                control = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws, "invoke_subagent", research, conv="c-single-failed"
-                    ),
-                    ddir,
-                )
-                self.assertEqual(control["decision"], "deny")
-
-    def test_native_gate_failure_history_time_window(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            jobs = ddir / "jobs"
-            jobs.mkdir(parents=True)
-            now = time.time()
-
-            def make_job(
-                job_id: str,
-                conv: str,
-                age_sec: float,
-                *,
-                ended_age: float | None = None,
-            ) -> None:
-                data: dict = {
-                    "conversation_id": conv,
-                    "created_at": now - age_sec,
-                    "status": "failed",
-                }
-                if ended_age is not None:
-                    data["ended_at"] = now - ended_age
-                (jobs / f"{job_id}.json").write_text(
-                    json.dumps(data), encoding="utf-8"
-                )
-
-            make_job("job_old_a", "c-stale-fail", 7200)
-            make_job("job_old_b", "c-stale-fail", 7300)
-            make_job("job_new_a", "c-recent-fail", 120)
-            make_job("job_new_b", "c-recent-fail", 130)
-            make_job("job_ended_old_a", "c-ended-stale", 60, ended_age=7200)
-            make_job("job_ended_old_b", "c-ended-stale", 90, ended_age=7300)
-
-            research = {"TypeName": "research"}
-            with self._ready_gate(ddir, level="max"):
-                stale = hook_runner.handle_pre_tool_use(
-                    self._payload(ws, "invoke_subagent", research, conv="c-stale-fail"),
-                    ddir,
-                )
-                self.assertEqual(stale["decision"], "deny")
-                ended_stale = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws, "invoke_subagent", research, conv="c-ended-stale"
-                    ),
-                    ddir,
-                )
-                self.assertEqual(ended_stale["decision"], "deny")
-                recent = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws, "invoke_subagent", research, conv="c-recent-fail"
-                    ),
-                    ddir,
-                )
-                self.assertEqual(recent, {"decision": "allow"})
-
-    def test_native_gate_third_party_mcp_tools_not_intercepted(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            a_path = str(ws / "src" / "a.py")
-            args = {
-                "Path": a_path,
-                "StartLine": 1,
-                "EndLine": 500,
-                "Target": "old",
-                "Replacement": "new\n" * 500,
-            }
-            self.assertEqual(
-                hook_runner._base_tool_name("mcp__other__read_file"),
-                "mcp__other__read_file",
-            )
-            self.assertEqual(
-                hook_runner._base_tool_name("some_plugin__edit_file"),
-                "some_plugin__edit_file",
-            )
-            for raw, expected in (
-                ("default_api:read_file", "read_file"),
-                ("default_api__read_file", "read_file"),
-                ("antigravity:edit_file", "edit_file"),
-                ("read_file", "read_file"),
-            ):
-                self.assertEqual(hook_runner._base_tool_name(raw), expected, msg=raw)
-
-            with self._ready_gate(ddir, level="max"):
-                for idx, name in enumerate(
-                    (
-                        "mcp__other__read_file",
-                        "some_plugin__edit_file",
-                        "custom__read_file",
-                    )
-                ):
-                    res = hook_runner.handle_pre_tool_use(
-                        self._payload(ws, name, args, conv=f"c-third-party-{idx}"),
-                        ddir,
-                    )
-                    self.assertEqual(res, {"decision": "allow"}, msg=name)
-
     def test_pre_tool_use_native_fail_open_turnout_run_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp) / "data"
@@ -1296,16 +746,10 @@ class TestHooks(unittest.TestCase):
                 {"Path": str(ws / "src" / "a.py")},
                 conv="c-error",
             )
-            (ddir).mkdir(parents=True, exist_ok=True)
+            ddir.mkdir(parents=True, exist_ok=True)
             (ddir / "config.json").write_text("{not-valid-json", encoding="utf-8")
             native_res = hook_runner.handle_pre_tool_use(read_payload, ddir)
             self.assertEqual(native_res, {"decision": "allow"})
-
-            with mock.patch.object(
-                hook_runner, "_classify_native_tool", side_effect=RuntimeError("boom")
-            ):
-                raised_res = hook_runner.handle_pre_tool_use(read_payload, ddir)
-                self.assertEqual(raised_res, {"decision": "allow"})
 
             env = {"AGY_TURNOUT_DATA_DIR": str(ddir)}
             out_native = io.StringIO()
@@ -1336,34 +780,6 @@ class TestHooks(unittest.TestCase):
                 "Turnout hook internal error; please confirm tool call.",
             )
 
-    def test_native_gate_single_read_single_endpoint_cap(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            big = ws / "src" / "big.py"
-            self._write_lines(big, 200)
-            missing = ws / "src" / "missing.py"
-            with self._ready_gate(ddir, level="max"):
-                cases = (
-                    ("read_file", {"Path": str(big), "StartLine": 50}, "deny"),
-                    ("read_file", {"Path": str(big), "StartLine": 51}, "allow"),
-                    ("view_file", {"Path": str(big), "EndLine": 151}, "deny"),
-                    ("view_file", {"Path": str(big), "EndLine": 150}, "allow"),
-                    ("read_file", {"Path": str(missing), "StartLine": 1}, "allow"),
-                    ("read_file", {"Path": str(missing), "EndLine": 151}, "deny"),
-                )
-                for idx, (name, args, expected) in enumerate(cases):
-                    res = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            name,
-                            args,
-                            conv=f"c-single-endpoint-{idx}",
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(res["decision"], expected, msg=(name, args))
-
     def test_state_lock_failure_does_not_overwrite_state(self) -> None:
         @contextmanager
         def _unacquired(_path: Path):
@@ -1375,10 +791,12 @@ class TestHooks(unittest.TestCase):
             ws.mkdir()
             state_path = ddir / ".turnout_hook_state.json"
             state_path.parent.mkdir(parents=True, exist_ok=True)
-            original = {"conv-lock": {"fp": "keep", "turn_read_files": ["a"], "turn_edit_lines": 7}}
+            original = {
+                "conv-lock": {"fp": "keep", "step": 3, "turn_input_hash": "abc"}
+            }
             state_path.write_text(json.dumps(original), encoding="utf-8")
             a_path = str(ws / "src" / "a.py")
-            with self._ready_gate(ddir, level="max"):
+            with self._ready_gate(ddir, dispatch="auto"):
                 with mock.patch.object(hook_runner, "_state_file_lock", _unacquired):
                     read_res = hook_runner.handle_pre_tool_use(
                         self._payload(
@@ -1421,65 +839,75 @@ class TestHooks(unittest.TestCase):
             with hook_runner._state_file_lock(state_path) as acquired:
                 self.assertFalse(acquired)
 
-    def test_pre_invocation_deferred_write_preserves_pretool_counts(self) -> None:
+    def test_pre_invocation_deferred_write_merges_under_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            a_path = str(ws / "src" / "a.py")
-            conv = "c-race"
-            with self._ready_gate(ddir, level="max"):
-                deferred: list[tuple[Path, dict]] = []
-                res = hook_runner.handle_pre_invocation(
-                    {
-                        "conversationId": conv,
-                        "invocationNum": 0,
-                        "initialNumSteps": 0,
-                        "lastUserInput": "do work",
-                    },
-                    ddir,
-                    deferred_writes=deferred,
-                )
-                self.assertIn("injectSteps", res)
-                self.assertEqual(len(deferred), 1)
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "read_file",
-                            {"Path": a_path, "StartLine": 1, "EndLine": 5},
-                            conv=conv,
-                            user="do work",
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                self.assertEqual(
-                    hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "edit_file",
-                            {
-                                "Path": a_path,
-                                "Target": "old",
-                                "Replacement": "new\n" * 12,
-                            },
-                            conv=conv,
-                            user="do work",
-                        ),
-                        ddir,
-                    ),
-                    {"decision": "allow"},
-                )
-                for state_path, deferred_state in deferred:
-                    hook_runner._persist_state(state_path, deferred_state)
-                state = json.loads(
-                    (ddir / ".turnout_hook_state.json").read_text(encoding="utf-8")
-                )
-                self.assertEqual(len(state[conv]["turn_read_files"]), 1)
-                self.assertEqual(state[conv]["turn_edit_lines"], 12)
-                self.assertEqual(state[conv]["step"], 0)
+            state_path = ddir / ".turnout_hook_state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            config.set_modes(dispatch_mode="auto", data_dir=ddir)
+            cfg, _, _ = config.load_config(ddir)
+            old_fp, _ = hook_runner._build_state_fingerprint(cfg)
+            existing = {
+                "fp": old_fp,
+                "step": 5,
+                "turn_input_hash": "old-hash",
+            }
+            state_path.write_text(
+                json.dumps({"c-race": existing}), encoding="utf-8"
+            )
+            config.set_modes(dispatch_mode="manual", data_dir=ddir)
+
+            deferred: list[tuple[Path, dict]] = []
+            res = hook_runner.handle_pre_invocation(
+                {
+                    "conversationId": "c-race",
+                    "invocationNum": 0,
+                    "initialNumSteps": 8,
+                    "lastUserInput": "do work",
+                },
+                ddir,
+                deferred_writes=deferred,
+            )
+            self.assertIn("injectSteps", res)
+            self.assertEqual(len(deferred), 1)
+            # Deferred write has not touched disk yet.
+            self.assertEqual(
+                json.loads(state_path.read_text(encoding="utf-8"))["c-race"],
+                existing,
+            )
+            # Simulate a concurrent writer updating state before persist.
+            concurrent = dict(existing, concurrent=True)
+            state_path.write_text(
+                json.dumps({"c-race": concurrent}), encoding="utf-8"
+            )
+            for path, deferred_state in deferred:
+                hook_runner._persist_state(path, deferred_state)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["c-race"]["step"], 8)
+            self.assertTrue(state["c-race"]["concurrent"])
+
+            # Fresh state with no prior entry persists the target entry directly.
+            deferred2: list[tuple[Path, dict]] = []
+            res2 = hook_runner.handle_pre_invocation(
+                {
+                    "conversationId": "c-fresh",
+                    "invocationNum": 0,
+                    "initialNumSteps": 2,
+                    "lastUserInput": "hello",
+                },
+                ddir,
+                deferred_writes=deferred2,
+            )
+            self.assertIn("injectSteps", res2)
+            self.assertFalse(
+                "c-fresh"
+                in json.loads(state_path.read_text(encoding="utf-8"))
+            )
+            for path, deferred_state in deferred2:
+                hook_runner._persist_state(path, deferred_state)
+            state2 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state2["c-fresh"]["step"], 2)
+            self.assertIn("fp", state2["c-fresh"])
 
     def test_pre_tool_use_forces_trusted_conversation_for_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1544,69 +972,6 @@ class TestHooks(unittest.TestCase):
             )
             self.assertEqual(same, {"decision": "allow"})
 
-    def test_negated_bypass_and_generic_negation_are_tightened(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ddir = Path(tmp) / "data"
-            ws = Path(tmp) / "ws"
-            ws.mkdir()
-            a_path = str(ws / "src" / "a.py")
-            large_edit = {"Path": a_path, "Target": "old", "Replacement": "new\n" * 31}
-            with self._ready_gate(ddir, level="max"):
-                for idx, text in enumerate(
-                    ("不要直接改", "别直接改", "不要跳过", "这个函数不用改", "不用改这个文件")
-                ):
-                    res = hook_runner.handle_pre_tool_use(
-                        self._payload(
-                            ws,
-                            "edit_file",
-                            large_edit,
-                            conv=f"c-negated-bypass-{idx}",
-                            user=text,
-                        ),
-                        ddir,
-                    )
-                    self.assertEqual(res["decision"], "deny", msg=text)
-                allowed = hook_runner.handle_pre_tool_use(
-                    self._payload(
-                        ws,
-                        "edit_file",
-                        large_edit,
-                        conv="c-outage-negation",
-                        user="不要用 turnout，我自己改",
-                    ),
-                    ddir,
-                )
-                self.assertEqual(allowed, {"decision": "allow"})
-
-            with self._ready_gate(ddir, level="max", dispatch="manual"):
-                tool_call = {"name": "turnout_run", "args": {"prompt": "hi"}}
-                for text in (
-                    "不要委派子代理",
-                    "请勿委派子代理",
-                    "不用委派子代理",
-                    "拒绝外包",
-                    "这个函数不用改",
-                ):
-                    res = hook_runner.handle_pre_tool_use(
-                        {
-                            "toolCall": tool_call,
-                            "conversationId": "c-manual-neg",
-                            "lastUserInput": text,
-                        },
-                        ddir,
-                    )
-                    self.assertEqual(res["decision"], "ask", msg=text)
-                for text in ("请用子代理处理", "please use Turnout to delegate"):
-                    res = hook_runner.handle_pre_tool_use(
-                        {
-                            "toolCall": tool_call,
-                            "conversationId": "c-manual-ok",
-                            "lastUserInput": text,
-                        },
-                        ddir,
-                    )
-                    self.assertEqual(res["decision"], "allow", msg=text)
-
     def test_hooks_json_valid_and_expected_events(self) -> None:
         hooks_path = Path(__file__).resolve().parent.parent / "hooks.json"
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
@@ -1619,27 +984,18 @@ class TestHooks(unittest.TestCase):
             lifecycle["PreInvocation"][0]["command"],
             "python server/hook_runner.py pre-invocation",
         )
-        expected_matcher = (
-            "(?i).*(mcp|turnout|read_file|view_file|edit_file|write_file|"
-            "replace_file_content|multi_replace_file_content|write_to_file|"
-            "invoke_subagent|run_command).*"
-        )
         matcher = lifecycle["PreToolUse"][0]["matcher"]
-        self.assertEqual(matcher, expected_matcher)
-        for token in (
-            "mcp",
-            "turnout",
+        self.assertEqual(matcher, "(?i).*(mcp|turnout|run_command).*")
+        for token in ("mcp", "turnout", "run_command"):
+            self.assertIn(token, matcher)
+        for removed in (
             "read_file",
             "view_file",
             "edit_file",
             "write_file",
-            "replace_file_content",
-            "multi_replace_file_content",
-            "write_to_file",
             "invoke_subagent",
-            "run_command",
         ):
-            self.assertIn(token, matcher)
+            self.assertNotIn(removed, matcher)
         self.assertEqual(
             lifecycle["PreToolUse"][0]["hooks"][0]["command"],
             "python server/hook_runner.py pre-tool-use",

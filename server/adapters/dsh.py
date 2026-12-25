@@ -238,6 +238,8 @@ def _probe_dsh_dump_config_models(
 ) -> list[str]:
     """Live-probe composed DSH profile config via `dsh --profile <p> --dump-config`."""
     try:
+        from server.config import hidden_window_creationflags
+
         proc = subprocess.run(
             [*normalize_exe_prefix(exe), "--profile", profile, "--dump-config"],
             capture_output=True,
@@ -248,6 +250,7 @@ def _probe_dsh_dump_config_models(
             shell=False,
             timeout=8,
             check=False,
+            creationflags=hidden_window_creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return []

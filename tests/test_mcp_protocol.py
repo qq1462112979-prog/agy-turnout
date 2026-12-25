@@ -25,10 +25,10 @@ class TestMcpProtocol(unittest.TestCase):
             t for t in tools if (t.get("_meta", {}).get("ui", {}).get("visibility") == ["app"])
         ]
         self.assertEqual([t["name"] for t in model_visible], ["turnout_list", "turnout_run", "turnout_status"])
-        self.assertEqual(len(app_only), 11)
+        self.assertEqual(len(app_only), 10)
         for t in app_only:
             self.assertTrue(t["name"].startswith("turnout_ui_"))
-        self.assertIn("turnout_ui_swarm_action", [t["name"] for t in app_only])
+        self.assertIn("turnout_ui_set_modes", [t["name"] for t in app_only])
         self.assertEqual(len(model_visible), 3)
 
     def test_ui_resource_mime_and_content(self) -> None:
@@ -370,6 +370,74 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(resp_sync["id"], 14)
         self.assertEqual(resp_sync["error"]["code"], -32603)
         self.assertNotIn("secret", resp_sync["error"]["message"])
+
+    def test_stale_process_fingerprint_and_surfaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "server").mkdir()
+            (root / "plugin.json").write_text("{}", encoding="utf-8")
+            mod = root / "server" / "mod.py"
+            mod.write_text("value = 1\n", encoding="utf-8")
+            cache_dir = root / "server" / "__pycache__"
+            cache_dir.mkdir()
+            (cache_dir / "mod.pyc").write_bytes(b"junk")
+
+            fp_boot = turnout_mcp._compute_server_code_fingerprint(root)
+            rels = [item[0] for item in fp_boot]
+            self.assertEqual(rels, ["plugin.json", "server/mod.py"])
+            self.assertFalse(
+                turnout_mcp._is_server_code_stale(root, fp_boot, bypass_cache=True)
+            )
+            mod.write_text("value = 12345\n", encoding="utf-8")
+            fp_changed = turnout_mcp._compute_server_code_fingerprint(root)
+            self.assertNotEqual(fp_boot, fp_changed)
+            self.assertTrue(
+                turnout_mcp._is_server_code_stale(root, fp_boot, bypass_cache=True)
+            )
+            self.assertFalse(
+                turnout_mcp._is_server_code_stale(root, fp_changed, bypass_cache=True)
+            )
+
+        minimal_summary = {
+            "backends": [],
+            "dispatch_mode": "auto",
+            "view_mode": "monitor",
+            "apply_policy": "review",
+            "default_backend": "auto",
+            "routing": {},
+            "secrets": {},
+            "secret_slots": [],
+        }
+        with patch.object(turnout_mcp, "list_summary", return_value=minimal_summary), patch.object(
+            turnout_mcp, "_is_server_code_stale", return_value=True
+        ):
+            resp = turnout_mcp.handle_tool_call("turnout_list", {})
+        self.assertFalse(resp["isError"])
+        self.assertTrue(resp["structuredContent"]["stale_process"])
+        self.assertIn("MCP server process is stale", resp["content"][0]["text"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"AGY_TURNOUT_DATA_DIR": tmp}, clear=False):
+                with patch.object(
+                    turnout_mcp, "_is_server_code_stale", return_value=True
+                ), patch.object(turnout_mcp, "list_jobs", return_value=[]), patch.object(
+                    turnout_mcp, "load_sessions", return_value={}
+                ), patch.object(
+                    turnout_mcp, "get_adapter_ui_schemas", return_value=[]
+                ), patch.object(turnout_mcp, "get_secret_specs", return_value=[]):
+                    state_resp = turnout_mcp.handle_tool_call("turnout_ui_state", {})
+                self.assertFalse(state_resp["isError"])
+                self.assertIs(state_resp["structuredContent"]["stale_process"], True)
+
+                with patch.object(
+                    turnout_mcp, "_is_server_code_stale", return_value=False
+                ), patch.object(turnout_mcp, "list_jobs", return_value=[]), patch.object(
+                    turnout_mcp, "load_sessions", return_value={}
+                ), patch.object(
+                    turnout_mcp, "get_adapter_ui_schemas", return_value=[]
+                ), patch.object(turnout_mcp, "get_secret_specs", return_value=[]):
+                    fresh = turnout_mcp.handle_tool_call("turnout_ui_state", {})
+                self.assertIs(fresh["structuredContent"]["stale_process"], False)
 
     def test_plugin_manifest_structure(self) -> None:
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))

@@ -1,7 +1,5 @@
 import { useEffect, useRef } from 'react';
 import { useOpticalContext } from '../optical/react/OpticalProvider';
-import type { StaticCheckIssue } from '../types';
-import { formatStaticIssueKind } from '../utils/format';
 
 const FOCUSABLE_SELECTOR = [
   'button:not([disabled])',
@@ -12,31 +10,20 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-export type ForceDialogReason = 'conflict' | 'out_of_scope' | 'static_check';
+export type ForceDialogReason = 'conflict' | 'out_of_scope';
 
 export interface ConflictDialogState {
   action: 'apply' | 'undo';
   jobId: string;
-  swarmId?: string;
   reason?: ForceDialogReason;
   message: string;
   conflicts: string[];
-  issues?: StaticCheckIssue[];
 }
 
 function getDialogTitle(dialog: ConflictDialogState): string {
   const reason = dialog.reason ?? 'conflict';
-  const isSwarm = Boolean(dialog.swarmId);
   if (reason === 'out_of_scope') {
-    if (isSwarm) return '蜂群批次合入超出任务范围';
     return dialog.action === 'apply' ? '应用变更超出任务申报范围' : '撤回变更超出任务申报范围';
-  }
-  if (reason === 'static_check') {
-    if (isSwarm) return '蜂群批次合入静态检查未通过';
-    return dialog.action === 'apply' ? '应用变更静态检查未通过' : '撤回快照静态检查未通过';
-  }
-  if (isSwarm) {
-    return dialog.action === 'apply' ? '蜂群批次合入存在工作区冲突' : '蜂群批次撤回存在工作区冲突';
   }
   return dialog.action === 'apply' ? '应用变更存在工作区冲突' : '撤销快照存在工作区冲突';
 }
@@ -45,7 +32,6 @@ function getConfirmLabel(dialog: ConflictDialogState): string {
   if (dialog.action === 'undo') return '强制撤销';
   const reason = dialog.reason ?? 'conflict';
   if (reason === 'out_of_scope') return '忽略并强行合入';
-  if (reason === 'static_check') return '仍强制合入';
   return '强制应用';
 }
 
@@ -54,9 +40,7 @@ function getConflictListLabel(dialog: ConflictDialogState): string {
 }
 
 function getDialogDescription(dialog: ConflictDialogState): string {
-  if (!dialog.swarmId) return dialog.message;
-  const jobSuffix = dialog.jobId ? ` · 任务 ${dialog.jobId}` : '';
-  return `蜂群批次 ${dialog.swarmId}${jobSuffix}：${dialog.message}`;
+  return dialog.message;
 }
 
 export interface ConflictDialogProps {
@@ -163,7 +147,7 @@ export function ConflictDialog({
                   <div className="flex items-center gap-2">
                     <span
                       className="optical-toast-dot shrink-0"
-                      data-type={dialog.reason === 'static_check' ? 'error' : 'warning'}
+                      data-type="warning"
                       aria-hidden="true"
                     />
                     <h2
@@ -197,29 +181,6 @@ export function ConflictDialog({
                           {file}
                         </li>
                       ))}
-                    </ul>
-                  </div>
-                ) : null}
-
-                {(dialog.issues?.length ?? 0) > 0 ? (
-                  <div className="border-t border-b border-divider py-2.5 space-y-1.5 max-h-40 overflow-y-auto">
-                    <div className="text-[11px] font-medium text-ink-muted">
-                      静态检查问题（
-                      <span className="optical-tabular">{dialog.issues?.length ?? 0}</span>）
-                    </div>
-                    <ul className="space-y-1">
-                      {(dialog.issues ?? []).map((issue, index) => {
-                        const line = `${issue.path}:${issue.line} · [${formatStaticIssueKind(issue.kind)}] ${issue.message}`;
-                        return (
-                          <li
-                            key={`${issue.path}:${issue.line}:${issue.kind}:${index}`}
-                            className="text-xs font-mono text-status-danger break-words"
-                            title={line}
-                          >
-                            {line}
-                          </li>
-                        );
-                      })}
                     </ul>
                   </div>
                 ) : null}

@@ -1,31 +1,41 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  OpticalCollapse,
-  OpticalScrollArea,
-  OpticalSegmentedControl,
-  useOpticalConfig,
-  type OpticalTheme,
-} from '../optical/react/index';
+import { OpticalScrollArea } from '../optical/react/index';
 import { useOpticalContext } from '../optical/react/OpticalProvider';
 import type {
-  AcceptancePolicy,
   AdapterOptionSpec,
   AdapterUiSchema,
   ApplyPolicy,
   BackendSummary,
-  DelegationLevel,
   DispatchMode,
   LimitsConfig,
-  RouteTarget,
   RoutingConfig,
   SaveSettingsArgs,
   SecretSlot,
   SecretSpec,
   SecretStatusItem,
-  SwarmConfig,
-  SwarmIntensity,
+  SetModesPayload,
 } from '../types';
-import { OpticalCombobox, type ComboboxOption } from './OpticalCombobox';
+import type { ComboboxOption } from './OpticalCombobox';
+import { getFocusableElements } from './settings/SettingsPrimitives';
+import { BackendsCredentialsSection } from './settings/BackendsCredentialsSection';
+import { ExecutionPolicySection } from './settings/ExecutionPolicySection';
+import { RoutingTimeoutsSection } from './settings/RoutingTimeoutsSection';
+import { AppearanceSection } from './settings/AppearanceSection';
+import {
+  DEFAULT_MAX_CONCURRENT_JOBS,
+  MAX_MAX_CONCURRENT_JOBS,
+  MIN_MAX_CONCURRENT_JOBS,
+  cloneRouting,
+  errorMessage,
+  normalizeRouteTarget,
+  routingEqual,
+  sanitizeAdapterSchema,
+  sanitizeBackends,
+  sanitizeModelChoicesMap,
+  sanitizeSecretSlots,
+  sanitizeSecretsMap,
+  timeoutConflictMessage,
+} from '../settings/normalize';
 
 export interface SettingsDrawerProps {
   open: boolean;
@@ -33,11 +43,8 @@ export interface SettingsDrawerProps {
   defaultBackend: string;
   routing?: RoutingConfig;
   limits?: LimitsConfig;
-  swarm?: SwarmConfig;
   dispatchMode?: DispatchMode;
-  delegationLevel?: DelegationLevel;
   applyPolicy?: ApplyPolicy;
-  acceptancePolicy?: AcceptancePolicy;
   backends: BackendSummary[];
   secrets: Record<string, SecretStatusItem>;
   secretSlots?: SecretSlot[];
@@ -48,451 +55,7 @@ export interface SettingsDrawerProps {
   saving: boolean;
   onRefreshModels: (backend: string) => void;
   onSaveSettings: (args: SaveSettingsArgs) => Promise<void>;
-  onSetModes: (params: {
-    dispatch_mode?: DispatchMode;
-    delegation_level?: DelegationLevel;
-    apply_policy?: ApplyPolicy;
-    acceptance_policy?: AcceptancePolicy;
-  }) => void | Promise<void>;
-}
-
-const IDLE_TIMEOUT_PRESETS: readonly number[] = [0, 90, 180, 300];
-const HARD_TIMEOUT_PRESETS: readonly number[] = [0, 300, 1800];
-
-const SWARM_INTENSITY_DEFAULTS: Record<SwarmIntensity, number> = {
-  off: 1,
-  light: 2,
-  standard: 4,
-  turbo: 6,
-};
-
-const SWARM_INTENSITY_OPTIONS: readonly { value: SwarmIntensity; label: string }[] = [
-  { value: 'off', label: '关闭' },
-  { value: 'light', label: '轻度' },
-  { value: 'standard', label: '标准' },
-  { value: 'turbo', label: '高强' },
-];
-
-type TierLevel = 'conservative' | 'balanced' | 'max';
-type TaskDispatchLevel = 'manual' | TierLevel;
-
-const APPLY_POLICY_OPTIONS: readonly { value: ApplyPolicy; label: string }[] = [
-  { value: 'review', label: '审阅合入' },
-  { value: 'auto_apply', label: '自动合入' },
-];
-
-const APPLY_POLICY_HELP_ITEMS: readonly { value: ApplyPolicy; label: string; desc: string }[] = [
-  { value: 'review', label: '审阅合入', desc: '写任务完成后先审阅 Diff，确认后再手动应用' },
-  { value: 'auto_apply', label: '自动合入', desc: '写任务完成即先拍快照并自动合入，可随时撤回' },
-];
-
-const ACCEPTANCE_POLICY_OPTIONS: readonly { value: AcceptancePolicy; label: string }[] = [
-  { value: 'auto', label: '智能' },
-  { value: 'fast', label: '极速' },
-  { value: 'standard', label: '常规' },
-  { value: 'strict', label: '严格' },
-];
-
-const ACCEPTANCE_POLICY_HELP_ITEMS: readonly {
-  value: AcceptancePolicy;
-  label: string;
-  desc: string;
-}[] = [
-  {
-    value: 'auto',
-    label: '智能',
-    desc: '纯脚本按风险自动定档：低风险直过，多核心文件/跨文件影响/含业务标准时暂停合入回传审阅',
-  },
-  {
-    value: 'fast',
-    label: '极速',
-    desc: '仅执行机械闸门（越界、静态体检、冲突），零额外审阅等待',
-  },
-  {
-    value: 'standard',
-    label: '常规',
-    desc: '机械闸门放行，业务复审按需后置执行，有快照可随时撤回',
-  },
-  {
-    value: 'strict',
-    label: '严格',
-    desc: '全部写任务先审后合：暂停自动合入，回传 Diff 与影响面审阅后再应用',
-  },
-];
-
-export interface DelegationTierMeta {
-  level: TierLevel;
-  step: number;
-  label: string;
-  short: string;
-  desc: string;
-}
-
-const DELEGATION_TIERS: readonly DelegationTierMeta[] = [
-  {
-    level: 'conservative',
-    step: 1,
-    label: '辅助',
-    short: '辅助',
-    desc: '核心源码永不拦截主控；超 3 文件只读/调研自动外包，外包 ≥3 个核心文件弹窗确认',
-  },
-  {
-    level: 'balanced',
-    step: 2,
-    label: '省流',
-    short: '省流',
-    desc: '核心重构留给主控；超 2 文件只读与大段单测外包，外包 ≥3 个核心文件弹窗确认',
-  },
-  {
-    level: 'max',
-    step: 3,
-    label: '极限',
-    short: '极限',
-    desc: '极限省主控额度：读码与 >30 行改码均强制外包，主控仅保留规划与终验',
-  },
-];
-
-const TASK_DISPATCH_OPTIONS: readonly { value: TaskDispatchLevel; label: string }[] = [
-  { value: 'manual', label: '手动' },
-  ...DELEGATION_TIERS.map((tier) => ({
-    value: tier.level,
-    label: tier.short,
-  })),
-];
-
-const DISPATCH_HELP_ITEMS: readonly { value: TaskDispatchLevel; label: string; desc: string }[] = [
-  { value: 'manual', label: '手动', desc: '仅由主控执行，除非你明确要求外部子代理介入' },
-  ...DELEGATION_TIERS.map((tier) => ({
-    value: tier.level as TaskDispatchLevel,
-    label: tier.label,
-    desc: tier.desc,
-  })),
-];
-
-function normalizeTierLevel(level?: DelegationLevel | string): TierLevel {
-  if (level === 'conservative' || level === 'max') return level;
-  // Legacy 'aggressive' maps safely to balanced so the segmented control stays valid.
-  return 'balanced';
-}
-
-export function tierFromLevel(level?: DelegationLevel): DelegationTierMeta {
-  const normalized = normalizeTierLevel(level);
-  return DELEGATION_TIERS.find((t) => t.level === normalized) ?? DELEGATION_TIERS[1]!;
-}
-
-function timeoutConflictMessage(idleSec: number, hardSec: number): string | null {
-  if (hardSec > 0 && idleSec > hardSec) {
-    return `静默超时（${idleSec}s）大于总时长上限（${hardSec}s）：静默超时会被总时长上限截断；请调大总时长上限，或将其设为不限（0）。`;
-  }
-  return null;
-}
-
-function normalizeRouteTarget(raw: unknown, fallbackBackend: string): RouteTarget {
-  if (raw && typeof raw === 'object') {
-    const rec = raw as { backend?: unknown; model?: unknown };
-    const b = typeof rec.backend === 'string' && rec.backend.trim() ? rec.backend.trim() : fallbackBackend;
-    const m = typeof rec.model === 'string' ? rec.model.trim() : '';
-    return { backend: b, model: b === 'follow_cheap' ? '' : m };
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    const b = raw.trim();
-    return { backend: b, model: '' };
-  }
-  return { backend: fallbackBackend, model: '' };
-}
-
-function cloneRouting(routing: RoutingConfig): RoutingConfig {
-  return {
-    cheap: { backend: routing.cheap.backend, model: routing.cheap.model },
-    strong: { backend: routing.strong.backend, model: routing.strong.model },
-    ro: { backend: routing.ro.backend, model: routing.ro.model },
-  };
-}
-
-function routingEqual(a: RoutingConfig, b: RoutingConfig): boolean {
-  return (
-    a.cheap.backend === b.cheap.backend &&
-    a.cheap.model === b.cheap.model &&
-    a.strong.backend === b.strong.backend &&
-    a.strong.model === b.strong.model &&
-    a.ro.backend === b.ro.backend &&
-    a.ro.model === b.ro.model
-  );
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-function sanitizeOptionChoices(raw: unknown): { value: string; label: string }[] {
-  if (!Array.isArray(raw)) return [];
-  const out: { value: string; label: string }[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as { value?: unknown; label?: unknown };
-    if (typeof rec.value !== 'string') continue;
-    const value = rec.value;
-    if (seen.has(value)) continue;
-    seen.add(value);
-    const label = typeof rec.label === 'string' && rec.label.trim() ? rec.label : value;
-    out.push({ value, label });
-  }
-  return out;
-}
-
-function sanitizeOptionSpecs(raw: unknown): AdapterOptionSpec[] {
-  if (!Array.isArray(raw)) return [];
-  const out: AdapterOptionSpec[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const key = typeof rec.key === 'string' ? rec.key.trim() : '';
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    const spec: AdapterOptionSpec = {
-      key,
-      label: typeof rec.label === 'string' && rec.label.trim() ? rec.label : key,
-      kind: typeof rec.kind === 'string' && rec.kind.trim() ? rec.kind : 'text',
-    };
-    if (Object.prototype.hasOwnProperty.call(rec, 'default')) spec.default = rec.default;
-    if (Array.isArray(rec.choices)) spec.choices = sanitizeOptionChoices(rec.choices);
-    if (typeof rec.placeholder === 'string') spec.placeholder = rec.placeholder;
-    if (typeof rec.hint === 'string') spec.hint = rec.hint;
-    out.push(spec);
-  }
-  return out;
-}
-
-function sanitizeSecretSpecs(raw: unknown): SecretSpec[] {
-  if (!Array.isArray(raw)) return [];
-  const out: SecretSpec[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const key = typeof rec.key === 'string' ? rec.key.trim() : '';
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    const spec: SecretSpec = {
-      key,
-      label: typeof rec.label === 'string' && rec.label.trim() ? rec.label : key,
-    };
-    if (typeof rec.required_for_headless === 'boolean') {
-      spec.required_for_headless = rec.required_for_headless;
-    }
-    if (typeof rec.hint === 'string') spec.hint = rec.hint;
-    out.push(spec);
-  }
-  return out;
-}
-
-function sanitizeAdapterSchema(entry: unknown): AdapterUiSchema | null {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-  const rec = entry as Record<string, unknown>;
-  const type = typeof rec.type === 'string' ? rec.type : '';
-  const displayName =
-    typeof rec.display_name === 'string' && rec.display_name.trim() ? rec.display_name : type;
-  return {
-    type,
-    display_name: displayName,
-    options: sanitizeOptionSpecs(rec.options),
-    secrets: sanitizeSecretSpecs(rec.secrets),
-  };
-}
-
-function sanitizeBackends(raw: unknown): BackendSummary[] {
-  if (!Array.isArray(raw)) return [];
-  const out: BackendSummary[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Partial<BackendSummary>;
-    if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
-    const modelsRaw =
-      rec.models && typeof rec.models === 'object'
-        ? (rec.models as unknown as Record<string, unknown>)
-        : {};
-    const modeOptions =
-      rec.mode_options && typeof rec.mode_options === 'object' && !Array.isArray(rec.mode_options)
-        ? (rec.mode_options as Record<string, unknown>)
-        : {};
-    const envPresentRaw =
-      rec.env_present && typeof rec.env_present === 'object' && !Array.isArray(rec.env_present)
-        ? (rec.env_present as Record<string, unknown>)
-        : {};
-    const envPresent: Record<string, boolean> = {};
-    for (const [key, value] of Object.entries(envPresentRaw)) {
-      envPresent[key] = value === true;
-    }
-    out.push({
-      name: rec.name,
-      type: typeof rec.type === 'string' ? rec.type : '',
-      enabled: rec.enabled === true,
-      available: rec.available === true,
-      resolved_command: typeof rec.resolved_command === 'string' ? rec.resolved_command : null,
-      models: {
-        cheap: typeof modelsRaw.cheap === 'string' ? modelsRaw.cheap : '',
-        strong: typeof modelsRaw.strong === 'string' ? modelsRaw.strong : '',
-      },
-      default_model: typeof rec.default_model === 'string' ? rec.default_model : undefined,
-      warm_session_ttl_min:
-        typeof rec.warm_session_ttl_min === 'number' && Number.isFinite(rec.warm_session_ttl_min)
-          ? rec.warm_session_ttl_min
-          : 20,
-      mode_options: modeOptions,
-      env_present: envPresent,
-      reason: typeof rec.reason === 'string' ? rec.reason : null,
-    });
-  }
-  return out;
-}
-
-function sanitizeSecretsMap(raw: unknown): Record<string, SecretStatusItem> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, SecretStatusItem> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-    const rec = value as Record<string, unknown>;
-    out[key] = {
-      configured: rec.configured === true,
-      source: typeof rec.source === 'string' ? rec.source : 'none',
-    };
-  }
-  return out;
-}
-
-function sanitizeSecretSlots(raw: unknown): SecretSlot[] {
-  if (!Array.isArray(raw)) return [];
-  const out: SecretSlot[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
-    const slotBackend = typeof rec.backend === 'string' ? rec.backend.trim() : '';
-    const envKey = typeof rec.env_key === 'string' ? rec.env_key.trim() : '';
-    if (!id || !slotBackend || !envKey) continue;
-    out.push({
-      id,
-      backend: slotBackend,
-      env_key: envKey,
-      label: typeof rec.label === 'string' && rec.label ? rec.label : envKey,
-      active: rec.active === true,
-      configured: rec.configured === true,
-      source: 'vault',
-      updated_at: typeof rec.updated_at === 'number' ? rec.updated_at : undefined,
-    });
-  }
-  return out;
-}
-
-function sanitizeModelChoicesMap(raw: unknown): Record<string, string[]> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, string[]> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!Array.isArray(value)) continue;
-    const models = value.filter(
-      (item): item is string => typeof item === 'string' && item.trim().length > 0,
-    );
-    out[key] = models;
-  }
-  return out;
-}
-
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-function getFocusableElements(root: HTMLElement): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
-    if (el.hasAttribute('disabled')) return false;
-    if (el.getAttribute('tabindex') === '-1') return false;
-    if (el.getAttribute('aria-hidden') === 'true') return false;
-    if (el.closest('[aria-hidden="true"]')) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
-    return true;
-  });
-}
-
-const THEME_OPTIONS: readonly { value: OpticalTheme; label: string }[] = [
-  { value: 'oled', label: '纯黑' },
-  { value: 'white', label: '极白' },
-  { value: 'deep-cyan', label: '青蓝' },
-  { value: 'eclipse-red', label: '绯红' },
-];
-
-function SectionBlock(props: { eyebrow: string; right?: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <section className="space-y-2">
-      <div className="flex items-center justify-between gap-2 px-1">
-        <div className="text-[11px] font-mono uppercase tracking-wider text-ink-subtle">
-          {props.eyebrow}
-        </div>
-        {props.right}
-      </div>
-      <div className="rounded-opt-lg bg-surface-1 divide-y divide-divider">{props.children}</div>
-    </section>
-  );
-}
-
-function SwitchRow(props: {
-  label: string;
-  hint?: string;
-  checked: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  const { label, hint, checked, onChange } = props;
-  return (
-    <div className="flex items-center justify-between gap-3 px-3.5 py-3">
-      <div className="min-w-0">
-        <div className="text-xs font-medium text-ink-primary truncate">{label}</div>
-        {hint ? <div className="text-[11px] text-ink-muted truncate mt-0.5">{hint}</div> : null}
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={label}
-        className="optical-switch shrink-0"
-        onClick={() => onChange(!checked)}
-      />
-    </div>
-  );
-}
-
-function InlineSegmentedRow<T extends string>(props: {
-  label: string;
-  hint?: string;
-  footerHint?: string;
-  options: readonly { value: T; label: string }[];
-  value: T;
-  onChange: (next: T) => void;
-}) {
-  const { label, hint, footerHint, options, value, onChange } = props;
-  return (
-    <div className="px-3.5 py-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-xs font-medium text-ink-primary truncate" title={label}>
-            {label}
-          </div>
-          {hint ? (
-            <div className="text-[11px] text-ink-muted truncate mt-0.5" title={hint}>
-              {hint}
-            </div>
-          ) : null}
-        </div>
-        <div className="shrink-0">
-          <OpticalSegmentedControl options={options} value={value} onChange={onChange} ariaLabel={label} />
-        </div>
-      </div>
-      {footerHint ? (
-        <div className="mt-1.5 text-[11px] text-ink-muted leading-snug">
-          {footerHint}
-        </div>
-      ) : null}
-    </div>
-  );
+  onSetModes: (params: SetModesPayload) => void | Promise<void>;
 }
 
 export function SettingsDrawer(props: SettingsDrawerProps) {
@@ -502,11 +65,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     defaultBackend: rawDefaultBackend,
     routing,
     limits,
-    swarm: rawSwarm,
     dispatchMode = 'auto',
-    delegationLevel = 'balanced',
     applyPolicy = 'review',
-    acceptancePolicy = 'auto',
     backends: rawBackends,
     secrets: rawSecrets,
     secretSlots: rawSecretSlots = [],
@@ -521,20 +81,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   } = props;
 
   const optical = useOpticalContext();
-  const { config, updateConfig } = useOpticalConfig();
-  const dispatchValue: TaskDispatchLevel =
-    dispatchMode === 'manual' ? 'manual' : tierFromLevel(delegationLevel).level;
-  const activeDispatchDesc =
-    DISPATCH_HELP_ITEMS.find((item) => item.value === dispatchValue)?.desc ?? '';
-  const acceptancePolicyValue: AcceptancePolicy = ACCEPTANCE_POLICY_OPTIONS.some(
-    (item) => item.value === acceptancePolicy,
-  )
-    ? acceptancePolicy
-    : 'auto';
-  const activeApplyDesc =
-    APPLY_POLICY_HELP_ITEMS.find((item) => item.value === applyPolicy)?.desc ?? '';
-  const activeAcceptanceDesc =
-    ACCEPTANCE_POLICY_HELP_ITEMS.find((item) => item.value === acceptancePolicyValue)?.desc ?? '';
 
   const backends = useMemo(() => sanitizeBackends(rawBackends), [rawBackends]);
   const secrets = useMemo(() => sanitizeSecretsMap(rawSecrets), [rawSecrets]);
@@ -563,39 +109,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     effectiveRouting.ro.model,
   ].join('\u0000');
 
-  const effectiveSwarm: SwarmConfig = useMemo(() => {
-    const intensity =
-      rawSwarm &&
-      (rawSwarm.intensity === 'off' ||
-        rawSwarm.intensity === 'light' ||
-        rawSwarm.intensity === 'standard' ||
-        rawSwarm.intensity === 'turbo')
-        ? rawSwarm.intensity
-        : 'off';
-    const maxConcurrency =
-      rawSwarm &&
-      typeof rawSwarm.max_concurrency === 'number' &&
-      Number.isFinite(rawSwarm.max_concurrency) &&
-      rawSwarm.max_concurrency >= 1 &&
-      rawSwarm.max_concurrency <= 8
-        ? Math.round(rawSwarm.max_concurrency)
-        : 4;
-    const strictFileLock =
-      rawSwarm && typeof rawSwarm.strict_file_lock === 'boolean'
-        ? rawSwarm.strict_file_lock
-        : true;
-    return {
-      intensity,
-      max_concurrency: maxConcurrency,
-      strict_file_lock: strictFileLock,
-    };
-  }, [rawSwarm]);
-  const effectiveSwarmKey = [
-    effectiveSwarm.intensity,
-    String(effectiveSwarm.max_concurrency),
-    effectiveSwarm.strict_file_lock ? '1' : '0',
-  ].join('\u0000');
-
   const [activeBackend, setActiveBackend] = useState<string>(
     defaultBackend === 'auto' ? (backends[0]?.name ?? '') : defaultBackend,
   );
@@ -606,11 +119,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [defaultBackendDraft, setDefaultBackendDraft] = useState<string>(defaultBackend);
   const [routingError, setRoutingError] = useState<string | null>(null);
   const [backendError, setBackendError] = useState<string | null>(null);
-  const [swarmDraft, setSwarmDraft] = useState<SwarmConfig>(() => ({ ...effectiveSwarm }));
-  const [swarmMaxDraft, setSwarmMaxDraft] = useState<string>(
-    String(effectiveSwarm.max_concurrency),
-  );
-  const [swarmError, setSwarmError] = useState<string | null>(null);
 
   const persistedIdleTimeout =
     typeof limits?.idle_timeout_sec === 'number' && Number.isFinite(limits.idle_timeout_sec)
@@ -620,10 +128,21 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     typeof limits?.default_timeout_sec === 'number' && Number.isFinite(limits.default_timeout_sec)
       ? limits.default_timeout_sec
       : 0;
+  const persistedMaxConcurrentJobs =
+    typeof limits?.max_concurrent_jobs === 'number' &&
+    Number.isFinite(limits.max_concurrent_jobs) &&
+    limits.max_concurrent_jobs >= MIN_MAX_CONCURRENT_JOBS &&
+    limits.max_concurrent_jobs <= MAX_MAX_CONCURRENT_JOBS
+      ? Math.round(limits.max_concurrent_jobs)
+      : DEFAULT_MAX_CONCURRENT_JOBS;
   const [idleTimeoutDraft, setIdleTimeoutDraft] = useState<string>(String(persistedIdleTimeout));
   const [hardTimeoutDraft, setHardTimeoutDraft] = useState<string>(String(persistedHardTimeout));
   const [idleTimeoutError, setIdleTimeoutError] = useState<string | null>(null);
   const [hardTimeoutError, setHardTimeoutError] = useState<string | null>(null);
+  const [maxConcurrentDraft, setMaxConcurrentDraft] = useState<string>(
+    String(persistedMaxConcurrentJobs),
+  );
+  const [maxConcurrentError, setMaxConcurrentError] = useState<string | null>(null);
 
   // Multi-slot + custom env secret management (clean minimal row list)
   const [addingSecret, setAddingSecret] = useState<boolean>(false);
@@ -656,10 +175,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   effectiveRoutingRef.current = effectiveRouting;
 
   const backend = backends.find((item) => item.name === activeBackend) ?? null;
-  const [warmTtlDraft, setWarmTtlDraft] = useState<string>(() =>
-    String(backend?.warm_session_ttl_min ?? 20),
-  );
-  const [warmTtlError, setWarmTtlError] = useState<string | null>(null);
 
   const activeSchema: AdapterUiSchema | null = useMemo(() => {
     if (!backend) return null;
@@ -729,7 +244,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         backend.name,
         backend.enabled ? '1' : '0',
         backend.default_model ?? '',
-        String(backend.warm_session_ttl_min ?? 20),
         backend.models?.cheap ?? '',
         backend.models?.strong ?? '',
         JSON.stringify(backend.mode_options ?? {}),
@@ -761,6 +275,11 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   useEffect(() => {
     setHardTimeoutDraft(String(persistedHardTimeout));
   }, [persistedHardTimeout]);
+
+  useEffect(() => {
+    setMaxConcurrentDraft(String(persistedMaxConcurrentJobs));
+    setMaxConcurrentError(null);
+  }, [persistedMaxConcurrentJobs]);
 
   useEffect(() => {
     optical?.setOverlayOpen(open, 'optical-viewport');
@@ -830,14 +349,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeBackend]);
 
-  // Sync swarm drafts with persisted config on open or persisted change.
-  useEffect(() => {
-    setSwarmDraft({ ...effectiveSwarm });
-    setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
-    setSwarmError(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, effectiveSwarmKey]);
-
   // Reconcile persisted routing updates without clobbering dirty inputs.
   useEffect(() => {
     setRoutingDraft((prev) => {
@@ -878,8 +389,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       }
     }
     setOptionDraft(nextDraft);
-    setWarmTtlDraft(String(backend.warm_session_ttl_min ?? 20));
-    setWarmTtlError(null);
     setBackendError(null);
     // Re-hydrate draft only when selected backend or persisted config changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -958,13 +467,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   const handleSaveBackend = async () => {
     if (!backend) return;
-    const warmTtlRaw = warmTtlDraft.trim();
-    const parsedWarmTtl = /^\d+$/.test(warmTtlRaw) ? Number(warmTtlRaw) : NaN;
-    if (!Number.isInteger(parsedWarmTtl) || parsedWarmTtl < 0 || parsedWarmTtl > 1440) {
-      setWarmTtlError('请输入 0–1440 之间的整数分钟');
-      return;
-    }
-    setWarmTtlError(null);
     const persisted = backend.mode_options ?? {};
     const modeOptions: Record<string, unknown> = {};
     for (const spec of schemaOptions) {
@@ -989,7 +491,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
         backend: backend.name,
         enabled,
         default_model: defaultModel.trim(),
-        warm_session_ttl_min: parsedWarmTtl,
         ...(Object.keys(modeOptions).length > 0 ? { mode_options: modeOptions } : {}),
       });
     } catch (err) {
@@ -1143,72 +644,32 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     }
   };
 
-  const persistSwarm = async (next: SwarmConfig) => {
-    setSwarmError(null);
-    try {
-      await onSaveSettings({ swarm: next });
-    } catch (err) {
-      setSwarmDraft({ ...effectiveSwarm });
-      setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
-      setSwarmError(`保存 Swarm 设置失败：${errorMessage(err)}`);
-    }
-  };
-
-  const handleSwarmIntensityChange = (nextIntensity: SwarmIntensity) => {
-    const nextMax = SWARM_INTENSITY_DEFAULTS[nextIntensity];
-    const next: SwarmConfig = {
-      ...swarmDraft,
-      intensity: nextIntensity,
-      max_concurrency: nextMax,
-    };
-    setSwarmDraft(next);
-    setSwarmMaxDraft(String(nextMax));
-    if (
-      nextIntensity === effectiveSwarm.intensity &&
-      nextMax === effectiveSwarm.max_concurrency
-    ) {
-      setSwarmError(null);
-      return;
-    }
-    void persistSwarm(next);
-  };
-
-  const commitSwarmMaxConcurrency = async (raw: string) => {
+  const commitMaxConcurrentJobs = async (raw: string) => {
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
     if (!/^\d+$/.test(trimmed)) {
-      setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
-      setSwarmError('最大并发需为 1–8 的整数');
+      setMaxConcurrentDraft(String(persistedMaxConcurrentJobs));
+      setMaxConcurrentError('最大并发任务数需为 1–10 的整数');
       return;
     }
     const parsed = Number(trimmed);
-    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 8) {
-      setSwarmMaxDraft(String(effectiveSwarm.max_concurrency));
-      setSwarmError('最大并发需为 1–8 的整数');
+    if (
+      !Number.isSafeInteger(parsed) ||
+      parsed < MIN_MAX_CONCURRENT_JOBS ||
+      parsed > MAX_MAX_CONCURRENT_JOBS
+    ) {
+      setMaxConcurrentDraft(String(persistedMaxConcurrentJobs));
+      setMaxConcurrentError('最大并发任务数需为 1–10 的整数');
       return;
     }
-    if (parsed === effectiveSwarm.max_concurrency && parsed === swarmDraft.max_concurrency) {
-      setSwarmMaxDraft(String(parsed));
-      setSwarmError(null);
-      return;
+    setMaxConcurrentDraft(String(parsed));
+    setMaxConcurrentError(null);
+    if (parsed === persistedMaxConcurrentJobs) return;
+    try {
+      await onSaveSettings({ limits: { max_concurrent_jobs: parsed } });
+    } catch (err) {
+      setMaxConcurrentDraft(String(persistedMaxConcurrentJobs));
+      setMaxConcurrentError(`保存最大并发任务数失败：${errorMessage(err)}`);
     }
-    const next: SwarmConfig = { ...swarmDraft, max_concurrency: parsed };
-    setSwarmDraft(next);
-    setSwarmMaxDraft(String(parsed));
-    if (parsed === effectiveSwarm.max_concurrency) {
-      setSwarmError(null);
-      return;
-    }
-    await persistSwarm(next);
-  };
-
-  const handleSwarmStrictLockChange = (nextChecked: boolean) => {
-    const next: SwarmConfig = { ...swarmDraft, strict_file_lock: nextChecked };
-    setSwarmDraft(next);
-    if (nextChecked === effectiveSwarm.strict_file_lock) {
-      setSwarmError(null);
-      return;
-    }
-    void persistSwarm(next);
   };
 
   const parseTimeoutInteger = (raw: string): number | null => {
@@ -1414,83 +875,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     }
   };
 
-  const renderSchemaOption = (spec: AdapterOptionSpec) => {
-    const rawVal = optionDraft[spec.key] ?? spec.default;
-    const choices = Array.isArray(spec.choices) ? spec.choices : [];
-
-    if (spec.kind === 'boolean') {
-      const checked = rawVal === true;
-      return (
-        <SwitchRow
-          key={spec.key}
-          label={spec.label}
-          hint={spec.hint}
-          checked={checked}
-          onChange={(next) => handleOptionChange(spec.key, next)}
-        />
-      );
-    }
-
-    if (spec.kind === 'select' && choices.length > 0 && choices.length <= 3) {
-      const strVal =
-        typeof rawVal === 'string' && choices.some((choice) => choice.value === rawVal)
-          ? rawVal
-          : (choices[0]?.value ?? '');
-      return (
-        <InlineSegmentedRow
-          key={spec.key}
-          label={spec.label}
-          hint={spec.hint}
-          options={choices}
-          value={strVal}
-          onChange={(next) => handleOptionChange(spec.key, next)}
-        />
-      );
-    }
-
-    if (spec.kind === 'combobox') {
-      const strVal = typeof rawVal === 'string' ? rawVal : '';
-      const opts: ComboboxOption[] = choices.map((c) => ({
-        value: c.value,
-        label: c.label,
-      }));
-      return (
-        <div key={spec.key} className="flex items-center gap-3 px-3.5 py-2.5">
-          <div className="w-[72px] shrink-0">
-            <div className="text-xs font-medium text-ink-primary truncate">{spec.label}</div>
-          </div>
-          <OpticalCombobox
-            value={strVal}
-            onChange={(next) => handleOptionChange(spec.key, next)}
-            options={opts}
-            placeholder={spec.placeholder ?? '选择或输入'}
-            ariaLabel={spec.label}
-          />
-        </div>
-      );
-    }
-
-    const textVal = typeof rawVal === 'string' ? rawVal : '';
-    return (
-      <div key={spec.key} className="flex items-center gap-3 px-3.5 py-2.5">
-        <div className="w-[72px] shrink-0">
-          <div className="text-xs font-medium text-ink-primary truncate">{spec.label}</div>
-        </div>
-        <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
-          <input
-            type="text"
-            value={textVal}
-            onChange={(event) => handleOptionChange(spec.key, event.target.value)}
-            placeholder={spec.placeholder}
-            aria-label={spec.label}
-            spellCheck={false}
-            className="w-full rounded-opt-md bg-surface-2 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle focus:bg-surface-3 outline-none transition-colors duration-150"
-          />
-        </div>
-      </div>
-    );
-  };
-
   const defaultBackendOptions: ComboboxOption[] = useMemo(
     () => [
       { value: 'auto', label: '自动按优先级' },
@@ -1520,6 +904,53 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     ],
     [routingBackendOptions],
   );
+
+  const handleSelectBackend = (name: string) => {
+    setActiveBackend(name);
+    resetSecretDrafts();
+    routingDirtyRef.current = {
+      cheap: { backend: false, model: false },
+      strong: { backend: false, model: false },
+      ro: { backend: false, model: false },
+    };
+    defaultBackendDirtyRef.current = false;
+    setRoutingDraft(cloneRouting(effectiveRoutingRef.current));
+    setDefaultBackendDraft(defaultBackend);
+    setRoutingError(null);
+    setBackendError(null);
+  };
+
+  const handleToggleAddSecret = () => {
+    if (!addingSecret) {
+      setNewSecretKey(missingRequiredSpec?.key ?? backendSecrets[0]?.key ?? '');
+      setNewSecretLabel('');
+      setNewSecretValue('');
+      setEditingSlotId(null);
+      setEditSlotValue('');
+      setEditSlotLabel('');
+      setSecretError(null);
+      setAddingSecret(true);
+    } else {
+      resetSecretDrafts();
+    }
+  };
+
+  const handleToggleEditSlot = (slot: SecretSlot) => {
+    if (editingSlotId === slot.id) {
+      setEditingSlotId(null);
+      setEditSlotValue('');
+      setEditSlotLabel('');
+    } else {
+      setAddingSecret(false);
+      setNewSecretKey('');
+      setNewSecretLabel('');
+      setNewSecretValue('');
+      setEditingSlotId(slot.id);
+      setEditSlotLabel(slot.label);
+      setEditSlotValue('');
+      setSecretError(null);
+    }
+  };
 
   const renderedEditingLabel = (renderedEditingSlot?.label ?? '').trim();
   const editSlotLabelChanged = editSlotLabel.trim() !== renderedEditingLabel;
@@ -1565,803 +996,107 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           className="flex-1 min-h-0"
           viewportClassName="h-full px-4 py-5 space-y-6"
         >
-          {/* 01 // Backend Adapter, Models & Current-Backend Native Secret Table */}
-          <SectionBlock eyebrow="01 / 子代理与凭据">
-            {backends.length > 0 ? (
-              <div className="flex items-center justify-between gap-2 px-3 py-2">
-                <div
-                  ref={backendRailRef}
-                  onWheel={handleBackendWheel}
-                  role="tablist"
-                  aria-label="编辑目标后端"
-                  className="optical-scroll-viewport flex items-center gap-1 min-w-0 flex-1 overflow-x-auto"
-                >
-                  {backends.map((item) => (
-                    <button
-                      key={item.name}
-                      type="button"
-                      role="tab"
-                      className="optical-file-tab inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
-                      aria-selected={item.name === activeBackend}
-                      onClick={() => {
-                        setActiveBackend(item.name);
-                        resetSecretDrafts();
-                        routingDirtyRef.current = {
-                          cheap: { backend: false, model: false },
-                          strong: { backend: false, model: false },
-                          ro: { backend: false, model: false },
-                        };
-                        defaultBackendDirtyRef.current = false;
-                        setRoutingDraft(cloneRouting(effectiveRoutingRef.current));
-                        setDefaultBackendDraft(defaultBackend);
-                        setRoutingError(null);
-                        setBackendError(null);
-                      }}
-                    >
-                      <span
-                        className={`inline-block h-1.5 w-1.5 rounded-full ${
-                          item.enabled && item.available ? 'bg-status-success' : 'bg-ink-subtle'
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span>{item.name}</span>
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  disabled={modelsLoading || !activeBackend}
-                  onClick={() => {
-                    if (activeBackend) onRefreshModels(activeBackend);
-                  }}
-                  className="optical-btn-ghost shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium min-w-[60px] whitespace-nowrap cursor-pointer disabled:opacity-50"
-                >
-                  {modelsLoading ? '刷新中…' : '刷新模型'}
-                </button>
-              </div>
-            ) : (
-              <div className="px-3.5 py-3 text-xs text-ink-muted">暂无已配置后端</div>
-            )}
+          <BackendsCredentialsSection
+            backends={backends}
+            activeBackend={activeBackend}
+            onSelectBackend={handleSelectBackend}
+            backendRailRef={backendRailRef}
+            onBackendWheel={handleBackendWheel}
+            modelsLoading={modelsLoading}
+            onRefreshModels={onRefreshModels}
+            backend={backend}
+            activeSchema={activeSchema}
+            schemaOptions={schemaOptions}
+            optionDraft={optionDraft}
+            onOptionChange={handleOptionChange}
+            enabled={enabled}
+            onEnabledChange={setEnabled}
+            defaultModel={defaultModel}
+            onDefaultModelChange={setDefaultModel}
+            modelComboboxOptions={modelComboboxOptions}
+            supportsSecretSlots={supportsSecretSlots}
+            scopedSlots={scopedSlots}
+            secrets={secrets}
+            backendSecrets={backendSecrets}
+            secretKeyOptions={secretKeyOptions}
+            missingRequiredSpec={missingRequiredSpec}
+            osEnvDetectedKeys={osEnvDetectedKeys}
+            addingSecret={addingSecret}
+            onToggleAddSecret={handleToggleAddSecret}
+            newSecretKey={newSecretKey}
+            onNewSecretKeyChange={setNewSecretKey}
+            newSecretLabel={newSecretLabel}
+            onNewSecretLabelChange={setNewSecretLabel}
+            newSecretValue={newSecretValue}
+            onNewSecretValueChange={setNewSecretValue}
+            editingSlotId={editingSlotId}
+            onToggleEditSlot={handleToggleEditSlot}
+            editSlotValue={editSlotValue}
+            onEditSlotValueChange={setEditSlotValue}
+            editSlotLabel={editSlotLabel}
+            onEditSlotLabelChange={setEditSlotLabel}
+            busySecretId={busySecretId}
+            secretError={secretError}
+            saving={saving}
+            onAddSecretSlot={handleAddSecretSlot}
+            onUpdateSecretSlot={handleUpdateSecretSlot}
+            onActivateSecretSlot={handleActivateSecretSlot}
+            onDeleteSecretSlot={handleDeleteSecretSlot}
+            activeEditingSlot={activeEditingSlot}
+            renderedEditingSlot={renderedEditingSlot}
+            canSubmitEditSlot={canSubmitEditSlot}
+            backendError={backendError}
+            onSaveBackend={handleSaveBackend}
+          />
 
-            {backend ? (
-              <OpticalCollapse open contentKey={backend.name} allowOverflowWhenSettled>
-                <div className="divide-y divide-divider">
-                  <SwitchRow
-                    label={`启用 ${activeSchema?.display_name || backend.name}`}
-                    hint={backend.available ? `已就绪 · ${backend.type}` : (backend.reason ?? '未检测到 CLI')}
-                    checked={enabled}
-                    onChange={setEnabled}
-                  />
+          <ExecutionPolicySection
+            dispatchMode={dispatchMode}
+            applyPolicy={applyPolicy}
+            onSetModes={onSetModes}
+          />
 
-                  <div className="flex items-center gap-3 px-3.5 py-2.5">
-                    <div className="w-[72px] shrink-0">
-                      <div className="text-xs font-medium text-ink-primary">兜底模型</div>
-                      <div className="text-[10px] text-ink-subtle">留空/降级</div>
-                    </div>
-                    <OpticalCombobox
-                      value={defaultModel}
-                      onChange={setDefaultModel}
-                      options={modelComboboxOptions}
-                      placeholder="可选，路由未指定模型或降级时使用"
-                      ariaLabel="后端兜底模型"
-                      mono
-                      loading={modelsLoading}
-                      onRefresh={() => onRefreshModels(backend.name)}
-                    />
-                  </div>
+          <RoutingTimeoutsSection
+            effectiveRouting={effectiveRouting}
+            routingDraft={routingDraft}
+            onRouteBackendDraftChange={handleRouteBackendDraftChange}
+            onCommitRouteBackend={commitRouteBackend}
+            onRouteModelDraftChange={handleRouteModelDraftChange}
+            onCommitRouteModel={commitRouteModel}
+            fallbackBackendName={fallbackBackendName}
+            buildModelOptions={buildModelOptions}
+            routingBackendOptions={routingBackendOptions}
+            roRoutingBackendOptions={roRoutingBackendOptions}
+            defaultBackendDraft={defaultBackendDraft}
+            onDefaultBackendDraftChange={handleDefaultBackendDraftChange}
+            onCommitDefaultBackend={commitDefaultBackend}
+            defaultBackendOptions={defaultBackendOptions}
+            routingError={routingError}
+            modelsLoading={modelsLoading}
+            onRefreshModels={onRefreshModels}
+            persistedIdleTimeout={persistedIdleTimeout}
+            persistedHardTimeout={persistedHardTimeout}
+            idleTimeoutDraft={idleTimeoutDraft}
+            onIdleTimeoutDraftChange={setIdleTimeoutDraft}
+            idleTimeoutError={idleTimeoutError}
+            onIdleTimeoutErrorChange={setIdleTimeoutError}
+            onCommitIdleTimeout={commitIdleTimeout}
+            onApplyIdleTimeoutPreset={applyIdleTimeoutPreset}
+            hardTimeoutDraft={hardTimeoutDraft}
+            onHardTimeoutDraftChange={setHardTimeoutDraft}
+            hardTimeoutError={hardTimeoutError}
+            onHardTimeoutErrorChange={setHardTimeoutError}
+            onCommitHardTimeout={commitHardTimeout}
+            onApplyHardTimeoutPreset={applyHardTimeoutPreset}
+            timeoutConflict={timeoutConflict}
+            saving={saving}
+            maxConcurrentDraft={maxConcurrentDraft}
+            onMaxConcurrentDraftChange={setMaxConcurrentDraft}
+            maxConcurrentError={maxConcurrentError}
+            onMaxConcurrentErrorChange={setMaxConcurrentError}
+            onCommitMaxConcurrentJobs={commitMaxConcurrentJobs}
+          />
 
-                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-ink-primary">缓存软时限</div>
-                      {warmTtlError ? (
-                        <div
-                          role="alert"
-                          className="mt-0.5 text-[11px] text-status-danger truncate"
-                        >
-                          {warmTtlError}
-                        </div>
-                      ) : (
-                        <div className="mt-0.5 text-[11px] text-ink-muted truncate">
-                          自动续写旧会话的时间窗；填 0 关闭，默认 20 分钟
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <div className="optical-prism prism-focus-within rounded-opt-md">
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          pattern="[0-9]*"
-                          placeholder="20"
-                          value={warmTtlDraft}
-                          onChange={(e) => {
-                            setWarmTtlDraft(e.target.value);
-                            if (warmTtlError) setWarmTtlError(null);
-                          }}
-                          aria-label="缓存软时限分钟数"
-                          className="w-[56px] rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
-                        />
-                      </div>
-                      <span className="text-[11px] text-ink-muted">分钟</span>
-                    </div>
-                  </div>
-
-                  {!activeSchema ? (
-                    <div className="px-3.5 py-2.5 text-[11px] text-ink-subtle leading-relaxed">
-                      未获取到该后端的适配器选项元数据，暂不展示或猜测其私有选项。
-                    </div>
-                  ) : schemaOptions.length > 0 ? (
-                    schemaOptions.map((spec) => renderSchemaOption(spec))
-                  ) : (
-                    <div className="px-3.5 py-2.5 text-[11px] text-ink-subtle leading-relaxed">
-                      该适配器未声明可配置选项。
-                    </div>
-                  )}
-
-                  {/* Rewritten Local Secret Vault UI: zero duplicate placeholder rows, multi-slot relay + custom env keys */}
-                  <div className="px-3.5 py-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-xs font-medium text-ink-primary whitespace-nowrap">
-                          本地密钥
-                        </span>
-                        {supportsSecretSlots && scopedSlots.length > 0 ? (
-                          <span className="text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
-                            已存 {scopedSlots.length} 把
-                          </span>
-                        ) : null}
-                      </div>
-                      {supportsSecretSlots ? (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => {
-                            if (!addingSecret) {
-                              setNewSecretKey(
-                                missingRequiredSpec?.key ?? backendSecrets[0]?.key ?? '',
-                              );
-                              setNewSecretLabel('');
-                              setNewSecretValue('');
-                              setEditingSlotId(null);
-                              setEditSlotValue('');
-                              setEditSlotLabel('');
-                              setSecretError(null);
-                              setAddingSecret(true);
-                            } else {
-                              resetSecretDrafts();
-                            }
-                          }}
-                          className="optical-btn-ghost rounded-full px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                        >
-                          {addingSecret ? '收起' : '+ 添加密钥'}
-                        </button>
-                      ) : null}
-                    </div>
-
-                    {secretError ? (
-                      <div
-                        role="alert"
-                        className="mt-2 rounded-opt-md bg-surface-2 px-2.5 py-2 text-[11px] text-status-danger leading-relaxed"
-                      >
-                        {secretError}
-                      </div>
-                    ) : null}
-
-                    {!activeSchema ? (
-                      <div className="mt-2 rounded-opt-md bg-surface-2 px-2.5 py-2 text-[11px] text-ink-subtle leading-relaxed">
-                        未获取到该后端的凭据元数据，无法推断所需环境变量；可手动添加或管理已有密钥槽位。
-                      </div>
-                    ) : null}
-
-                    {!supportsSecretSlots ? (
-                      <div className="mt-2 space-y-1.5">
-                        <div className="rounded-opt-md bg-surface-2 px-2.5 py-2 text-[11px] text-status-warning leading-relaxed">
-                          后台服务尚未加载新版多密钥模块，请重启 Antigravity 后再管理密钥。
-                        </div>
-                        {backendSecrets.map((spec) => {
-                          const st = secrets[spec.key];
-                          const ok = st?.configured === true;
-                          return (
-                            <div
-                              key={spec.key}
-                              className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span
-                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                    ok ? 'bg-status-success' : 'bg-ink-subtle'
-                                  }`}
-                                  aria-hidden="true"
-                                />
-                                <span className="font-mono text-[11px] text-ink-primary truncate">
-                                  {spec.key}
-                                </span>
-                              </div>
-                              <span className="text-[10px] text-ink-muted whitespace-nowrap">
-                                {ok ? (st?.source === 'vault' ? '本地已存' : '环境变量') : '未配置'}
-                              </span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <>
-                        {/* Smooth collapsible Add Secret form (spacing strictly inside so closing never jumps) */}
-                        <OpticalCollapse open={addingSecret} allowOverflowWhenSettled>
-                          <div className="pt-2.5">
-                            <div className="rounded-opt-md bg-surface-2 p-2.5 space-y-2">
-                              <div className="flex items-center gap-2">
-                                <OpticalCombobox
-                                  value={newSecretKey}
-                                  onChange={(v) => setNewSecretKey(v.toUpperCase())}
-                                  options={secretKeyOptions}
-                                  placeholder={
-                                    secretKeyOptions.length > 0 ? '选择预设或输入环境变量名' : '输入环境变量名'
-                                  }
-                                  ariaLabel="凭据环境变量名"
-                                  mono
-                                />
-                                <div className="optical-prism prism-focus-within rounded-opt-md w-[88px] shrink-0">
-                                  <input
-                                    type="text"
-                                    value={newSecretLabel}
-                                    onChange={(e) => setNewSecretLabel(e.target.value)}
-                                    placeholder="别名(选填)"
-                                    aria-label="密钥别名"
-                                    maxLength={24}
-                                    className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
-                                  />
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-2">
-                                <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
-                                  <input
-                                    type="password"
-                                    value={newSecretValue}
-                                    onChange={(e) => setNewSecretValue(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter' && newSecretKey.trim() && newSecretValue.trim()) {
-                                        e.preventDefault();
-                                        void handleAddSecretSlot();
-                                      }
-                                    }}
-                                    placeholder="粘贴 API Key（仅存本机，不回显）"
-                                    aria-label="粘贴 API Key"
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
-                                  />
-                                </div>
-                                <button
-                                  type="button"
-                                  disabled={
-                                    saving ||
-                                    busySecretId === '__add__' ||
-                                    !newSecretKey.trim() ||
-                                    !newSecretValue.trim()
-                                  }
-                                  onClick={() => void handleAddSecretSlot()}
-                                  className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                                >
-                                  {busySecretId === '__add__' ? '写入中…' : '添加'}
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        </OpticalCollapse>
-
-                        {/* Saved vault slots ONLY (zero duplicate unconfigured placeholder rows) */}
-                        <div className="mt-2 space-y-1.5">
-                          {scopedSlots.map((slot) => {
-                            const isEditing = editingSlotId === slot.id;
-                            const isBusy = saving || busySecretId === slot.id;
-
-                            return (
-                              <div
-                                key={slot.id}
-                                className="flex items-center justify-between gap-2 rounded-opt-md bg-surface-2 px-2.5 py-2"
-                              >
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <span
-                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                      slot.active ? 'bg-status-success' : 'bg-ink-subtle'
-                                    }`}
-                                    title={slot.active ? '当前生效' : '备用'}
-                                    aria-hidden="true"
-                                  />
-                                  <div className="min-w-0 flex items-baseline gap-1.5">
-                                    <span className="text-[11px] font-medium text-ink-primary truncate shrink-0 max-w-[84px]">
-                                      {slot.label}
-                                    </span>
-                                    <span
-                                      className="font-mono text-[10px] text-ink-muted truncate"
-                                      title={slot.env_key}
-                                    >
-                                      {slot.env_key}
-                                    </span>
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-1 shrink-0">
-                                  {!slot.active ? (
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => void handleActivateSecretSlot(slot.id)}
-                                      className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
-                                    >
-                                      启用
-                                    </button>
-                                  ) : null}
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => {
-                                      if (isEditing) {
-                                        setEditingSlotId(null);
-                                        setEditSlotValue('');
-                                        setEditSlotLabel('');
-                                      } else {
-                                        setAddingSecret(false);
-                                        setNewSecretKey('');
-                                        setNewSecretLabel('');
-                                        setNewSecretValue('');
-                                        setEditingSlotId(slot.id);
-                                        setEditSlotLabel(slot.label);
-                                        setEditSlotValue('');
-                                        setSecretError(null);
-                                      }
-                                    }}
-                                    className="optical-btn-ghost rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50"
-                                  >
-                                    {isEditing ? '收起' : '更新'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => void handleDeleteSecretSlot(slot.id)}
-                                    title={`删除 ${slot.label}（${slot.env_key}）`}
-                                    className="optical-btn-ghost rounded-full px-1.5 py-0.5 text-[10px] text-status-danger cursor-pointer disabled:opacity-50"
-                                  >
-                                    删除
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          })}
-
-                          {scopedSlots.length === 0 && !addingSecret ? (
-                            <div className="text-[11px] text-ink-subtle py-1 leading-relaxed">
-                              {osEnvDetectedKeys.length > 0
-                                ? `已检测到系统环境变量 ${osEnvDetectedKeys.join('、')}；如需多账号接力可点击右上角「+ 添加密钥」`
-                                : missingRequiredSpec
-                                  ? `${activeSchema?.display_name || backend.name} 无头模式需先点击右上角「+ 添加密钥」配置 ${missingRequiredSpec.label}`
-                                  : '暂无本机已存密钥，点击右上角「+ 添加密钥」即可添加'}
-                            </div>
-                          ) : null}
-                        </div>
-
-                        {/* Inline update drawer for a selected slot */}
-                        <OpticalCollapse open={Boolean(activeEditingSlot)}>
-                          {renderedEditingSlot ? (
-                            <div className="pt-2">
-                              <div className="rounded-opt-md bg-surface-2 p-2 flex items-center gap-2">
-                                <div className="optical-prism prism-focus-within rounded-opt-md w-[80px] shrink-0">
-                                  <input
-                                    type="text"
-                                    value={editSlotLabel}
-                                    onChange={(e) => setEditSlotLabel(e.target.value)}
-                                    placeholder="别名（留空清除）"
-                                    aria-label="更新别名"
-                                    maxLength={24}
-                                    className="w-full rounded-opt-md bg-surface-3 px-2 py-1.5 text-[11px] text-ink-primary placeholder:text-ink-subtle outline-none"
-                                  />
-                                </div>
-                                <div className="optical-prism prism-focus-within rounded-opt-md flex-1 min-w-0">
-                                  <input
-                                    type="password"
-                                    value={editSlotValue}
-                                    onChange={(e) => setEditSlotValue(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter' && canSubmitEditSlot) {
-                                        e.preventDefault();
-                                        void handleUpdateSecretSlot(renderedEditingSlot.id);
-                                      }
-                                    }}
-                                    placeholder={`新 ${renderedEditingSlot.env_key}（留空仅改别名）`}
-                                    aria-label={`更新 ${renderedEditingSlot.env_key}`}
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    className="w-full rounded-opt-md bg-surface-3 px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-subtle outline-none"
-                                  />
-                                </div>
-                                <button
-                                  type="button"
-                                  disabled={
-                                    saving ||
-                                    busySecretId === renderedEditingSlot.id ||
-                                    !canSubmitEditSlot
-                                  }
-                                  onClick={() => void handleUpdateSecretSlot(renderedEditingSlot.id)}
-                                  className="optical-btn-primary shrink-0 rounded-full px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                                >
-                                  保存
-                                </button>
-                              </div>
-                            </div>
-                          ) : null}
-                        </OpticalCollapse>
-                      </>
-                    )}
-                  </div>
-
-                  {backendError ? (
-                    <div
-                      role="alert"
-                      className="px-3.5 py-2 text-[11px] text-status-danger leading-relaxed"
-                    >
-                      {backendError}
-                    </div>
-                  ) : null}
-
-                  <div className="flex items-center justify-end px-3.5 py-3">
-                    <button
-                      type="button"
-                      className="optical-btn-primary rounded-full px-4 py-1.5 text-xs font-medium min-w-[104px] whitespace-nowrap cursor-pointer disabled:opacity-50"
-                      disabled={saving}
-                      onClick={() => void handleSaveBackend()}
-                    >
-                      {saving ? '保存中…' : '保存后端设置'}
-                    </button>
-                  </div>
-                </div>
-              </OpticalCollapse>
-            ) : null}
-          </SectionBlock>
-
-          {/* 02 // Execution Policy */}
-          <SectionBlock eyebrow="02 / 执行策略">
-            <div>
-              <InlineSegmentedRow
-                label="任务分发"
-                footerHint={activeDispatchDesc}
-                options={TASK_DISPATCH_OPTIONS}
-                value={dispatchValue}
-                onChange={(next) => {
-                  if (next === 'manual') {
-                    void onSetModes({ dispatch_mode: 'manual' });
-                  } else {
-                    void onSetModes({ dispatch_mode: 'auto', delegation_level: next });
-                  }
-                }}
-              />
-
-              <div className="border-t border-divider">
-                <InlineSegmentedRow
-                  label="验收策略"
-                  footerHint={activeAcceptanceDesc}
-                  options={ACCEPTANCE_POLICY_OPTIONS}
-                  value={acceptancePolicyValue}
-                  onChange={(next) => {
-                    void onSetModes({ acceptance_policy: next });
-                  }}
-                />
-              </div>
-
-              <div className="border-t border-divider">
-                <InlineSegmentedRow
-                  label="变更合入"
-                  footerHint={activeApplyDesc}
-                  options={APPLY_POLICY_OPTIONS}
-                  value={applyPolicy}
-                  onChange={(next) => {
-                    void onSetModes({ apply_policy: next });
-                  }}
-                />
-              </div>
-            </div>
-          </SectionBlock>
-
-          {/* 03 // Task Routing Table & Dual-Clock Watchdog */}
-          <SectionBlock eyebrow="03 / 任务路由与超时">
-            {(
-              [
-                { slot: 'cheap', label: '轻任务' },
-                { slot: 'strong', label: '重任务' },
-                { slot: 'ro', label: '只读调研' },
-              ] as const
-            ).map(({ slot, label }) => {
-              const committedEntry = effectiveRouting[slot];
-              const entry = routingDraft[slot] ?? committedEntry;
-              const isFollowCheap = slot === 'ro' && entry.backend === 'follow_cheap';
-              const modelTargetBackend =
-                committedEntry.backend !== 'auto' && committedEntry.backend !== 'follow_cheap'
-                  ? committedEntry.backend
-                  : fallbackBackendName;
-              const slotModelOptions = modelTargetBackend ? buildModelOptions(modelTargetBackend) : [];
-              return (
-                <div key={slot} className="px-3.5 py-3 space-y-2">
-                  <div className="flex items-center gap-3">
-                    <div className="w-[76px] shrink-0 text-xs font-medium text-ink-primary">
-                      {label}
-                    </div>
-                    <OpticalCombobox
-                      value={entry.backend}
-                      onChange={(value) => handleRouteBackendDraftChange(slot, value)}
-                      onCommit={(value) => void commitRouteBackend(slot, value)}
-                      options={slot === 'ro' ? roRoutingBackendOptions : routingBackendOptions}
-                      ariaLabel={`${label}路由后端`}
-                    />
-                  </div>
-                  <OpticalCollapse open={!isFollowCheap} allowOverflowWhenSettled>
-                    <div className="flex items-center gap-3">
-                      <div className="w-[76px] shrink-0 text-[11px] text-ink-muted">
-                        模型
-                      </div>
-                      <OpticalCombobox
-                        value={entry.model}
-                        onChange={(value) => handleRouteModelDraftChange(slot, value)}
-                        onCommit={(value) => void commitRouteModel(slot, value)}
-                        options={slotModelOptions}
-                        placeholder={
-                          modelTargetBackend
-                            ? `跟随 ${modelTargetBackend} 兜底模型`
-                            : '选择或输入模型（留空走兜底）'
-                        }
-                        ariaLabel={`${label}路由模型`}
-                        mono
-                        loading={modelsLoading}
-                        onRefresh={
-                          modelTargetBackend ? () => onRefreshModels(modelTargetBackend) : undefined
-                        }
-                      />
-                    </div>
-                  </OpticalCollapse>
-                </div>
-              );
-            })}
-
-            <div className="flex items-center gap-3 px-3.5 py-3">
-              <div className="w-[76px] shrink-0 text-xs font-medium text-ink-primary">
-                兜底代理
-              </div>
-              <OpticalCombobox
-                value={defaultBackendDraft}
-                onChange={handleDefaultBackendDraftChange}
-                onCommit={(value) => void commitDefaultBackend(value)}
-                options={defaultBackendOptions}
-                ariaLabel="兜底代理后端"
-              />
-            </div>
-
-            {routingError ? (
-              <div
-                role="alert"
-                className="px-3.5 py-2 text-[11px] text-status-danger leading-relaxed"
-              >
-                {routingError}
-              </div>
-            ) : null}
-
-            <div className="px-3.5 py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-ink-primary">静音超时</div>
-                  <div className="text-[10px] text-ink-subtle truncate">无输出卡死自动回收（0=不限）</div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  {IDLE_TIMEOUT_PRESETS.map((sec) => {
-                    const active = persistedIdleTimeout === sec;
-                    return (
-                      <button
-                        key={sec}
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void applyIdleTimeoutPreset(sec)}
-                        title={sec === 0 ? '0 = 不限（关闭静默看门狗）' : `${sec} 秒`}
-                        className={`${
-                          active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
-                        } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
-                      >
-                        {sec === 0 ? '不限' : `${sec}s`}
-                      </button>
-                    );
-                  })}
-                  <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      value={idleTimeoutDraft}
-                      onChange={(e) => {
-                        setIdleTimeoutDraft(e.target.value);
-                        if (idleTimeoutError) setIdleTimeoutError(null);
-                      }}
-                      onBlur={() => void commitIdleTimeout(idleTimeoutDraft)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.currentTarget.blur();
-                        }
-                      }}
-                      aria-label="静音超时秒数"
-                      className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
-                    />
-                  </div>
-                  <span className="text-[10px] font-mono text-ink-subtle">s</span>
-                </div>
-              </div>
-              {idleTimeoutError ? (
-                <div
-                  role="alert"
-                  className="mt-1.5 text-right text-[10px] text-status-danger leading-relaxed"
-                >
-                  {idleTimeoutError}
-                </div>
-              ) : null}
-            </div>
-
-            <div className="px-3.5 py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-ink-primary">总时长上限</div>
-                  <div className="text-[10px] text-ink-subtle truncate">单任务限时（0=不限）</div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  {HARD_TIMEOUT_PRESETS.map((sec) => {
-                    const active = persistedHardTimeout === sec;
-                    return (
-                      <button
-                        key={sec}
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void applyHardTimeoutPreset(sec)}
-                        title={sec === 0 ? '0 = 不限（仅静默看门狗）' : `${sec} 秒`}
-                        className={`${
-                          active ? 'optical-btn-tonal text-ink-primary' : 'optical-btn-ghost text-ink-muted'
-                        } rounded-full px-2 py-0.5 text-[10px] font-mono optical-tabular cursor-pointer disabled:opacity-50`}
-                      >
-                        {sec === 0 ? '不限' : `${sec}s`}
-                      </button>
-                    );
-                  })}
-                  <div className="optical-prism prism-focus-within rounded-opt-md w-[58px] ml-0.5">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      value={hardTimeoutDraft}
-                      onChange={(e) => {
-                        setHardTimeoutDraft(e.target.value);
-                        if (hardTimeoutError) setHardTimeoutError(null);
-                      }}
-                      onBlur={() => void commitHardTimeout(hardTimeoutDraft)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.currentTarget.blur();
-                        }
-                      }}
-                      aria-label="总时长上限秒数"
-                      className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none"
-                    />
-                  </div>
-                  <span className="text-[10px] font-mono text-ink-subtle">s</span>
-                </div>
-              </div>
-              {hardTimeoutError ? (
-                <div
-                  role="alert"
-                  className="mt-1.5 text-right text-[10px] text-status-danger leading-relaxed"
-                >
-                  {hardTimeoutError}
-                </div>
-              ) : null}
-            </div>
-
-            {timeoutConflict ? (
-              <div
-                role="alert"
-                className="px-3.5 py-2.5 text-[11px] text-status-warning leading-relaxed"
-              >
-                {timeoutConflict}
-              </div>
-            ) : null}
-          </SectionBlock>
-
-          {/* 04 // Swarm Coordination */}
-          <SectionBlock eyebrow="04 / Swarm 协同">
-            {dispatchMode === 'manual' ? (
-              <div className="px-3.5 py-2 text-[11px] text-ink-subtle leading-relaxed">
-                当前为手动分发模式，切换至自动档位后 Swarm 协同生效
-              </div>
-            ) : null}
-
-            <InlineSegmentedRow
-              label="Swarm 强度"
-              hint="自动分发时并行拆解并执行子任务"
-              options={SWARM_INTENSITY_OPTIONS}
-              value={swarmDraft.intensity}
-              onChange={(next) => handleSwarmIntensityChange(next)}
-            />
-
-            <div className="px-3.5 py-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-ink-primary">最大并发</div>
-                  <div className="text-[10px] text-ink-subtle truncate">
-                    {swarmDraft.intensity === 'off'
-                      ? '关闭 Swarm 后可开启并调整（1–8）'
-                      : '同时运行的 Swarm 子任务上限（1–8）'}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <div className="optical-prism prism-focus-within rounded-opt-md w-[52px]">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      value={swarmMaxDraft}
-                      disabled={saving || swarmDraft.intensity === 'off'}
-                      onChange={(e) => {
-                        setSwarmMaxDraft(e.target.value);
-                        if (swarmError) setSwarmError(null);
-                      }}
-                      onBlur={() => void commitSwarmMaxConcurrency(swarmMaxDraft)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.currentTarget.blur();
-                        }
-                      }}
-                      aria-label="Swarm 最大并发"
-                      className="w-full rounded-opt-md bg-surface-2 px-2 py-1 text-[11px] font-mono optical-tabular text-right text-ink-primary focus:bg-surface-3 outline-none disabled:opacity-50"
-                    />
-                  </div>
-                  <span className="text-[10px] font-mono text-ink-subtle">路</span>
-                </div>
-              </div>
-            </div>
-
-            <SwitchRow
-              label="写文件冲突保护"
-              hint="执行前校验并行任务的修改目标，拦截重叠写操作以避免冲突"
-              checked={swarmDraft.strict_file_lock}
-              onChange={(next) => handleSwarmStrictLockChange(next)}
-            />
-
-            {swarmError ? (
-              <div
-                role="alert"
-                className="px-3.5 py-2 text-[11px] text-status-danger leading-relaxed"
-              >
-                {swarmError}
-              </div>
-            ) : null}
-          </SectionBlock>
-
-          {/* 05 // 4D Optical Appearance */}
-          <SectionBlock eyebrow="05 / 外观">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
-              <div className="shrink-0 text-xs font-medium text-ink-primary whitespace-nowrap">主题色板</div>
-              <OpticalSegmentedControl
-                options={THEME_OPTIONS}
-                value={config.theme}
-                onChange={(value) => updateConfig({ theme: value })}
-                ariaLabel="主题"
-                tabClassName="px-2.5 py-1 text-[11px]"
-              />
-            </div>
-            <SwitchRow
-              label="色散棱镜"
-              hint={config.prism === 'on' ? '光谱色散' : 'APO 单色'}
-              checked={config.prism === 'on'}
-              onChange={(next) => updateConfig({ prism: next ? 'on' : 'apo' })}
-            />
-            <SwitchRow
-              label="流光呼吸"
-              hint={config.ambient === 'on' ? '聚焦呼吸光效' : '仅悬停聚光'}
-              checked={config.ambient === 'on'}
-              onChange={(next) => updateConfig({ ambient: next ? 'on' : 'off' })}
-            />
-          </SectionBlock>
+          <AppearanceSection />
         </OpticalScrollArea>
       </aside>
     </>

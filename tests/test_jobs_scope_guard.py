@@ -54,8 +54,8 @@ class TestChangeFingerprintScope(unittest.TestCase):
             fp = jobs._apply_change_fingerprint(ro_job, raw_changes)
             self.assertIsNotNone(fp)
             self.assertNotIn("out_of_scope_files", ro_job)
-            self.assertNotIn("OUT_OF_SCOPE_EDIT", fp["flags"])
-            self.assertEqual(fp["out_of_scope_files"], [])
+            self.assertNotIn("flags", fp)
+            self.assertNotIn("out_of_scope_files", fp)
 
             rw_job = {
                 "job_id": "job_rw",
@@ -66,7 +66,7 @@ class TestChangeFingerprintScope(unittest.TestCase):
             fp_rw = jobs._apply_change_fingerprint(rw_job, raw_changes)
             self.assertIsNotNone(fp_rw)
             self.assertEqual(rw_job.get("out_of_scope_files"), ["extra.txt"])
-            self.assertIn("OUT_OF_SCOPE_EDIT", fp_rw["flags"])
+            self.assertNotIn("flags", fp_rw)
 
             handed_job = {
                 "job_id": "job_handed",
@@ -124,7 +124,7 @@ class TestApplyScopeGuard(unittest.TestCase):
             saved = jobs.load_job(job["job_id"], data)
             self.assertEqual(saved["status"], "completed")
 
-    def test_forced_apply_clears_out_of_scope_error_code_and_sets_override(self) -> None:
+    def test_forced_apply_sets_and_clears_out_of_scope_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             data = base / "data"
@@ -139,7 +139,6 @@ class TestApplyScopeGuard(unittest.TestCase):
                 wt,
                 job_id="job_force_apply",
                 prompt_files=["allowed.txt"],
-                error_code="OUT_OF_SCOPE_EDIT",
                 out_of_scope_files=["extra.txt"],
                 warning="blocked",
             )
@@ -160,7 +159,6 @@ class TestApplyScopeGuard(unittest.TestCase):
             self.assertIs(result.get("out_of_scope_override"), True)
             self.assertIn("extra.txt", result.get("out_of_scope_files") or [])
             saved = jobs.load_job(job["job_id"], data)
-            self.assertNotIn("error_code", saved)
             self.assertIs(saved.get("out_of_scope_override"), True)
 
             # A later out-of-scope-free forced apply must not keep stale override.

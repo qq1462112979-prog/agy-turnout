@@ -4,15 +4,8 @@ import {
   type LogDiffViewerProps,
   type ViewerTab,
 } from './LogDiffViewer';
-import type {
-  DiffResponse,
-  JobRecord,
-  LogEvent,
-  SwarmSummary,
-  UiStateResponse,
-} from '../types';
+import type { DiffResponse, JobRecord, LogEvent } from '../types';
 import {
-  type AcceptanceBadge,
   canApplyJob,
   canDiscardJob,
   canUndoJob,
@@ -22,48 +15,22 @@ import {
   formatElapsed,
   formatErrorBadge,
   formatShortId,
-  formatSwarmIntensity,
   formatTokens,
   formatTps,
   getAcceptanceBadgeClass,
-  getAcceptanceBadges,
   getJobCacheHitRate,
   getJobCacheReadTokens,
   getJobNonCacheTokens,
+  getJobVerifyBadges,
   getStatusMeta,
-  getSwarmRiskBadges,
   isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
 
 const STALL_THRESHOLD_MS = 45_000;
 
-function mergeJobRiskBadges(jobs: JobRecord[]): AcceptanceBadge[] {
-  const seen = new Set<string>();
-  const badges: AcceptanceBadge[] = [];
-  for (const job of jobs) {
-    for (const badge of getAcceptanceBadges(job)) {
-      if (seen.has(badge.key)) continue;
-      seen.add(badge.key);
-      badges.push(badge);
-    }
-  }
-  return badges;
-}
-
-export interface ActiveSwarmWave {
-  swarmId: string;
-  summary?: SwarmSummary;
-  jobs: JobRecord[];
-  activeCount: number;
-  runningCount: number;
-  queuedCount: number;
-  completedCount: number;
-}
-
 export interface MonitorPartition {
-  activeSwarms: ActiveSwarmWave[];
-  standaloneActiveJobs: JobRecord[];
+  activeJobs: JobRecord[];
   actionableJobs: JobRecord[];
   recentFinishedJobs: JobRecord[];
   activeCount: number;
@@ -72,7 +39,7 @@ export interface MonitorPartition {
 }
 
 function isActiveJob(job: JobRecord): boolean {
-  return job.status === 'running' || job.status === 'queued';
+  return job.status === 'running';
 }
 
 function isActionableJob(job: JobRecord): boolean {
@@ -93,107 +60,22 @@ function jobRecencyMs(job: JobRecord): number {
   return finished || created;
 }
 
-function orderWaveJobs(jobs: JobRecord[]): JobRecord[] {
-  const newestFirst = (list: JobRecord[]): JobRecord[] =>
-    [...list].sort((a, b) => jobRecencyMs(b) - jobRecencyMs(a));
-  return [
-    ...newestFirst(jobs.filter((job) => job.status === 'running')),
-    ...newestFirst(jobs.filter((job) => job.status === 'queued')),
-    ...newestFirst(jobs.filter((job) => job.status !== 'running' && job.status !== 'queued')),
-  ];
-}
-
-export function partitionMonitorJobs(jobs: JobRecord[], swarms: SwarmSummary[]): MonitorPartition {
-  const swarmById = new Map<string, SwarmSummary>();
-  for (const swarm of swarms ?? []) {
-    if (swarm?.swarm_id) swarmById.set(swarm.swarm_id, swarm);
-  }
-
-  const swarmJobCounts = new Map<string, number>();
-  const jobsBySwarm = new Map<string, JobRecord[]>();
-  for (const job of jobs) {
-    const sid = typeof job.swarm_id === 'string' ? job.swarm_id.trim() : '';
-    if (!sid) continue;
-    swarmJobCounts.set(sid, (swarmJobCounts.get(sid) ?? 0) + 1);
-    const existing = jobsBySwarm.get(sid);
-    if (existing) existing.push(job);
-    else jobsBySwarm.set(sid, [job]);
-  }
-
-  const shouldGroupSwarm = (sid: string): boolean => {
-    if ((swarmJobCounts.get(sid) ?? 0) >= 2) return true;
-    const summary = swarmById.get(sid);
-    const totalFromSummary =
-      typeof summary?.total_jobs === 'number' && Number.isFinite(summary.total_jobs)
-        ? summary.total_jobs
-        : 0;
-    return totalFromSummary > 1;
-  };
-
-  const runningJobs: JobRecord[] = [];
-  const queuedJobs: JobRecord[] = [];
-  for (const job of jobs) {
-    if (job.status === 'running') runningJobs.push(job);
-    else if (job.status === 'queued') queuedJobs.push(job);
-  }
-  const activeJobIds = new Set<string>();
-  for (const job of runningJobs) activeJobIds.add(job.job_id);
-  for (const job of queuedJobs) activeJobIds.add(job.job_id);
-  const activeCount = runningJobs.length + queuedJobs.length;
-
-  const activeSwarmIds: string[] = [];
-  const seenSwarmIds = new Set<string>();
-  for (const job of jobs) {
-    if (!activeJobIds.has(job.job_id)) continue;
-    const sid = typeof job.swarm_id === 'string' ? job.swarm_id.trim() : '';
-    if (!sid || seenSwarmIds.has(sid)) continue;
-    if (!jobsBySwarm.has(sid)) continue;
-    if (!shouldGroupSwarm(sid)) continue;
-    seenSwarmIds.add(sid);
-    activeSwarmIds.push(sid);
-  }
-
-  const activeSwarmJobIds = new Set<string>();
-  const activeSwarms: ActiveSwarmWave[] = activeSwarmIds.map((swarmId) => {
-    const ordered = orderWaveJobs(jobsBySwarm.get(swarmId) ?? []);
-    let runningCount = 0;
-    let queuedCount = 0;
-    let completedCount = 0;
-    for (const job of ordered) {
-      activeSwarmJobIds.add(job.job_id);
-      if (job.status === 'running') runningCount += 1;
-      else if (job.status === 'queued') queuedCount += 1;
-      else if (job.status === 'completed') completedCount += 1;
-    }
-    return {
-      swarmId,
-      summary: swarmById.get(swarmId),
-      jobs: ordered,
-      activeCount: runningCount + queuedCount,
-      runningCount,
-      queuedCount,
-      completedCount,
-    };
-  });
-
-  const standaloneActiveJobs = [...runningJobs, ...queuedJobs].filter(
-    (job) => !activeSwarmJobIds.has(job.job_id),
-  );
+export function partitionMonitorJobs(jobs: JobRecord[]): MonitorPartition {
+  const runningJobs = jobs
+    .filter((job) => job.status === 'running')
+    .sort((a, b) => jobRecencyMs(b) - jobRecencyMs(a));
+  const activeJobIds = new Set(runningJobs.map((job) => job.job_id));
+  const activeCount = runningJobs.length;
+  const activeJobs = runningJobs;
 
   const actionableJobs = jobs.filter(
-    (job) =>
-      !activeJobIds.has(job.job_id) &&
-      !activeSwarmJobIds.has(job.job_id) &&
-      isActionableJob(job),
+    (job) => !activeJobIds.has(job.job_id) && isActionableJob(job),
   );
   const actionableIds = new Set(actionableJobs.map((job) => job.job_id));
 
   const recentFinishedJobs = jobs
     .filter(
-      (job) =>
-        !activeJobIds.has(job.job_id) &&
-        !activeSwarmJobIds.has(job.job_id) &&
-        !actionableIds.has(job.job_id),
+      (job) => !activeJobIds.has(job.job_id) && !actionableIds.has(job.job_id),
     )
     .sort((a, b) => jobRecencyMs(b) - jobRecencyMs(a))
     .slice(0, 3);
@@ -205,26 +87,18 @@ export function partitionMonitorJobs(jobs: JobRecord[], swarms: SwarmSummary[]):
     seenVisible.add(job.job_id);
     visibleJobIds.push(job.job_id);
   };
-  for (const job of runningJobs) pushVisible(job);
-  for (const job of queuedJobs) pushVisible(job);
-  for (const wave of activeSwarms) {
-    for (const job of wave.jobs) {
-      if (!activeJobIds.has(job.job_id)) pushVisible(job);
-    }
-  }
+  for (const job of activeJobs) pushVisible(job);
   for (const job of actionableJobs) pushVisible(job);
   for (const job of recentFinishedJobs) pushVisible(job);
 
   const defaultFocusJobId =
     runningJobs[0]?.job_id ??
-    queuedJobs[0]?.job_id ??
     actionableJobs[0]?.job_id ??
     recentFinishedJobs[0]?.job_id ??
     null;
 
   return {
-    activeSwarms,
-    standaloneActiveJobs,
+    activeJobs,
     actionableJobs,
     recentFinishedJobs,
     activeCount,
@@ -348,76 +222,11 @@ function jobLaneMetrics(job: JobRecord): { text: string; title?: string } {
   return { text: parts.join(' · ') };
 }
 
-function waveCountsLabel(wave: ActiveSwarmWave): string {
-  const parts: string[] = [];
-  if (wave.runningCount > 0) parts.push(`${wave.runningCount} 运行`);
-  if (wave.completedCount > 0) parts.push(`${wave.completedCount} 完成`);
-  if (wave.queuedCount > 0) parts.push(`${wave.queuedCount} 排队`);
-  return parts.join(' · ');
-}
-
-function waveTokenTelemetry(wave: ActiveSwarmWave): string | null {
-  const summary = wave.summary;
-  const fallbackNonCache = wave.jobs.reduce(
-    (total, job) => total + getJobNonCacheTokens(job.usage),
-    0,
-  );
-  const fallbackCacheRead = wave.jobs.reduce(
-    (total, job) => total + getJobCacheReadTokens(job.usage),
-    0,
-  );
-  const nonCache =
-    typeof summary?.non_cache_tokens === 'number' && Number.isFinite(summary.non_cache_tokens)
-      ? summary.non_cache_tokens
-      : fallbackNonCache;
-  const cacheRead =
-    typeof summary?.cache_read_tokens === 'number' && Number.isFinite(summary.cache_read_tokens)
-      ? summary.cache_read_tokens
-      : fallbackCacheRead;
-  const parts: string[] = [];
-  if (nonCache > 0) parts.push(`非缓存 ${formatTokens(nonCache)}`);
-  if (cacheRead > 0) parts.push(`缓存读 ${formatTokens(cacheRead)}`);
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-function buildStandbyRecap(jobs: JobRecord[], swarms: SwarmSummary[]): string | null {
+function buildStandbyRecap(jobs: JobRecord[]): string | null {
   if (jobs.length === 0) return null;
   const finished = jobs.filter((job) => !isActiveJob(job));
   const pool = finished.length > 0 ? finished : jobs;
   const sorted = [...pool].sort((a, b) => jobRecencyMs(b) - jobRecencyMs(a));
-  const mostRecent = sorted[0];
-  if (!mostRecent) return null;
-
-  const recentSwarmId =
-    typeof mostRecent.swarm_id === 'string' ? mostRecent.swarm_id.trim() : '';
-  if (recentSwarmId) {
-    const summary = (swarms ?? []).find((swarm) => swarm.swarm_id === recentSwarmId);
-    if (summary) {
-      const swarmJobs = jobs.filter((job) => {
-        const sid = typeof job.swarm_id === 'string' ? job.swarm_id.trim() : '';
-        return sid === recentSwarmId;
-      });
-      const totalJobs =
-        typeof summary.total_jobs === 'number' &&
-        Number.isFinite(summary.total_jobs) &&
-        summary.total_jobs > 0
-          ? summary.total_jobs
-          : swarmJobs.length;
-      const nonCache =
-        typeof summary.non_cache_tokens === 'number' && Number.isFinite(summary.non_cache_tokens)
-          ? summary.non_cache_tokens
-          : swarmJobs.reduce((total, job) => total + getJobNonCacheTokens(job.usage), 0);
-      const cacheRead =
-        typeof summary.cache_read_tokens === 'number' && Number.isFinite(summary.cache_read_tokens)
-          ? summary.cache_read_tokens
-          : swarmJobs.reduce((total, job) => total + getJobCacheReadTokens(job.usage), 0);
-      const parts = [`最近一波 Swarm #${formatShortId(recentSwarmId)}`, `${totalJobs} 任务`];
-      if (nonCache > 0) parts.push(`非缓存 ${formatTokens(nonCache)}`);
-      if (cacheRead > 0) parts.push(`缓存读 ${formatTokens(cacheRead)}`);
-      return parts.join(' · ');
-    }
-  }
-
   const recent = sorted.slice(0, 3);
   if (recent.length === 0) return null;
   const parts = [`近期 ${recent.length} 条完成`];
@@ -511,7 +320,7 @@ function MonitorQuickActions({
           }}
           className={monitorBtnClass('tonal')}
         >
-          {job.status === 'queued' ? '取消排队' : '停止'}
+          停止
         </button>
       ) : null}
       {job.has_recoverable_changes ? (
@@ -595,7 +404,7 @@ function MonitorActiveRow({
   const metrics = jobLaneMetrics(job);
   const busy = busyJobId === job.job_id;
   const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
-  const riskBadges = getAcceptanceBadges(job);
+  const riskBadges = getJobVerifyBadges(job);
 
   return (
     <div
@@ -635,6 +444,7 @@ function MonitorActiveRow({
           {riskBadges.map((badge) => (
             <span
               key={badge.key}
+              title={badge.title}
               className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
             >
               {badge.label}
@@ -711,7 +521,7 @@ function MonitorHistoryRow({
   handlers: MonitorActionHandlers;
 }) {
   const meta = getStatusMeta(job.status);
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
   const errorBadgeClass =
     job.status === 'timed_out' || job.timeout_reason
       ? 'bg-status-warning/10 text-status-warning'
@@ -720,7 +530,7 @@ function MonitorHistoryRow({
   const metrics = jobLaneMetrics(job);
   const busy = busyJobId === job.job_id;
   const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
-  const riskBadges = getAcceptanceBadges(job);
+  const riskBadges = getJobVerifyBadges(job);
 
   return (
     <div
@@ -762,6 +572,7 @@ function MonitorHistoryRow({
           {riskBadges.map((badge) => (
             <span
               key={badge.key}
+              title={badge.title}
               className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
             >
               {badge.label}
@@ -817,9 +628,6 @@ function MonitorHistoryRow({
 export interface MonitorViewProps {
   jobs: JobRecord[];
   totalScopedCount: number;
-  swarms: SwarmSummary[];
-  swarmConfig?: UiStateResponse['swarm'];
-  limits?: UiStateResponse['limits'];
   selectedJob: JobRecord | null;
   isPinned: boolean;
   viewerTab: ViewerTab;
@@ -830,7 +638,6 @@ export interface MonitorViewProps {
   diffLoadingId: string | null;
   nowMs: number;
   busyJobId: string | null;
-  busySwarmId: string | null;
   scopeFilterBar: ReactNode;
   onSelectJob: (jobId: string) => void;
   onUnpinFollow: () => void;
@@ -844,18 +651,11 @@ export interface MonitorViewProps {
   onApply: (jobId: string, force?: boolean) => void;
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
-  onSwarmAction: (
-    swarmId: string,
-    action: 'stop' | 'apply' | 'undo' | 'discard',
-    force?: boolean,
-  ) => void;
 }
 
 export function MonitorView({
   jobs,
   totalScopedCount,
-  swarms,
-  swarmConfig,
   selectedJob,
   isPinned,
   viewerTab,
@@ -866,7 +666,6 @@ export function MonitorView({
   diffLoadingId,
   nowMs,
   busyJobId,
-  busySwarmId,
   scopeFilterBar,
   onSelectJob,
   onUnpinFollow,
@@ -880,11 +679,9 @@ export function MonitorView({
   onApply,
   onUndo,
   onDiscard,
-  onSwarmAction,
 }: MonitorViewProps) {
-  const partition = useMemo(() => partitionMonitorJobs(jobs, swarms), [jobs, swarms]);
-  const { activeSwarms, standaloneActiveJobs, actionableJobs, recentFinishedJobs, activeCount } =
-    partition;
+  const partition = useMemo(() => partitionMonitorJobs(jobs), [jobs]);
+  const { activeJobs, actionableJobs, recentFinishedJobs, activeCount } = partition;
   const stallMap = useJobStallMap(jobs, logsByJob, nowMs);
   const selectedJobId = selectedJob?.job_id ?? null;
 
@@ -948,7 +745,7 @@ export function MonitorView({
   );
 
   const showHistorySection = hasHistory || totalScopedCount > activeCount;
-  const standbyRecap = activeCount === 0 ? buildStandbyRecap(jobs, swarms ?? []) : null;
+  const standbyRecap = activeCount === 0 ? buildStandbyRecap(jobs) : null;
 
   return (
     <div className="space-y-5">
@@ -956,101 +753,7 @@ export function MonitorView({
         <section className="space-y-2">
           {scopeFilterBar}
           <div className="optical-luma-list border-t border-b border-divider divide-y divide-divider bg-surface-1">
-            {activeSwarms.map((wave) => {
-              const telemetry = waveTokenTelemetry(wave);
-              const swarmRiskBadges = wave.summary
-                ? getSwarmRiskBadges(wave.summary)
-                : mergeJobRiskBadges(wave.jobs);
-              const fallbackAdded = wave.jobs.reduce(
-                (total, job) => total + (job.change_fingerprint?.total_added ?? 0),
-                0,
-              );
-              const fallbackDeleted = wave.jobs.reduce(
-                (total, job) => total + (job.change_fingerprint?.total_deleted ?? 0),
-                0,
-              );
-              const waveAdded =
-                typeof wave.summary?.total_added === 'number' &&
-                Number.isFinite(wave.summary.total_added)
-                  ? wave.summary.total_added
-                  : fallbackAdded;
-              const waveDeleted =
-                typeof wave.summary?.total_deleted === 'number' &&
-                Number.isFinite(wave.summary.total_deleted)
-                  ? wave.summary.total_deleted
-                  : fallbackDeleted;
-              const waveChangedFiles =
-                typeof wave.summary?.changed_files_count === 'number' &&
-                wave.summary.changed_files_count > 0
-                  ? wave.summary.changed_files_count
-                  : 0;
-              const waveDiffLabel =
-                waveAdded > 0 || waveDeleted > 0
-                  ? `+${waveAdded}/-${waveDeleted}${waveChangedFiles > 0 ? ` · ${waveChangedFiles}文件` : ''}`
-                  : '';
-              return (
-                <div key={`swarm:${wave.swarmId}`}>
-                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 bg-surface-2/60 px-3 py-2">
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                      <span
-                        className={`shrink-0 text-xs font-semibold tracking-tight whitespace-nowrap ${getStatusMeta('running').textClass}`}
-                      >
-                        {wave.runningCount > 0 ? 'Swarming' : 'Swarm'}
-                      </span>
-                      <span className="shrink-0 font-mono text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
-                        #{formatShortId(wave.swarmId)}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-ink-secondary whitespace-nowrap">
-                        {waveCountsLabel(wave)}
-                      </span>
-                      {waveDiffLabel ? (
-                        <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
-                          {waveDiffLabel}
-                        </span>
-                      ) : null}
-                      {swarmRiskBadges.map((badge) => (
-                        <span
-                          key={badge.key}
-                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
-                        >
-                          {badge.label}
-                        </span>
-                      ))}
-                      {telemetry ? (
-                        <span className="min-w-0 truncate text-[10px] text-ink-subtle optical-tabular">
-                          {telemetry}
-                        </span>
-                      ) : null}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busySwarmId === wave.swarmId}
-                      onClick={() => onSwarmAction(wave.swarmId, 'stop')}
-                      className={`${monitorBtnClass('tonal')} shrink-0`}
-                    >
-                      整批停止
-                    </button>
-                  </div>
-                  <div className="border-t border-divider pl-3">
-                    <div className="border-l border-divider divide-y divide-divider">
-                      {wave.jobs.map((job) => (
-                        <MonitorActiveRow
-                          key={job.job_id}
-                          job={job}
-                          isSelected={selectedJobId === job.job_id}
-                          stalledMs={stallMap[job.job_id]}
-                          nowMs={nowMs}
-                          busyJobId={busyJobId}
-                          onSelect={onSelectJob}
-                          handlers={handlers}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-            {standaloneActiveJobs.map((job) => (
+            {activeJobs.map((job) => (
               <MonitorActiveRow
                 key={job.job_id}
                 job={job}
@@ -1077,12 +780,6 @@ export function MonitorView({
                 <span className="shrink-0 text-xs font-medium text-ink-secondary whitespace-nowrap">
                   当前无运行中任务
                 </span>
-                {swarmConfig ? (
-                  <span className="min-w-0 truncate text-[10px] text-ink-subtle optical-tabular">
-                    Swarm {formatSwarmIntensity(swarmConfig.intensity)} · 上限{' '}
-                    {swarmConfig.max_concurrency} 路
-                  </span>
-                ) : null}
               </div>
               <button
                 type="button"

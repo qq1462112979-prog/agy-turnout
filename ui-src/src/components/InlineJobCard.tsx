@@ -15,7 +15,7 @@ import {
   formatTokens,
   formatTps,
   getAcceptanceBadgeClass,
-  getAcceptanceBadges,
+  getJobVerifyBadges,
   getJobCacheHitRate,
   getJobCacheReadTokens,
   getJobNonCacheTokens,
@@ -129,7 +129,7 @@ export function InlineJobCard({
   }
 
   const meta = getStatusMeta(job.status);
-  const isActiveRun = job.status === 'running' || job.status === 'queued';
+  const isActiveRun = job.status === 'running';
   const showStop = job.status === 'running' && Boolean(onStop);
   const showApply = canApplyJob(job) && Boolean(onApply);
   const applyLabel = isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用';
@@ -140,12 +140,12 @@ export function InlineJobCard({
   const hasFooterActions = showStop || showApply || showUndo || showDiscard || showForceRecover;
   const changedCount = job.changed_files?.length ?? 0;
   const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
-  const riskBadges = getAcceptanceBadges(job);
+  const riskBadges = getJobVerifyBadges(job);
   const ts = job.finished_at ?? job.created_at;
   const tsShort = formatTimestamp(ts);
   const tsFull = formatFullTimestamp(ts);
   const headline = (job.prompt_preview || job.prompt || '').replace(/\s+/g, ' ').trim();
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
   const errorBadgeClass =
     job.status === 'timed_out' || job.timeout_reason
       ? 'bg-status-warning/10 text-status-warning'

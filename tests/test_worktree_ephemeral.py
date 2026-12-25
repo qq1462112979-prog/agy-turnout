@@ -508,5 +508,96 @@ class TestWorktreeEphemeral(unittest.TestCase):
             self.assertTrue((outside / "keep.txt").exists())
 
 
+    def _prepare_node_modules_repo(self, repo: Path) -> None:
+        self._init_repo(repo)
+        (repo / "node_modules" / "pkg").mkdir(parents=True)
+        (repo / "node_modules" / "pkg" / "index.js").write_text(
+            "export const x = 1;\n", encoding="utf-8"
+        )
+        (repo / "ui-src").mkdir()
+        (repo / "ui-src" / "app.ts").write_text("console.log('app');\n", encoding="utf-8")
+        _git(repo, "add", "ui-src/app.ts")
+        _git(repo, "commit", "-m", "add ui-src")
+        (repo / "ui-src" / "node_modules" / "dep").mkdir(parents=True)
+        (repo / "ui-src" / "node_modules" / "dep" / "index.js").write_text(
+            "module.exports = 1;\n", encoding="utf-8"
+        )
+        # Untracked parent: its node_modules must not be linked or created in the worktree.
+        (repo / "untracked_dir" / "node_modules" / "pkg").mkdir(parents=True)
+        (repo / "untracked_dir" / "node_modules" / "pkg" / "index.js").write_text(
+            "nope\n", encoding="utf-8"
+        )
+
+    def test_node_modules_linked_into_worktree_and_excluded_from_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._prepare_node_modules_repo(repo)
+
+            wt, repo_root, commit = create_worktree(
+                "job_node_modules", repo, data_dir=data, worktree_base="head"
+            )
+            try:
+                top_link = wt / "node_modules"
+                sub_link = wt / "ui-src" / "node_modules"
+                self.assertTrue(top_link.is_dir())
+                self.assertTrue(sub_link.is_dir())
+                self.assertEqual(
+                    (top_link / "pkg" / "index.js").read_text(encoding="utf-8"),
+                    "export const x = 1;\n",
+                )
+                self.assertEqual(
+                    (sub_link / "dep" / "index.js").read_text(encoding="utf-8"),
+                    "module.exports = 1;\n",
+                )
+                self.assertFalse((wt / "untracked_dir").exists())
+
+                # node_modules was intentionally not gitignored; linked entries must still
+                # never surface as changed/untracked files or diff content.
+                self.assertEqual(get_changed_files(wt), [])
+                diff = generate_diff(wt)
+                self.assertEqual(diff["files"], [])
+                self.assertEqual(diff["diff"], "")
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_remove_worktree_unlinks_node_modules_preserving_repo_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._prepare_node_modules_repo(repo)
+
+            wt, repo_root, commit = create_worktree(
+                "job_node_modules_cleanup", repo, data_dir=data, worktree_base="head"
+            )
+            self.assertTrue((wt / "node_modules").is_dir())
+            self.assertTrue((wt / "ui-src" / "node_modules").is_dir())
+
+            remove_worktree(repo, wt, data_dir=data)
+            self.assertFalse(wt.exists())
+            self.assertEqual(
+                (repo / "node_modules" / "pkg" / "index.js").read_text(encoding="utf-8"),
+                "export const x = 1;\n",
+            )
+            self.assertEqual(
+                (repo / "ui-src" / "node_modules" / "dep" / "index.js").read_text(
+                    encoding="utf-8"
+                ),
+                "module.exports = 1;\n",
+            )
+            self.assertEqual(
+                (repo / "untracked_dir" / "node_modules" / "pkg" / "index.js").read_text(
+                    encoding="utf-8"
+                ),
+                "nope\n",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

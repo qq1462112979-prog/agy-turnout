@@ -249,9 +249,7 @@ class TestV14Invocation(unittest.TestCase):
                 resp_list = turnout_mcp.handle_tool_call("turnout_list", {})
                 self.assertFalse(resp_list["isError"])
                 text = resp_list["content"][0]["text"]
-                self.assertIn("dispatch=manual", text)
-                self.assertIn("policy:", text)
-                self.assertIn(config.MANUAL_DISPATCH_POLICY, text)
+                self.assertIn("dispatch=manual apply=review", text)
 
     def test_ctl_await_exit_codes_and_worktree_base(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

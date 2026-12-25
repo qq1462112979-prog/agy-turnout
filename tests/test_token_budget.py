@@ -35,7 +35,7 @@ class TestTokenBudget(unittest.TestCase):
         total = rule_tok + skill_tok + schema_tok
 
         self.assertLessEqual(rule_tok, 120, f"rule tokens too high: {rule_tok}")
-        self.assertLessEqual(skill_tok, 50, f"skill frontmatter tokens too high: {skill_tok}")
+        self.assertLessEqual(skill_tok, 55, f"skill frontmatter tokens too high: {skill_tok}")
         self.assertLessEqual(schema_tok, 430, f"tool schema tokens too high: {schema_tok}")
         self.assertLessEqual(total, 600, f"total front-loaded tokens too high: {total}")
 

@@ -1,10 +1,8 @@
 {
   "version": 1,
   "dispatch_mode": "auto",
-  "delegation_level": "balanced",
   "view_mode": "minimal",
   "apply_policy": "review",
-  "acceptance_policy": "auto",
   "default_backend": "auto",
   "routing": {
     "cheap": {
@@ -21,16 +19,12 @@
     }
   },
   "priority": [],
-  "swarm": {
-    "intensity": "off",
-    "max_concurrency": 4,
-    "strict_file_lock": true
-  },
   "limits": {
     "max_summary_chars": 4000,
     "idle_timeout_sec": 300,
     "default_timeout_sec": 0,
     "max_steps": 0,
+    "max_concurrent_jobs": 3,
     "headless_preamble": true,
     "log_retention_days": 7,
     "snapshot_retention_days": 14,
@@ -51,8 +45,7 @@
         "strong": ""
       },
       "env_passthrough": [],
-      "extra_args": [],
-      "warm_session_ttl_min": 20
+      "extra_args": []
     },
     "dsh": {
       "enabled": false,
@@ -68,8 +61,7 @@
         "strong": ""
       },
       "env_passthrough": ["DEEPSEEK_API_KEY"],
-      "extra_args": [],
-      "warm_session_ttl_min": 20
+      "extra_args": []
     }
   }
 }

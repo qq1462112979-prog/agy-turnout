@@ -12,191 +12,19 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from server.config import TurnoutError, get_data_dir, validate_job_id, worktrees_dir
+from server.config import (
+    TurnoutError,
+    get_data_dir,
+    hidden_window_creationflags,
+    validate_job_id,
+    worktrees_dir,
+)
 
 
 logger = logging.getLogger(__name__)
 
-LARGE_DELETION_TOTAL_LINES = 50
-DELETED_FILE_FLAG_LINES = 30
 FINGERPRINT_MAX_FILES = 20
-
-_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
-_TEST_NAME_SUFFIXES = (
-    ".test.ts",
-    ".test.tsx",
-    ".test.js",
-    ".test.jsx",
-    ".spec.ts",
-    ".spec.tsx",
-    ".spec.js",
-    ".spec.jsx",
-    "_test.py",
-)
-_TEST_DIR_SEGMENTS = ("tests/", "test/", "__tests__/")
 _UNTRACKED_BINARY_MAX_BYTES = 2 * 1024 * 1024
-
-
-def _path_key(path: str) -> str:
-    return path.casefold() if os.name == "nt" else path
-
-
-def normalize_scope_paths(
-    files: list[str] | None,
-    repo_root: str | None = None,
-) -> list[str]:
-    """Normalize declared/changed scope paths to repo-relative POSIX paths."""
-    if files is None:
-        return []
-    if isinstance(files, str):
-        items: list[Any] = [files]
-    elif isinstance(files, (list, tuple, set)):
-        items = list(files)
-    else:
-        return []
-
-    root_norm: str | None = None
-    if repo_root is not None and str(repo_root).strip():
-        try:
-            root_norm = posixpath.normpath(str(repo_root).replace("\\", "/").rstrip("/"))
-        except Exception:
-            root_norm = None
-
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        if not isinstance(item, str):
-            continue
-        raw = item.strip()
-        if not raw:
-            continue
-        raw = _LINE_SUFFIX_RE.sub("", raw).strip()
-        if not raw:
-            continue
-        raw = raw.replace("\\", "/")
-        is_abs = raw.startswith("/") or bool(re.match(r"^[A-Za-z]:/", raw))
-        if is_abs:
-            if root_norm is None:
-                continue
-            try:
-                cand = posixpath.normpath(raw)
-            except Exception:
-                continue
-            root_key = _path_key(root_norm)
-            cand_key = _path_key(cand)
-            if cand_key == root_key:
-                norm = "."
-            elif cand_key.startswith(root_key + "/"):
-                norm = posixpath.normpath(cand[len(root_norm) + 1 :])
-            else:
-                continue
-        else:
-            try:
-                norm = posixpath.normpath(raw)
-            except Exception:
-                continue
-        if norm == ".":
-            key = "."
-            if key not in seen:
-                seen.add(key)
-                result.append(".")
-            continue
-        while norm.startswith("./"):
-            norm = norm[2:]
-        if not norm or norm == ".." or norm.startswith("../") or norm.startswith("/"):
-            continue
-        key = _path_key(norm)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(norm)
-    return result
-
-
-def check_files_out_of_scope(
-    changed_files: list[dict] | list[str],
-    declared_files: list[str] | None,
-    repo_root: str | None = None,
-) -> list[str]:
-    """Return changed paths not covered by declared scope (empty scope => unrestricted)."""
-    if declared_files is None:
-        return []
-    if isinstance(declared_files, str):
-        if not declared_files.strip():
-            return []
-    elif isinstance(declared_files, (list, tuple, set)):
-        if len(declared_files) == 0:
-            return []
-
-    allowed = normalize_scope_paths(declared_files, repo_root=repo_root)
-    allowed_keys: list[tuple[str, str]] = [(p, _path_key(p)) for p in allowed]
-    declared_unrestricted = any(key == "." for _, key in allowed_keys)
-    if declared_unrestricted:
-        return []
-
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in changed_files or []:
-        raw: Any = None
-        if isinstance(item, dict):
-            raw = item.get("path")
-        elif isinstance(item, str):
-            raw = item
-        if not isinstance(raw, str):
-            continue
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            rel = posixpath.normpath(raw.replace("\\", "/"))
-        except Exception:
-            rel = raw.replace("\\", "/")
-        while rel.startswith("./"):
-            rel = rel[2:]
-        if not rel or rel == ".":
-            continue
-        rel_key = _path_key(rel)
-        # Non-empty declared scope that normalizes to nothing (all invalid paths)
-        # must NOT silently become unrestricted: every changed file is out of scope.
-        if allowed:
-            in_scope = False
-            for _, allowed_key in allowed_keys:
-                clean_allowed = allowed_key.rstrip("/")
-                if rel_key == clean_allowed or rel_key.startswith(clean_allowed + "/"):
-                    in_scope = True
-                    break
-            if in_scope:
-                continue
-        if rel_key not in seen:
-            seen.add(rel_key)
-            out.append(rel)
-    return out
-
-
-def is_test_file_path(path: str) -> bool:
-    """Return True when a normalized path looks like a test file."""
-    if not isinstance(path, str):
-        return False
-    raw = path.strip()
-    if not raw:
-        return False
-    try:
-        norm = posixpath.normpath(raw.replace("\\", "/"))
-    except Exception:
-        norm = raw.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    low = norm.lower()
-    if not low:
-        return False
-    if low.startswith(_TEST_DIR_SEGMENTS):
-        return True
-    if any(seg in low for seg in ("/tests/", "/test/", "/__tests__/")):
-        return True
-    base = low.rsplit("/", 1)[-1]
-    if base.startswith("test_"):
-        return True
-    return base.endswith(_TEST_NAME_SUFFIXES)
 
 
 def get_worktree_numstat(
@@ -225,6 +53,7 @@ def get_worktree_numstat(
             text=False,
             shell=False,
             check=False,
+            creationflags=hidden_window_creationflags(),
         )
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.debug("git diff --numstat failed in %s: %s", wt, exc)
@@ -285,6 +114,8 @@ def get_worktree_numstat(
             continue
         if rel in entries:
             continue
+        if _is_linked_node_modules_path(Path(wt_root_real), rel):
+            continue
         target = os.path.join(wt_root_real, rel)
         try:
             st = os.lstat(target)
@@ -322,13 +153,9 @@ def get_worktree_numstat(
 def build_change_fingerprint(
     worktree_path: str | None,
     changed_files: list[dict] | None,
-    declared_files: list[str] | None = None,
-    repo_root: str | None = None,
     base_commit: str | None = None,
-    *,
-    extra_flags: list[str] | None = None,
 ) -> dict | None:
-    """Build a compact change fingerprint with out-of-scope and risk flags."""
+    """Build a compact per-file diff stat summary (files_changed, total_added/deleted, files)."""
     normalized: list[dict[str, str]] = []
     for item in changed_files or []:
         if isinstance(item, dict):
@@ -362,16 +189,9 @@ def build_change_fingerprint(
         {k.casefold(): v for k, v in numstat.items()} if os.name == "nt" else {}
     )
 
-    out_of_scope = check_files_out_of_scope(
-        normalized,
-        declared_files,
-        repo_root=repo_root,
-    )
-
     all_items: list[dict[str, Any]] = []
     total_added = 0
     total_deleted = 0
-    large_file_deletion = False
     for entry in normalized:
         rel = entry["path"]
         op = entry["op"]
@@ -384,8 +204,6 @@ def build_change_fingerprint(
         binary = bool(stats.get("binary"))
         total_added += added
         total_deleted += deleted
-        if op == "deleted" and deleted >= DELETED_FILE_FLAG_LINES:
-            large_file_deletion = True
         file_entry: dict[str, Any] = {
             "path": rel,
             "op": op,
@@ -398,48 +216,13 @@ def build_change_fingerprint(
 
     files_changed = len(all_items)
     truncated = files_changed > FINGERPRINT_MAX_FILES
-    if truncated:
-        oos_keys = {_path_key(p) for p in out_of_scope}
-        kept_items: list[dict[str, Any]] = []
-        for item in all_items:
-            if _path_key(str(item.get("path") or "")) in oos_keys:
-                kept_items.append(item)
-                if len(kept_items) >= FINGERPRINT_MAX_FILES:
-                    break
-        if len(kept_items) < FINGERPRINT_MAX_FILES:
-            for item in all_items:
-                if item in kept_items:
-                    continue
-                kept_items.append(item)
-                if len(kept_items) >= FINGERPRINT_MAX_FILES:
-                    break
-    else:
-        kept_items = all_items
-
-    flags: list[str] = []
-    if out_of_scope:
-        flags.append("OUT_OF_SCOPE_EDIT")
-    if any(is_test_file_path(item["path"]) for item in normalized):
-        flags.append("TESTS_MODIFIED")
-    if total_deleted >= LARGE_DELETION_TOTAL_LINES or large_file_deletion:
-        flags.append("LARGE_DELETION")
-    seen_flags = set(flags)
-    for flag in extra_flags or []:
-        if not isinstance(flag, str):
-            continue
-        cleaned_flag = flag.strip()
-        if not cleaned_flag or cleaned_flag in seen_flags:
-            continue
-        seen_flags.add(cleaned_flag)
-        flags.append(cleaned_flag)
+    kept_items = all_items[:FINGERPRINT_MAX_FILES] if truncated else all_items
 
     result: dict[str, Any] = {
         "files_changed": files_changed,
         "total_added": total_added,
         "total_deleted": total_deleted,
         "files": kept_items,
-        "flags": flags,
-        "out_of_scope_files": list(out_of_scope),
     }
     if truncated:
         result["truncated_files"] = files_changed - FINGERPRINT_MAX_FILES
@@ -470,7 +253,7 @@ def format_change_fingerprint_compact(
     *,
     max_files: int = 8,
 ) -> str:
-    """Render a compact one-line summary of a change fingerprint."""
+    """Render a compact one-line diff stat summary."""
     if not isinstance(fingerprint, dict):
         return ""
     try:
@@ -514,18 +297,7 @@ def format_change_fingerprint_compact(
     if remaining > 0:
         body = f"{body}, +{remaining} more" if body else f"+{remaining} more"
 
-    text = f"diff: +{total_added}/-{total_deleted} ({files_changed} files: {body})"
-    flags = [str(flag) for flag in (fingerprint.get("flags") or []) if flag]
-    if flags:
-        text += " flags=" + ",".join(flags)
-    oos = [str(p) for p in (fingerprint.get("out_of_scope_files") or []) if p]
-    if oos:
-        oos_shown = oos[:5]
-        oos_text = ",".join(_escape_path_for_display(p) for p in oos_shown)
-        if len(oos) > 5:
-            oos_text += f",+{len(oos) - 5}"
-        text += f" oos={oos_text}"
-    return text
+    return f"diff: +{total_added}/-{total_deleted} ({files_changed} files: {body})"
 
 
 def is_ignored_worktree_path(rel_path: str) -> bool:
@@ -609,6 +381,7 @@ def _run_git(
             check=False,
             env=env,
             input=input_data,
+            creationflags=hidden_window_creationflags(),
         )
     except OSError as exc:
         raise TurnoutError("WORKTREE_ERROR", f"执行 git 失败：{exc}") from exc
@@ -774,6 +547,142 @@ def _assert_no_symlink_components(path: Path, label: str) -> None:
             raise TurnoutError("WORKTREE_ERROR", f"{label} 路径段不得为符号链接：{comp}")
 
 
+def _is_junction_entry(path: str | Path) -> bool:
+    """Return True when path is a Windows junction (directory reparse point)."""
+    if os.name != "nt":
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse and (attrs & reparse))
+
+
+def _is_link_entry(path: str | Path) -> bool:
+    """Return True for symlinks and Windows junctions (never follows the link)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        if _is_junction_entry(path):
+            return True
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        if reparse and (attrs & reparse):
+            return True
+    return False
+
+
+def _is_linked_node_modules_path(root: Path, rel_path: str) -> bool:
+    """Return True when a path lives under a linked/junctioned node_modules dir."""
+    if not isinstance(rel_path, str):
+        return False
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p != "."]
+    for idx, part in enumerate(parts):
+        if part != "node_modules":
+            continue
+        candidate = root.joinpath(*parts[: idx + 1])
+        if _is_link_entry(candidate):
+            return True
+    return False
+
+
+def _link_node_modules(repo_root: Path, worktree_dir: Path) -> list[str]:
+    """Best-effort zero-copy link of repo node_modules dirs into a worktree."""
+    sources: list[tuple[Path, Path]] = []
+    top_src = repo_root / "node_modules"
+    if top_src.is_dir():
+        sources.append((worktree_dir, top_src))
+    try:
+        children = sorted(repo_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        children = []
+    for child in children:
+        name = child.name
+        if name == "node_modules" or name.startswith("."):
+            continue
+        if _is_link_entry(child):
+            continue
+        try:
+            if not child.is_dir():
+                continue
+        except OSError:
+            continue
+        sub_src = child / "node_modules"
+        if sub_src.is_dir():
+            sources.append((worktree_dir / name, sub_src))
+
+    linked: list[str] = []
+    for parent, src in sources:
+        try:
+            if not parent.is_dir() or _is_link_entry(parent):
+                continue
+        except OSError:
+            continue
+        dst = parent / "node_modules"
+        if os.path.lexists(dst):
+            continue
+        try:
+            if os.name == "nt":
+                import _winapi
+
+                _winapi.CreateJunction(str(src), str(dst))
+            else:
+                os.symlink(str(src), str(dst), target_is_directory=True)
+        except (OSError, ImportError) as exc:
+            logger.debug("link node_modules %s -> %s failed: %s", dst, src, exc)
+            continue
+        try:
+            linked.append(dst.relative_to(worktree_dir).as_posix())
+        except ValueError:
+            linked.append(str(dst))
+    return linked
+
+
+def _unlink_node_modules(worktree_dir: Path) -> None:
+    """Remove node_modules junctions/symlinks without touching repo contents."""
+    candidates: list[Path] = [worktree_dir / "node_modules"]
+    try:
+        children = sorted(worktree_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        children = []
+    for child in children:
+        name = child.name
+        if name == "node_modules" or name.startswith("."):
+            continue
+        if _is_link_entry(child):
+            continue
+        try:
+            if not child.is_dir():
+                continue
+        except OSError:
+            continue
+        candidates.append(child / "node_modules")
+    for path in candidates:
+        if not _is_link_entry(path):
+            continue
+        try:
+            if _is_junction_entry(path):
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        except OSError as exc:
+            logger.debug("unlink node_modules %s failed: %s", path, exc)
+
+
 def create_worktree(
     job_id: str,
     cwd: Path,
@@ -810,6 +719,7 @@ def create_worktree(
         )
     else:
         _run_git(repo_root, ["worktree", "add", "--detach", str(wt_path), base_commit], check=True)
+    _link_node_modules(repo_root, wt_path)
     return WorktreeCreateResult(wt_path, repo_root, base_commit, warnings)
 
 
@@ -867,8 +777,10 @@ def sync_worktree_to_base(
     # Re-check after baseline creation in case the worktree path was swapped or removed.
     if raw_wt.is_symlink() or not raw_wt.exists() or raw_wt.resolve() != wt_resolved:
         raise TurnoutError("WORKTREE_ERROR", f"Worktree 路径在同步期间发生变化：{raw_wt}")
+    _unlink_node_modules(wt_resolved)
     _run_git(repo, ["-C", str(wt_resolved), "reset", "--hard", base_commit])
     _run_git(repo, ["-C", str(wt_resolved), "clean", "-fdx"])
+    _link_node_modules(repo, wt_resolved)
     return base_commit
 
 
@@ -931,7 +843,10 @@ def _list_untracked(worktree_path: Path) -> set[str]:
     for token in proc.stdout.split(b"\x00"):
         if not token:
             continue
-        paths.add(token.decode("utf-8", errors="surrogateescape").replace("\\", "/"))
+        rel = token.decode("utf-8", errors="surrogateescape").replace("\\", "/")
+        if _is_linked_node_modules_path(worktree_path, rel):
+            continue
+        paths.add(rel)
     return paths
 
 
@@ -1010,9 +925,12 @@ def get_changed_files(
                 rel: op
                 for rel, op in _parse_name_status_z(proc.stdout).items()
                 if not is_ignored_worktree_path(rel)
+                and not _is_linked_node_modules_path(worktree_path, rel)
             }
             for rel in _list_untracked(worktree_path):
                 if is_ignored_worktree_path(rel):
+                    continue
+                if _is_linked_node_modules_path(worktree_path, rel):
                     continue
                 if rel not in entries:
                     entries[rel] = "created"
@@ -1030,6 +948,8 @@ def get_changed_files(
     entries = {}
     for rel, code in parsed.items():
         if is_ignored_worktree_path(rel):
+            continue
+        if _is_linked_node_modules_path(worktree_path, rel):
             continue
         if code == "??" or ("A" in code and "D" not in code):
             op = "created"
@@ -1049,7 +969,10 @@ def has_uncommitted_changes(repo_root: Path) -> list[str]:
         text=False,
     )
     return sorted(
-        rel for rel in _parse_porcelain_z(proc.stdout).keys() if not is_ignored_worktree_path(rel)
+        rel
+        for rel in _parse_porcelain_z(proc.stdout).keys()
+        if not is_ignored_worktree_path(rel)
+        and not _is_linked_node_modules_path(repo_root, rel)
     )
 
 
@@ -1067,6 +990,39 @@ def is_file_dirty_in_repo(repo_root: Path, relpath: str) -> bool:
         err = raw_err if isinstance(raw_err, str) else raw_err.decode("utf-8", errors="replace")
         raise TurnoutError("WORKTREE_ERROR", f"检测主工作区文件状态失败：{relpath}：{err.strip()}")
     return bool(_parse_porcelain_z(proc.stdout))
+
+
+_MINIFIED_DIFF_LINE_THRESHOLD = 4000
+_MINIFIED_DIFF_LINE_PREVIEW = 2000
+
+
+def _compact_minified_diff_sections(raw_diff: str) -> str:
+    """Place minified single-line file sections last and cap ultra-long lines so source diffs stay readable."""
+    if not raw_diff:
+        return raw_diff
+    parts = re.split(r"(?m)(?=^diff --git )", raw_diff)
+    normal: list[str] = []
+    minified: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        lines = part.splitlines(keepends=True)
+        has_huge_line = any(len(line) > _MINIFIED_DIFF_LINE_THRESHOLD for line in lines)
+        if not has_huge_line:
+            normal.append(part)
+            continue
+        capped: list[str] = []
+        for line in lines:
+            if len(line) > _MINIFIED_DIFF_LINE_THRESHOLD:
+                suffix = "\n" if line.endswith("\n") else ""
+                body = line.rstrip("\r\n")
+                capped.append(
+                    f"{body[:_MINIFIED_DIFF_LINE_PREVIEW]} ... [minified line truncated, {len(body)} chars total]{suffix}"
+                )
+            else:
+                capped.append(line)
+        minified.append("".join(capped))
+    return "".join(normal + minified)
 
 
 def generate_diff(
@@ -1089,7 +1045,7 @@ def generate_diff(
         text=True,
     )
     if tracked.stdout:
-        chunks.append(tracked.stdout)
+        chunks.append(_compact_minified_diff_sections(tracked.stdout))
 
     for item in changes:
         if item["op"] != "created" or item["path"] not in untracked:
@@ -1189,12 +1145,15 @@ def remove_worktree(repo_root: Path, worktree_path: Path, data_dir: Path | None 
         raise TurnoutError("WORKTREE_ERROR", f"无法解析 Worktree 路径：{exc}") from exc
     if not _is_safe_removal_target(repo_resolved, target_resolved, allowed_root):
         raise TurnoutError("WORKTREE_ERROR", f"拒绝删除不安全的 Worktree 路径：{worktree_path}")
+    if worktree_path.exists():
+        _unlink_node_modules(worktree_path)
     if repo_root.exists():
         proc = _run_git(repo_root, ["worktree", "remove", "--force", str(worktree_path)], check=False)
         if proc.returncode == 0:
             _run_git(repo_root, ["worktree", "prune"], check=False)
             return
     if worktree_path.exists():
+        _unlink_node_modules(worktree_path)
         try:
             shutil.rmtree(worktree_path, onerror=_handle_remove_readonly)
         except OSError as exc:

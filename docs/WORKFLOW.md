@@ -1,13 +1,13 @@
-# agy-turnout 实时业务逻辑与工作流架构（V2 / v1.6）
+# agy-turnout 实时业务逻辑与工作流架构（v2 Orchestrator-Worker / v1.6）
 
 > **定位**：本文档是 `agy-turnout` 当前线上运行（live）核心业务逻辑的维护视图，严格对照代码实测整理，包含可直读的 Mermaid 流程图、决策真值表与代码锚点。
-> **维护原则**：当任务分发门禁、看门狗策略、Worktree/Swarm 调度或验收合入链路发生调整时，须同步更新本文档对应章节与第 5 节代码锚点。接口字段与错误码明细仍以 [API_SPEC.md](API_SPEC.md) 为准。
+> **维护原则**：当任务分发门禁、看门狗策略、Worktree/验证循环或验收合入链路发生调整时，须同步更新本文档对应章节与第 5 节代码锚点。接口字段与错误码明细仍以 [API_SPEC.md](API_SPEC.md) 为准。
 
 ---
 
 ## 1. 系统总览与四层控制面
 
-`agy-turnout` 采用「低 Token 主控接口 + 零 Token 本地控制面 + 外部 CLI 隔离执行 + 状态完全外置 `${PLUGIN_DATA}`」的四层分层架构：
+`agy-turnout` 采用「低 Token 主控接口 + 零 Token 本地控制面 + 外部 CLI 隔离执行 + 状态完全外置 `${PLUGIN_DATA}`」的四层分层架构（v2 精简后无 Swarm、无原生工具门禁、无启发式风险分级）：
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
     end
 
     subgraph Control["零 Token 本地控制面 (不消耗主控 Token)"]
-        Panel["MCP App 面板 (ui/panel.html / 11 个 App 工具)"]
+        Panel["MCP App 面板 (ui/panel.html / 10 个 App 工具)"]
         CLI["turnoutctl CLI (server/ctl.py)"]
         Web["本地回环 Web 桥接 (server/web_bridge.py)"]
     end
@@ -25,10 +25,10 @@ flowchart LR
     subgraph Core["核心运行时 (server/*.py · 后端无关)"]
         MCP["MCP 服务与线程池 (server/turnout_mcp.py)"]
         Jobs["任务编排与看门狗 (server/jobs.py)"]
-        Swarm["Swarm 队列与文件锁 (server/swarm.py)"]
-        Accept["验收与风险评估 (server/acceptance.py)"]
-        WT["Worktree 与指纹 (server/worktree.py)"]
+        Accept["确定性验收原语 (server/acceptance.py)"]
+        WT["Worktree 与变更指纹 (server/worktree.py)"]
         Snap["SHA-256 原子快照 (server/snapshot.py)"]
+        Sess["会话/工作区注册表 (server/session_registry.py)"]
     end
 
     subgraph Adapters["可插拔适配层 (server/adapters/)"]
@@ -38,239 +38,192 @@ flowchart LR
     end
 
     subgraph Data["外置状态目录 (${PLUGIN_DATA})"]
-        Store["config.json / jobs / logs / worktrees / snapshots / swarms / secrets_vault.json"]
+        Store["config.json / jobs / logs / worktrees / snapshots / secrets_vault.json / sessions.json"]
     end
 
     LLM -->|"turnout_list / run / status"| MCP
-    Hooks -->|"状态注入 / 硬门禁 / 参数补全"| LLM
+    Hooks -->|"状态注入 / 安全门禁 / 参数补全"| LLM
     Panel -->|"turnout_ui_* (零 Token)"| MCP
     CLI --> Jobs
     Web --> Jobs
     MCP --> Jobs
-    Jobs --> Swarm
     Jobs --> Accept
     Jobs --> WT
     Jobs --> Snap
+    Jobs --> Sess
     Jobs -->|"BackendAdapter 契约"| Adapters
     Core -->|"server/file_lock.py 跨进程锁"| Data
 ```
 
 | 控制面 | 入口 | Token 消耗 | 核心职责 |
 | :--- | :--- | :---: | :--- |
-| **策略与门禁层** | `hooks.json` -> `server/hook_runner.py` | 极低（变更去重注入） | 每轮注入 `[Turnout State]`；按任务类型与耦合度实施原生工具门禁、核心多文件外包确认闸门、看门狗防干扰门禁 |
-| **主控委派层** | `turnout_list` / `turnout_run` / `turnout_status` | 严格受控（摘要 + 单行指纹） | 发起隔离任务、接收紧凑摘要与风险提示；严禁回灌完整日志或完整 Diff |
-| **零 Token 控制面** | `ui/panel.html`（11 个 `turnout_ui_*`） / `turnoutctl` / `web_bridge.py` | **0** | 实时盯盘、查看 Diff/时间线、切换模式策略、`apply` / `undo` / `stop` / `discard`、Swarm 批量控制 |
-| **执行与适配层** | `server/jobs.py` + `server/adapters/*` | 外部子代理独立计费 | 隔离 Worktree 创建、Detached 进程执行、双时钟看门狗、静态体检、影响地图、风险分级与原子快照合入 |
+| **策略与门禁层** | `hooks.json` -> `server/hook_runner.py` | 极低（状态变更去重注入） | `PreInvocation` 注入 `[Turnout State]`；`PreToolUse` 仅拦截 `mcp/turnout/run_command`：自动补全 `conversation_id`、`dispatch=manual` 确认、`run_command` 看门狗守卫 |
+| **主控委派层** | `turnout_list` / `turnout_run` / `turnout_status` | 严格受控（摘要 + 单行指纹） | Orchestrator-Worker：主控自由读写主会话，仅将高杠杆独立工作外包；严禁回灌完整日志或完整 Diff |
+| **零 Token 控制面** | `ui/panel.html`（10 个 `turnout_ui_*`） / `turnoutctl` / `web_bridge.py` | **0** | 实时盯盘、查看 Diff/时间线、切换模式策略、`apply` / `undo` / `stop` / `discard` |
+| **执行与适配层** | `server/jobs.py` + `server/acceptance.py` + `server/adapters/*` | 外部子代理独立计费 | 隔离 Worktree（含 `node_modules` 零拷贝链接）、Detached 进程执行、双时钟看门狗、白名单校验、可执行 `verify` 验证循环与原子快照合入 |
 
 ---
 
-## 2. V2 任务分发与 Hook 门禁流水线
+## 2. v2 任务分发与 Hook 流水线（零原生工具门禁）
 
-> **V2 核心设计原则（ADR-15）**：彻底废除「复杂度倒挂」（旧版把核心源码大改踢给弱代理），改为按**任务类型、路径属性（核心 vs 周边）与跨文件耦合度**分流——核心架构重构默认留在主控，只读探索与周边测试/文档外包。
+> **v2 核心设计原则（ADR-16 · Orchestrator-Worker Big Subtraction）**：移除 `delegation_level` 四档与全部 `NATIVE_GATE_LIMITS` 原生读写/研究拦截——主控在 `auto` 下自由 `read/edit/write/research`，只在值得时外包；`PreToolUse` 匹配器收缩为 `(?i).*(mcp|turnout|run_command).*`，原生读写零子进程开销。
 
-### 2.1 `PreInvocation` 与 `PreToolUse` 完整判定流
+### 2.1 `PreInvocation` 状态注入与 `PreToolUse` 安全守卫
 
 ```mermaid
 flowchart TD
     Start["宿主触发 Hook"] --> Event{"Hook 事件类型"}
 
-    Event -->|"PreInvocation"| PreInv["构建状态指纹: dispatch / delegation / apply / accept / routing / swarm"]
-    PreInv --> Changed{"指纹变化或发生 /compact?"}
-    Changed -->|"是"| Inject["注入单条 systemMessage: [Turnout State] ..."]
-    Changed -->|"否"| SkipInject["跳过注入 (0 额外 Token)"]
+    Event -->|"PreInvocation"| PreInv["构建状态指纹: dispatch_mode / apply_policy / default_backend / routing / ready 后端"]
+    PreInv --> Changed{"首次 / 指纹变化 / 步数重置或回退 / /compact(新输入) / 同轮步数增量 >= 40?"}
+    Changed -->|"是"| Inject["注入单条 systemMessage: [Turnout State] ...（manual 提示勿自动委派；auto 提示 Orchestrator-Worker）"]
+    Changed -->|"否"| SkipInject["仅更新 turn_input_hash 或跳过注入 (0 额外 Token)"]
 
-    Event -->|"PreToolUse"| ToolKind{"拦截到的工具类型"}
-
-    ToolKind -->|"run_command"| WatchdogCheck{"命令是否含 turnoutctl / server.ctl / ctl.py?"}
-    WatchdogCheck -->|"否 (普通命令)"| AllowCmd["放行 allow (快路径)"]
-    WatchdogCheck -->|"是"| SegParse["分段解析子命令 (支持 && / || / ; / | / 换行)"]
+    Event -->|"PreToolUse"| Watchdog{"工具是否为 run_command?"}
+    Watchdog -->|"是"| HasCtl{"命令含 turnoutctl / server.ctl / ctl.py?"}
+    HasCtl -->|"否"| AllowFast["放行 allow (快路径)"]
+    HasCtl -->|"是"| SegParse["分段解析子命令 (&& / || ; | & 换行)"]
     SegParse --> IsStopDiscard{"含 stop 或 discard?"}
     IsStopDiscard -->|"是"| AskStop["决策: ask (禁主控擅自终止/丢弃)"]
     IsStopDiscard -->|"否"| IsAwaitAlarm{"含 await 且 NotificationTimeoutSeconds > 0?"}
     IsAwaitAlarm -->|"是"| DenyAlarm["决策: deny (禁主控设闹钟盯盘)"]
-    IsAwaitAlarm -->|"否"| AllowCmd
+    IsAwaitAlarm -->|"否"| AllowWatchdog["放行 allow"]
 
-    ToolKind -->|"mcp / turnout_run"| InjectConv["自动补全 conversation_id (overwrite)"]
-    InjectConv --> IsManual{"dispatch_mode == manual?"}
-    IsManual -->|"是且用户未明示委派"| AskManual["决策: ask (手动模式确认)"]
-    IsManual -->|"否"| CoreMulti{"mode=rw 且非 test 且核心源码文件数 >= 3?"}
-    CoreMulti -->|"是且用户未显式授权"| AskCore["决策: ask (防盲目外包核心重构)"]
-    CoreMulti -->|"否"| AllowMCP["放行 allow"]
-
-    ToolKind -->|"原生工具: read_file / edit / write / invoke_subagent"| Escape{"命中 4 重逃生阀或路径豁免?"}
-    Escape -->|"是"| AllowNative["放行 allow"]
-    Escape -->|"否"| TierGate{"按 delegation_level 查 NATIVE_GATE_LIMITS"}
-
-    TierGate -->|"invoke_subagent(research) 且 block_research=True"| DenyResearch["决策: deny (改用 turnout_run ro)"]
-    TierGate -->|"read_file 超出本轮 max_read_files 或单次行数上限"| DenyRead["决策: deny (改用 turnout_run ro)"]
-    TierGate -->|"edit/write: 周边路径超 peripheral_edit_lines"| DenyPeriph["决策: deny (改用 turnout_run rw)"]
-    TierGate -->|"edit/write: 核心路径超 max_edit_lines (仅 aggressive/max)"| DenyCoreEdit["决策: deny (极限省额度模式)"]
-    TierGate -->|"均未超限"| AllowNative
+    Watchdog -->|"否"| IsTurnout{"是否 turnout_run / turnout_status（含 call_mcp_tool 包装）?"}
+    IsTurnout -->|"否"| AllowOther["放行 allow (含其余 mcp/turnout 工具)"]
+    IsTurnout -->|"是"| InjectConv["conversation_id 与宿主不一致时 overwrite 自动补全"]
+    InjectConv --> IsManual{"仅 turnout_run 且 dispatch_mode == manual?"}
+    IsManual -->|"是"| Override{"lastUserInput 含非否定显式委派关键词 (turnout/子代理/委派/外包/subagent/delegate/后端名)?"}
+    Override -->|"否"| AskManual["决策: ask (手动模式确认，仍附 overwrite)"]
+    Override -->|"是"| AllowMCP["放行 allow"]
+    IsManual -->|"否"| AllowMCP
 ```
 
-### 2.2 四档分发策略真值表（`NATIVE_GATE_LIMITS`）
+- **原生工具零门禁**：`read_file` / `edit_file` / `write_file` / `research` / `invoke_subagent` 不命中 `PreToolUse` matcher，不做读/写行数统计、不做核心文件数确认闸门。
+- **异常策略**：`PreToolUse` 致命异常 **fail-closed (`ask`)**；`PreInvocation` 异常回落空对象；状态文件（`.turnout_hook_state.json`）在 stdout 成功输出后经 sidecar 锁延迟写入（最多保留 200 个会话）。
+- **`conversation_id` 自动注入**：直接工具调用写入 `{"conversation_id": conv}`，`call_mcp_tool` 包装写入 `{"Arguments": {..., "conversation_id": conv}}`；同步调用 `record_session_context()` 写入 `sessions.json`。
 
-路径划分唯一事实来源为 `server/acceptance.py:is_peripheral_path()`：
-- **周边路径（Peripheral）**：`docs/`、`.agents/`、`.gemini/`、`tests/`、`test/`、`__tests__/`（及路径中段含 `/tests/`、`/test/`、`/__tests__/`）、后缀 `.md`/`.txt`/`.rst`，或文件名匹配 `test_*.py`、`*_test.py`、`*_test.go`、`*.test.*`、`*.spec.*`。
-- **核心源码路径（Core）**：不满足上述规则且非 Hook 豁免目录的一切源码文件。
+### 2.2 二态模式真值表（`dispatch_mode` × `apply_policy`）
 
-| 档位（UI 标签） | `max_read_files`（每轮） | `block_research` | 核心源码改码门禁 `max_edit_lines` | 周边代码改码门禁 `peripheral_edit_lines` | `max_single_read_lines` | 适用定位 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `manual`（手动） | 不限 | `False` | 不限 | 不限 | 不限 | 全留主控；未经用户点名调用 `turnout_run` 触发 `ask` |
-| `conservative`（辅助） | `3` | `True` | **不限 (`None`)** | **不限 (`None`)** | 不限 | 所有改码留主控，仅分流 >3 文件的广度探索与 `research` |
-| `balanced`（省流 · 默认） | `2` | `True` | **不限 (`None`)** | `40` 行 | 不限 | 核心重构留主控；>2 文件只读与 >40 行测试/周边改动外包 |
-| `aggressive`（兼容旧配置） | `2` | `True` | `30` 行 | `30` 行 | `200` 行 | 历史兼容档位（UI 不再主推） |
-| `max`（极限） | `1` | `True` | `30` 行 | `20` 行 | `150` 行 | 极限省主控额度；仅限愿意承受高返工成本的批处理场景 |
-
-### 2.3 豁免规则与 4 重逃生阀（防止死锁）
-
-以下任一条件满足时，原生工具门禁直接放行（`allow`）：
-1. **豁免路径**：工作区外文件、`docs/`、`.agents/`、`.gemini/`，以及根/任意目录下的 `AGENTS.md`、`GEMINI.md`、`CLAUDE.md`、`README.md`、`SKILL.md`。
-2. **模式与可用性**：`dispatch_mode != "auto"`，或本地无已启用且就绪的外部后端。
-3. **用户显式指令**：`lastUserInput` 含明确要求原生执行/不用 Turnout 的语义关键词。
-4. **近期故障熔断（`_recent_host_fallback`）**：900 秒内发生过 `fallback_to_host`（如子代理配额耗尽 `SUBAGENT_LIMIT_REACHED`），或 1800 秒内最近 2 个终态任务连续 `failed` / `timed_out`。
-5. **异常处理原则**：原生工具门禁内部异常采用 **fail-open**（不阻塞正常工作）；`mcp/turnout` 的 `PreToolUse` 致命异常采用 **fail-closed (`ask`)**（防止越权写操作静默放行）。
+| 开关 | 枚举 | 语义 |
+| :--- | :--- | :--- |
+| `dispatch_mode` | `auto`（默认） | 主控自由读写主会话；仅外包高杠杆低耦合工作：大范围只读探索（`ro/explore`）、带 `verify` 的独立实现/测试（`rw/edit|test`）、独立跨模型审查（`ro/review`） |
+| `dispatch_mode` | `manual` | 除用户显式要求外全部留在主控；未经点名触发的 `turnout_run` 由 `PreToolUse` 弹窗 `ask` |
+| `apply_policy` | `review`（默认） | 写任务完成后保留 Worktree，供审阅 Diff 与 `verify_result` 后显式 `apply` |
+| `apply_policy` | `auto`（兼容别名 `auto_apply`） | 仅当无合入冲突、无越界文件写入且 `verify` 通过（若提供）时，拍照后自动合入并置 `auto_applied=true`；否则降级保留 Worktree 并写 `warning` |
 
 ---
 
-## 3. 任务执行、Worktree、会话复用与 Swarm 运行时
+## 3. 任务执行、Worktree、会话复用与并发控制
 
 ### 3.1 从 `start_job` 到监控收尾的完整生命周期
 
 ```mermaid
 flowchart TD
-    Req["turnout_run / turnoutctl run"] --> PreCheck["前置校验: 递归深度 / review 强只读 / criteria 与 target_job_id"]
-    PreCheck --> Route["解析路由 routing.{cheap,strong,ro} -> (backend, model)"]
-    Route --> SessMode{"session_id 模式"}
+    Req["turnout_run / turnoutctl run"] --> PreCheck["前置校验: 递归深度 / review 强制 ro"]
+    PreCheck --> SessMode{"session_id 规范化（空或 'auto' -> 全新 None）"}
+    SessMode -->|"显式 session_id"| ValidateSess["校验同后端 / 同仓库 / Worktree 归属与占用 (失败即 INVALID_ARGUMENT/INVALID_STATE)"]
+    SessMode -->|"None（全新）"| CapCheck
+    ValidateSess -->|"RO -> RW 同 Worktree 升级"| ReuseWT["复用既有 Worktree + 记录 reused_worktree_from / worktree_handed_off_to"]
+    ValidateSess -->|"全新或普通续接"| CapCheck
+    ReuseWT --> CapCheck{"活跃任务数 (running) >= limits.max_concurrent_jobs (默认 3, 1..10)?"}
+    CapCheck -->|"是"| ErrCap["拒绝启动: SUBAGENT_LIMIT_REACHED"]
+    CapCheck -->|"否"| Route["解析路由 routing.{cheap,strong,ro} -> (backend, model)，不可用自动降级并写 warning"]
 
-    SessMode -->|"session_id='auto'"| AutoSess["确定性暖会话匹配: 同对话/仓库/后端/模型 + files 重叠>=50% + TTL 内 + 未膨胀"]
-    AutoSess -->|"命中"| BindSess["复用历史 session_id (含可复用的 Worktree)"]
-    AutoSess -->|"未命中/不合规"| FreshSess["优雅回落新会话"]
-    SessMode -->|"显式 session_id"| ValidateSess["校验同后端 / 同 cwd / 未被占用 (失败即 INVALID_STATE)"]
-    SessMode -->|"null"| FreshSess
-
-    BindSess --> SwarmCheck{"swarm.intensity != off?"}
-    ValidateSess --> SwarmCheck
-    FreshSess --> SwarmCheck
-
-    SwarmCheck -->|"是"| FileLock["自动归组/建 Swarm + rw 严格文件锁校验"]
-    FileLock -->|"未声明 files 或路径重叠"| ErrConflict["拒绝启动: SWARM_FILE_CONFLICT"]
-    FileLock -->|"通过"| CapCheck{"运行中任务数 >= max_concurrency?"}
-    SwarmCheck -->|"否"| LaunchPrep["准备执行环境"]
-
-    CapCheck -->|"是"| Enqueue["落盘 queued + launch_spec (等待 FIFO 补位)"]
-    CapCheck -->|"否"| LaunchPrep
-
-    LaunchPrep --> WTDecide{"mode=rw 或 ro 显式 use_worktree=true?"}
-    WTDecide -->|"复用既有 Worktree (RO->RW)"| ReuseWT["沿用原 Worktree 目录 + 记录 reused_worktree_from / worktree_handed_off_to"]
-    WTDecide -->|"新建隔离 Worktree"| CreateWT["worktree_base='workspace': 临时 GIT_INDEX_FILE 建隐式基底提交 (保未提交改动)"]
+    Route --> WTDecide{"mode=rw 或 ro 显式 use_worktree=true?"}
+    WTDecide -->|"新建隔离 Worktree"| CreateWT["worktree_base='workspace': 临时 GIT_INDEX_FILE 建隐式基底提交（保未提交改动）+ 自动链接 node_modules 目录联接/软链"]
     WTDecide -->|"纯 ro 无 Worktree"| DirectCWD["直接在目标 cwd 只读运行 + 记录前态脏路径/HEAD/diff 摘要"]
 
-    ReuseWT --> Spawn["Detached 启动子进程 (shell=False, stdout 直写 logs/<job_id>.log)"]
-    CreateWT --> Spawn
+    CreateWT --> Spawn["Detached 启动子进程 (shell=False, stdout 直写 logs/<job_id>.log)"]
     DirectCWD --> Spawn
-
     Spawn --> Monitor["_monitor 日志尾随监控线程 (双时钟看门狗 + 适配器流解析)"]
-    Monitor -->|"正常退出 exit=0"| AcceptPipe["进入第 4 节: 成果验收与合入流水线"]
+    Monitor -->|"正常退出 exit=0"| AcceptPipe["进入第 4 节: 确定性验收与合入闭环"]
     Monitor -->|"超时 / 超步 / 限流 / 强杀"| TermFail["落盘 timed_out / stopped / failed (保留 Worktree 供审阅抢救)"]
-    AcceptPipe --> DrainQ["触发 FIFO 队列补位下一个 queued 任务"]
-    TermFail --> DrainQ
+    AcceptPipe --> Done["终态落盘 (completed 或 applied)"]
+    TermFail --> Done
 ```
 
-### 3.2 看门狗、MCP 重启韧性与孤儿自愈规则
+### 3.2 看门狗、MCP 重启韧性、孤儿自愈与 Worktree 链接规则
 
 | 机制 | 核心逻辑与阈值 | 设计目的 |
 | :--- | :--- | :--- |
-| **双时钟看门狗** | ① 硬超时：`limits.default_timeout_sec`（`0`=不限，或 `30–3600s`）；② 静默超时：`limits.idle_timeout_sec`（当适配器通过 `inspect_stream_line()` 报告 `in_llm_step=True` 处于块缓冲思考期时，静默阈值自动放宽至 `min(hard, max(idle*2, 150s))`）；③ 步数上限：`limits.max_steps`；④ 后台交接宽限：模型输出 `turn_stopped + awaiting_background` 后给 20s 宽限优雅退出 | 运行期超时裁决权**唯一归属服务端纯脚本**，消除主控主观误杀与块缓冲长思考误杀 |
+| **双时钟看门狗** | ① 硬超时：`limits.default_timeout_sec`（`0`=不限，或 `30–3600s`）；② 静默超时：`limits.idle_timeout_sec`（`0` 或 `15–600s`，默认 `300`；适配器报告 `in_llm_step=True` 时阈值放宽至 `min(hard, max(idle*2, 150s))`）；③ 步数上限：`limits.max_steps`（`0..500`）；④ 后台交接宽限：模型输出 `turn_stopped + awaiting_background` 后给 20s 宽限优雅退出 | 运行期超时裁决权**唯一归属服务端纯脚本** |
 | **Detached 日志直写与重启接管** | 子进程以 `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP` 启动，stdout 以 `"ab"` 直写 `logs/<job_id>.log`（父进程关闭句柄）；MCP 重启时 `turnout_mcp.main()` 调用 `reattach_live_jobs()` 扫描 `running` 任务、检测 Worker PID 存活并接管日志尾随监控；`turnoutctl` 设 `_CAN_REATTACH=False` 防止 CLI 劫持监控权 | 避免 MCP 服务重启/刷新时断开管道连坐杀死正在工作的子代理 |
-| **孤儿自愈（`ORPHANED_JOB`）** | `turnoutctl await` 等跨进程等待方检查 `monitor_pid` 与子进程存活态：若监控进程已死则 `<=0.5s` 快速判定；若监控进程仍活（正在做快照/清理）则宽限 `>=120s`；`_monitor` 写真正终态时允许回收磁盘上被误写的 `ORPHANED_JOB` | 消除跨进程等待与 `auto_apply` 收尾之间的竞态误报 |
-| **暖会话自动复用（`session_id="auto"`）** | 仅在提供 `files` 时生效：同对话、同仓库、同解析后后端与模型、`files` 重叠 `>=50%`、未超该后端 `warm_session_ttl_min`（默认 20 分钟，`0` 关闭）、步数 `<=25` 且输出 `<=60000` tokens；任何校验不满足均无感回落全新会话 | 避免多轮追问/修复重复冷启动读仓，同时防止上下文膨胀污染 |
+| **孤儿自愈（`ORPHANED_JOB`）** | `await_jobs` 等跨进程等待方检查 `monitor_pid` 与子进程存活态：监控进程已死则 `<=0.5s` 快速判定；监控进程仍活（正在做快照/清理）则宽限 `>=120s`；`_monitor` 写真正终态时允许回收磁盘上被误写的 `ORPHANED_JOB` | 消除跨进程等待与 `auto` 合入收尾之间的竞态误报 |
+| **`node_modules` 零拷贝链接** | `create_worktree` 调用 `_link_node_modules()`：为仓库根及直接子目录（跳过隐藏目录与符号链接）已有 `node_modules` 创建 Windows Directory Junction（`_winapi.CreateJunction`）或 POSIX 符号链接；`remove_worktree` / `discard_job` 前调用 `_unlink_node_modules()` 安全解链（Junction `os.rmdir` / 符号链接 `os.unlink`），永不改动主仓库 `node_modules`；链接路径在 `changed_files` / `get_changed_files` / numstat / diff / 快照中被显式排除 | 让 Worker 在隔离 Worktree 内直接运行 `tsc` / `vite` / 单测而不复制依赖、不污染主仓库 |
+| **会话 ID 规范化** | `_normalize_session_id()` 将空值与历史 `"auto"` 统一转为 `None`（全新会话，无 `session_reuse` 字段）；显式 `session_id` 继续复用并返回 `session_reuse="explicit"`；已移除暖会话自动匹配与 `warm_session_ttl_min` | 消除启发式猜测，行为完全可预测 |
+| **会话/工作区注册表** | `server/session_registry.py` 在 Hook 调用时记录宿主 `conversationId` 与 `workspacePaths` 至 `${PLUGIN_DATA}/sessions.json`（含标题提示 `title_hint`、工作区根与活动时间，最多 200 条），供 MCP 面板按对话/工作区作用域展示 | 支持面板「当前对话 / 当前项目 / 全部」作用域隔离 |
 
 ---
 
-## 4. 成果验收、风险分级与快照合入闭环
+## 4. 确定性验收、验证循环与快照合入闭环
 
-### 4.1 任务完成后的验收与合入门禁流（Stage A + Stage B + V2 先审后合）
+### 4.1 任务完成后的验证与合入流（无启发式风险评分）
 
 ```mermaid
 flowchart TD
-    Done["子进程退出 exit=0 (status 准备收口)"] --> ModeCheck{"任务模式"}
+    Done["子进程退出 exit=0"] --> ModeCheck{"任务模式"}
 
-    ModeCheck -->|"mode=ro (探索 / review)"| ROLeak["只读写泄漏核查: 对比脏路径 / HEAD OID / git diff 摘要"]
-    ROLeak --> IsReview{"task_type == 'review'?"}
-    IsReview -->|"是"| ParseIndep["parse_acceptance_report(source='independent_review'): 仅认 [PASS/FAIL/UNVERIFIED]"]
-    ParseIndep --> WriteBack{"存在 target_job_id?"}
-    WriteBack -->|"是"| LockTarget["在目标任务文件锁下回挂 acceptance_report + review_job_id; fail 加 ACCEPTANCE_FAILED, 复审通过则清除"]
-    WriteBack -->|"否"| FinRO["落盘 completed"]
-    LockTarget --> FinRO
-    IsReview -->|"否"| FinRO
+    ModeCheck -->|"mode=ro"| ROLeak["只读写泄漏核查: 对比脏路径 / HEAD OID / git diff 摘要"]
+    ROLeak --> FinRO["落盘 completed"] --> LeakWarn{"检测到写泄漏?"}
+    LeakWarn -->|"是"| WarnRO["附 warning (不改变状态)"]
 
-    ModeCheck -->|"mode=rw (含 Worktree)"| ScopeCheck["1. 白名单校验: check_files_out_of_scope (未移交 Worktree 且声明非空 files)"]
-    ScopeCheck --> StaticCheck["2. 阶段 A 零依赖静态体检: run_static_sanity_check (Python AST / JSON / 冲突三连标记, 异常 fail-closed)"]
-    StaticCheck --> Fingerprint["3. 变更指纹 build_change_fingerprint (合并 OUT_OF_SCOPE_EDIT / STATIC_CHECK_FAILED / TESTS_MODIFIED / LARGE_DELETION)"]
-    Fingerprint --> Impact["4. 零依赖跨文件影响地图 build_impact_map (diff 符号 + 单次 git grep 外部调用方)"]
-    Impact --> SelfCheck["5. 阶段 B 自检解析 (若有 criteria): parse_acceptance_report(source='self_check', 永不升格 pass)"]
-    SelfCheck --> RiskEval["6. V2 风险分级 evaluate_acceptance_risk(change_fingerprint, impact_map, acceptance_policy, ...)"]
+    ModeCheck -->|"mode=rw (含 Worktree)"| Changed{"Worktree 存在且 changed_files 非空?"}
+    Changed -->|"否"| FinDone["落盘 completed"]
+    Changed -->|"是"| Scope["1. 白名单校验: normalize_file_allowlist(prompt_files) + acceptance.check_out_of_scope"]
+    Scope --> OutOfScope{"存在 out_of_scope_files?"}
+    OutOfScope -->|"是"| MarkOOS["记录 out_of_scope_files + warning，跳过自动合入"]
+    OutOfScope -->|"否"| Verify{"提供 prompt_verify?"}
+    MarkOOS --> Verify
+    Verify -->|"是"| RunVerify["2. run_verify_command(worktree, cmd): shell=False，默认 180s，输出尾 4000 字符"]
+    Verify -->|"否"| PolicyCheck
+    RunVerify --> VerifyOK{"verify_result.passed?"}
+    VerifyOK -->|"否"| MarkVerifyFail["记录 verify_result + warning，跳过自动合入"]
+    VerifyOK -->|"是"| PolicyCheck
+    MarkVerifyFail --> PolicyCheck
 
-    RiskEval --> ApplyPolicy{"apply_policy == 'auto_apply'?"}
-    ApplyPolicy -->|"否 (review)"| WaitManual["落盘 completed (保留 Worktree, can_apply=true, 等待人工/主控审阅)"]
-
-    ApplyPolicy -->|"是 (auto_apply)"| Gate1{"门禁 1: 存在 out_of_scope_files?"}
-    Gate1 -->|"是"| BlockOOS["阻断合入: completed + OUT_OF_SCOPE_EDIT (须 force=true 才可强合)"]
-    Gate1 -->|"否"| Gate2{"门禁 2: static_check.passed == False?"}
-    Gate2 -->|"是"| BlockStatic["阻断合入: completed + STATIC_CHECK_FAILED (须 force=true 才可强合)"]
-    Gate2 -->|"否"| Gate3{"门禁 3: requires_review_before_apply == True?"}
-    Gate3 -->|"是"| PauseReview["暂停合入 (方案 1A): completed + ACCEPTANCE_REVIEW_REQUIRED (回传 diff+impact_map+criteria, 审阅后直接 apply 无需 force)"]
-    Gate3 -->|"否"| DoApply["执行 apply_worktree_changes(force=False): 冲突检查 -> SHA-256 原子快照 -> 写入主工作区"]
-
-    DoApply -->|"成功"| Applied["落盘 applied (auto_applied=true)"]
-    DoApply -->|"主工作区存在冲突 APPLY_CONFLICT"| FallbackConflict["降级 completed + warning (保留 Worktree 供人工处理)"]
+    PolicyCheck{"apply_policy == 'auto' 且无越界 且 verify 通过(或无 verify) 且未移交?"}
+    PolicyCheck -->|"否 (review 或条件不满足)"| WaitManual["落盘 completed（保留 Worktree, can_apply=true；review 下 verify 通过保持静默）"]
+    PolicyCheck -->|"是 (auto)"| Apply["apply_worktree_changes(force=False): 仓库锁内拍 SHA-256 快照 -> 写入主工作区"]
+    Apply -->|"成功"| Applied["落盘 applied (auto_applied=true)"]
+    Apply -->|"冲突/异常 TurnoutError"| Fallback["降级 completed + warning (保留 Worktree 供人工审阅)"]
 ```
 
-### 4.2 V2 风险分级与 `acceptance_policy` 决策表
+### 4.2 验证循环与确定性原语（`server/acceptance.py`）
 
-`server/acceptance.py:evaluate_acceptance_risk()` 为 100% 确定性零 LLM 脚本分类器：
+`server/acceptance.py` 仅保留三个确定性原语，无任何静态语法扫描或风险评分：
 
-- **高风险（`high`）触发条件（命中任一即判 `high`）**：
-  1. 改动的**核心源码文件数 `>= 2`**；
-  2. 跨文件影响地图 `impact_map` 检测到 **`>= 1` 个外部受影响文件**；
-  3. 含核心源码修改且总变更行数 **`> 120`**；
-  4. `change_fingerprint.flags` 命中 `HIGH_RISK_FINGERPRINT_FLAGS` 任一项（`LARGE_DELETION`、`BINARY_CHANGED`、`SENSITIVE_FILE`、`OUT_OF_SCOPE_EDIT`、`STATIC_CHECK_FAILED`、`ACCEPTANCE_FAILED`）；
-  5. 声明了业务验收清单 `criteria` 且改动了核心源码。
-- **低风险（`low`）**：核心源码文件数为 `0`、外部受影响文件为 `0`，且总变更行数 `<= 80`。
-- **中风险（`medium`）**：其余情形（如单核心文件 `<= 120` 行且无外部引用与高危标志，或纯周边文件较大改动）。
+| 原语 | 行为 |
+| :--- | :--- |
+| `normalize_file_allowlist(files, repo_root=None)` | 去除 `:line` / `:start-end` 后缀、统一 POSIX `/`、支持仓库内绝对路径转相对、去掉 `./`、拒绝穿越路径，按大小写语义保序去重 |
+| `check_out_of_scope(changed_files, allowlist, repo_root=None)` | 统一服务于监控收尾与 `apply_job` 手动合入：返回未被精确路径或目录前缀（含/不含尾部 `/`）覆盖的排序越界文件；空清单或 `.` 返回 `[]`，非空但全非法清单 fail-closed 判全越界 |
+| `run_verify_command(worktree_dir, command, timeout_sec=180)` | 确定性执行验证命令：Windows 经 `cmd.exe /d /s /c`、POSIX 经 `/bin/sh -c`，固定 `shell=False`、`stdin=DEVNULL`、`PYTHONDONTWRITEBYTECODE=1`，超时调用 `terminate_process_tree` 清理整棵子进程树防 Windows 管道挂死；监控线程在 `verify` 运行期间每 15s 刷新 `last_activity_at` 心跳防 120s 孤儿误判；返回 `{command, exit_code, passed, output, timed_out, duration_ms}`，`output` 仅保留尾部 `MAX_VERIFY_OUTPUT_CHARS=4000` 字符；空命令返回 `passed=false` + `"empty verify command"` |
 
-| `acceptance_policy`（UI 标签） | `low` 风险 | `medium` 风险 | `high` 风险 | 豁免条件（不再暂停 `auto_apply`） |
-| :--- | :--- | :--- | :--- | :--- |
-| `fast`（极速） | 不暂停（仅硬门禁） | 不暂停（仅硬门禁） | 不暂停（仅硬门禁） | 始终不因风险分级暂停 |
-| `standard`（常规） | 不暂停（附指纹与影响地图） | 不暂停（附指纹与影响地图） | 不暂停（附指纹与影响地图） | 始终不因风险分级暂停 |
-| `auto`（智能 · **默认**） | 映射 `fast`（直通） | 映射 `standard`（直通） | 映射 `strict` -> **`ACCEPTANCE_REVIEW_REQUIRED` 暂停** | 已挂载 `source="independent_review"` 且 `verdict="pass"` |
-| `strict`（严格） | **`ACCEPTANCE_REVIEW_REQUIRED` 暂停** | **`ACCEPTANCE_REVIEW_REQUIRED` 暂停** | **`ACCEPTANCE_REVIEW_REQUIRED` 暂停** | 已挂载 `source="independent_review"` 且 `verdict="pass"`（且改动文件非空） |
+- **Worker 自验 + 服务端独立复验**：Worker Prompt 在 `rw` 且提供 `verify` 时要求「完成前必须在 Worktree 内运行验证命令并修复至通过」；任务完成后服务端在 Worktree 内独立重跑 `verify` 并持久化 `verify_result`，不信任模型口头自述。
+- **`verify` 失败不锁死人工审阅**：仅跳过 `apply` 自动合入并写 `warning`，任务保持 `completed`、`can_apply=true`；`review` 策略下 `verify` 通过也保持静默（不产生 `warning`/`error_code`）。
+- **`apply_job` 手动合入门禁**：`apply_job(force=False)` 复用统一的 `acceptance.check_out_of_scope`（fail-closed 列取变更；越界抛 `OUT_OF_SCOPE_EDIT`，details 含 `job_id`/`out_of_scope_files`，`force=true` 放行并记 `out_of_scope_override=true`）；`apply_worktree_changes` 的冲突检查仍由快照层兜底（`APPLY_CONFLICT`）。
+- **只读写泄漏加固**：`mode="ro"` 任务启动前记录仓库脏路径集合、`HEAD` OID 与 `git diff` 摘要；完成后比对并追加 `warning`（检测到新未提交改动 / HEAD 变化 / 已跟踪文件 diff 变化），不改变任务状态。
+- **精简变更体量统计（纯 `diff_stat`）**：`server/worktree.py:build_change_fingerprint()` 仅产出 `files_changed/total_added/total_deleted/files`（上限 20 条 + `truncated_files`），不再计算 `flags` / `LARGE_DELETION` / `TESTS_MODIFIED`；文本输出以紧凑单行 `diff: +A/-D (N files: ...)` + `verify=pass|fail` + `out_of_scope=` 回传，禁止完整 diff 回灌。已彻底移除 `criteria` / `target_job_id` / `[SELF_*]` / `queued` 排队队列 / `STATIC_CHECK_FAILED`。
 
-> **关键区别**：`OUT_OF_SCOPE_EDIT` 与 `STATIC_CHECK_FAILED` 属于**硬违规门禁**，手动合入必须传 `force=true`（并记录 `*_override=true`）；而 `ACCEPTANCE_REVIEW_REQUIRED` 属于**先审后合暂停闸门**（方案 1A），主控或用户审阅完 `diff + impact_map + criteria` 后直接执行 `turnoutctl apply <job_id>`（或点面板「应用」）即可放行并自动清除 `error_code`，无需 `--force`。
-
-### 4.3 任务与快照状态机（含 Swarm 批量回滚）
+### 4.3 任务与快照状态机
 
 ```mermaid
 stateDiagram-v2
-    [*] --> queued: Swarm 达到并发上限
-    [*] --> running: 直接启动子进程
-    queued --> running: FIFO 补位派发
-    queued --> stopped: stop_job 取消排队
+    [*] --> running: start_job 校验并发上限后直接启动子进程
 
     running --> stopped: stop_job (进程树强杀)
     running --> timed_out: 双时钟看门狗 / max_steps
     running --> failed: 非零退出 / 限流 / ORPHANED_JOB
-    running --> completed: exit=0 (待审阅或门禁暂停)
-    running --> applied: auto_apply 全门禁通过并拍快照合入
+    running --> completed: exit=0 (review 或验证/白名单未过)
+    running --> applied: apply_policy=auto 且无越界且 verify 通过，拍快照合入
 
-    completed --> applied: apply_job (硬门禁 + 冲突校验 + SHA-256 快照)
-    completed --> discarded: discard_job (清理 Worktree)
+    completed --> applied: apply_job (白名单门禁 + 冲突校验 + SHA-256 快照)
+    completed --> discarded: discard_job (解链 node_modules 并清理 Worktree)
     stopped --> applied: 人工审阅抢救部分改动 (保留 Worktree 非空)
     stopped --> discarded: discard_job
     timed_out --> applied: 人工审阅抢救部分改动 (保留 Worktree 非空)
     timed_out --> discarded: discard_job
-    failed --> applied: ORPHANED_JOB 且 recoverable=true (仅 force=true)
+    failed --> applied: ORPHANED_JOB 且可恢复 (仅 force=true)
     failed --> discarded: discard_job
 
     applied --> reverted: undo_job (校验 post_sha256 -> 恢复备份 / 删新增 + 清空父目录)
@@ -279,29 +232,29 @@ stateDiagram-v2
 ```
 
 - **快照事务保护（`server/snapshot.py`）**：`apply` 与 `undo` 均在仓库级跨进程锁（`server/file_lock.py`）内执行；所有 SHA-256 严格基于工作区**原始字节**（隐式基底比对在原字节不等时回退 `git hash-object --path` 消除 Windows CRLF 假冲突）；合入中途异常自动按备份回滚，回滚失败抛 `APPLY_ROLLBACK_FAILED` 并保留临时快照目录供人工抢救。
-- **Swarm 批量事务（`server/swarm.py`）**：`apply_swarm` 先预检成员改动重叠（`SWARM_APPLY_CONFLICT`），按序逐个 `apply_job`；若中途任一成员因越界、静态体检或冲突失败，立即逆序调用 `undo_job(..., force=True)` 回滚前序已合入成员，保证主工作区原子一致。
+- **清理保护**：`cleanup_expired` 清理过期日志（仅无 Worktree 关联的终态任务）与过期快照，并清理 24h 过期的孤立 `ro` Worktree（跳过已移交与活跃任务）。
 
 ---
 
 ## 5. 代码锚点与后续优化指南
 
-当后续需要微调分发阈值、新增验收规则、接入新后端或拆分模块时，可直接按此表定位最小改动面：
+当后续需要调整 Hook 守卫、扩展验证原语、接入新后端或拆分模块时，可直接按此表定位最小改动面：
 
 | 业务能力 | 代码文件 | 关键函数 / 常量 | 常见调优与扩展方向 |
 | :--- | :--- | :--- | :--- |
-| **Hook 事件与工具匹配** | `hooks.json` | `PreInvocation` / `PreToolUse` 正则 matcher | 新增需门禁拦截的原生/宿主工具名 |
-| **4 档分发门禁与逃生阀** | `server/hook_runner.py` | `NATIVE_GATE_LIMITS`、`CORE_DELEGATION_ASK_THRESHOLD`、`_evaluate_run_command_watchdog`、`_recent_host_fallback` | 调整各档位读/写行数阈值、扩充豁免目录、微调看门狗子命令拦截策略 |
-| **核心 vs 周边路径判定** | `server/acceptance.py` | `is_peripheral_path` | 增补项目特有的周边目录（如 `scripts/`、`fixtures/`、`storybook/`）——同时驱动 Hook 门禁与风险分级 |
-| **静态体检与影响地图** | `server/acceptance.py` | `run_static_sanity_check`、`build_impact_map`、`parse_acceptance_report` | 扩充零依赖语法校验器（如 TOML/YAML）、扩展符号正则覆盖更多语言（Go/Rust/Java） |
-| **V2 风险分级与验收策略** | `server/acceptance.py`、`server/config.py` | `evaluate_acceptance_risk`、`HIGH_RISK_FINGERPRINT_FLAGS`、`VALID_ACCEPTANCE_POLICIES` | 调整高风险行数/核心文件数阈值；阶段 C 可在此接入真实行为验证命令证据 |
-| **任务生命周期与看门狗** | `server/jobs.py` | `start_job`、`_monitor`、`_resolve_auto_session_candidate`、`reattach_live_jobs`、`_try_reconcile_orphaned_job`、`apply_job` | 调整暖会话 TTL/膨胀守卫、优化 `_monitor` 拆分（ADR-13 阶段 2–3） |
-| **Worktree 与变更指纹** | `server/worktree.py` | `normalize_scope_paths`、`check_files_out_of_scope`、`build_change_fingerprint`、`format_change_fingerprint_compact` | 扩展敏感文件识别（`SENSITIVE_FILE`）、调优指纹文件展示上限 |
-| **Swarm 队列与批量事务** | `server/swarm.py` | `check_swarm_file_conflicts`、`apply_swarm`、`compute_swarm_summary`、`format_swarm_brief` | 阶段 C 蜂群两级汇总验收、动态并发策略 |
-| **原子快照与回滚** | `server/snapshot.py` | `apply_worktree_changes`、`undo_snapshot`、`_matches_base_blob` | 高危区（改前须先确认）：仅在确认跨平台字节/行尾语义时调整 |
+| **Hook 事件与工具匹配** | `hooks.json` | `PreInvocation`；`PreToolUse` matcher `(?i).*(mcp\|turnout\|run_command).*` | 仅新增需安全拦截的 `mcp/turnout/run_command` 类工具 |
+| **状态注入与安全守卫** | `server/hook_runner.py` | `_compute_state_fp`、`_build_state_fingerprint`、`_evaluate_run_command_watchdog`、`handle_pre_invocation`、`handle_pre_tool_use` | 调整 `[Turnout State]` 文案或注入触发条件；扩充 `run_command` 看门狗子命令；**切勿重新引入原生工具读写门禁** |
+| **确定性验收原语** | `server/acceptance.py` | `normalize_file_allowlist`、`check_out_of_scope`、`run_verify_command` | 保持零依赖纯原语；如需新增验证能力优先放适配器或独立命令，不做静态语法扫描与风险评分 |
+| **任务编排门面与启动** | `server/jobs.py` | `start_job`、`_launch_job_process`、`_resolve_session_reuse`、共享运行时状态与全量兼容 re-export | 调整启动编排、并发守卫与会话复用；保持对外与测试 `mock.patch` 兼容门面 |
+| **进程树与存储辅助** | `server/job_process.py`、`server/job_store.py` | `terminate_process_tree`、`_is_pid_alive`、`load_job`/`save_job`、`tail_log_chunk`、`assemble_worker_prompt`、`_format_job_result` | 独立维护 OS 进程句柄/PID 探活与任务持久化/日志解析缓存 |
+| **监控看门狗与生命周期动作** | `server/job_monitor.py`、`server/job_actions.py` | `_start_monitor_thread`、`reattach_live_jobs`、`await_jobs`、`stop_job`/`apply_job`/`undo_job`/`discard_job`/`cleanup_expired` | 调整双时钟看门狗、重启接管、孤儿自愈与手动合入/撤回流程 |
+| **Worktree 与变更体量统计** | `server/worktree.py` | `create_worktree`、`_link_node_modules`、`_unlink_node_modules`、`remove_worktree`、`get_worktree_numstat`、`build_change_fingerprint`、`format_change_fingerprint_compact` | 调整 `node_modules` 链接探测范围与纯 `diff_stat` 展示上限 |
+| **原子快照与回滚** | `server/snapshot.py` | `apply_worktree_changes`、`undo_snapshot` | 高危区（改前须先确认）：仅在确认跨平台字节/行尾语义时调整 |
 | **外部 CLI 后端适配** | `server/adapters/*` | `BackendAdapter`、`inspect_stream_line`、`parse_log_events`、`register_adapter` | 接入 Codex / Claude Code / Aider 等新后端，**严禁污染核心层与前端** |
-| **控制面板与策略 UI** | `ui-src/src/components/` | `SettingsDrawer.tsx`、`LogDiffViewer.tsx`、`MonitorView.tsx`、`ConflictDialog.tsx` | 新增阶段 C「一键打回返工附备注」、按 ADR-13 阶段 1 拆分 `SettingsDrawer`（改后必须 `npm run build` 更新 `ui/panel.html`） |
+| **会话/工作区注册表** | `server/session_registry.py` | `record_session_context`、`resolve_session_workspace`、`load_conversation_titles` | 面板对话/工作区作用域与标题解析 |
+| **控制面板与策略 UI** | `ui-src/src/components/` | `SettingsDrawer.tsx`、`LogDiffViewer.tsx`、`MonitorView.tsx`、`ConflictDialog.tsx` | 改后必须 `npm run build` 更新 `ui/panel.html` |
 
 ### 后续优化红线提醒
 1. **保持主控与看门狗职责分离**：任何监控优化必须留在 `server/jobs.py` 服务端双时钟与适配器 `StreamSignal` 内，绝不放宽 `run_command` 看门狗门禁。
-2. **保持路径定义单一事实来源**：`hook_runner.py` 与 `acceptance.py` 共用 `is_peripheral_path()`，切勿在多处各写一套测试/文档路径判断。
-3. **验证与文档同步**：改动工作流后务必运行 `python -m unittest discover -s tests -q`（含 `test_token_budget` 与 `test_workflow_v2`）并同步更新本文档与 [API_SPEC.md](API_SPEC.md)。
+2. **保持 v2 极简边界**：禁止复活原生工具门禁、4 档分发、`acceptance_policy` 风险分级、Swarm 编排或 `session_id="auto"` 启发式匹配。
+3. **验证与文档同步**：改动工作流后务必运行 `python -m unittest discover -s tests -q` 并同步更新本文档与 [API_SPEC.md](API_SPEC.md)。

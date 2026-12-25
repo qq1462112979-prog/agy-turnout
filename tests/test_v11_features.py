@@ -56,7 +56,7 @@ class TestV11Features(unittest.TestCase):
 
     def _write_auto_apply_config(self, data_dir: Path) -> None:
         cfg, _, _ = config.load_config(data_dir)
-        cfg["apply_policy"] = "auto_apply"
+        cfg["apply_policy"] = "auto"
         dsh = cfg["backends"]["dsh"]
         dsh["enabled"] = True
         dsh["command"] = sys.executable
@@ -93,16 +93,16 @@ class TestV11Features(unittest.TestCase):
             )
 
             modes = config.set_modes(apply_policy="auto_apply", data_dir=data)
-            self.assertEqual(modes["apply_policy"], "auto_apply")
+            self.assertEqual(modes["apply_policy"], "auto")
             cfg, exists, _ = config.load_config(data)
             self.assertTrue(exists)
-            self.assertEqual(cfg["apply_policy"], "auto_apply")
-            self.assertEqual(config.list_summary(data_dir=data)["apply_policy"], "auto_apply")
+            self.assertEqual(cfg["apply_policy"], "auto")
+            self.assertEqual(config.list_summary(data_dir=data)["apply_policy"], "auto")
 
             with self.assertRaises(TurnoutError) as bad_policy:
                 config.set_modes(apply_policy="yolo", data_dir=data)
             self.assertEqual(bad_policy.exception.code, "INVALID_ARGUMENT")
-            self.assertEqual(config.load_config(data)[0]["apply_policy"], "auto_apply")
+            self.assertEqual(config.load_config(data)[0]["apply_policy"], "auto")
 
             saved = config.save_backend_settings(
                 routing={"cheap": "dsh", "strong": "opencode", "ro": "dsh"},
@@ -325,7 +325,6 @@ class TestV11Features(unittest.TestCase):
             list_text = turnout_mcp._compact_list_text(
                 {
                     "dispatch_mode": "auto",
-                    "delegation_level": "aggressive",
                     "apply_policy": "auto_apply",
                     "view_mode": "monitor",
                     "default_backend": "dsh",
@@ -333,8 +332,9 @@ class TestV11Features(unittest.TestCase):
                     "backends": [],
                 }
             )
-            self.assertIn("apply=auto_apply", list_text)
-            self.assertIn("routing: cheap=dsh strong=opencode", list_text)
+            self.assertIn("dispatch=auto apply=auto", list_text)
+            self.assertIn("view=monitor default=dsh", list_text)
+            self.assertIn("routing=cheap=dsh,strong=opencode", list_text)
 
     def test_ctl_apply_policy_and_set_routing(self) -> None:
         parser = ctl.build_parser()

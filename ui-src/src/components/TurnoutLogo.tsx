@@ -1,6 +1,5 @@
 export interface TurnoutLogoProps {
   size?: number;
-  status?: 'running' | 'ready' | 'warning';
   statusLabel?: string;
   className?: string;
 }

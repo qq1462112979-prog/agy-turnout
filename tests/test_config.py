@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from server import config
+from server import acceptance, config
 
 
 class TestConfig(unittest.TestCase):
@@ -20,25 +20,46 @@ class TestConfig(unittest.TestCase):
             self.assertFalse(cfg["backends"]["dsh"]["enabled"])
             self.assertEqual(cfg["priority"], ["opencode", "dsh"])
 
+    def test_slim_v2_default_config_schema(self) -> None:
+        self.assertEqual(config.VALID_DISPATCH_MODES, ("auto", "manual"))
+        self.assertEqual(config.VALID_APPLY_POLICIES, ("review", "auto"))
+        for key in ("delegation_level", "acceptance_policy", "swarm", "warm_session_ttl_min"):
+            self.assertNotIn(key, config.DEFAULT_CONFIG)
+        self.assertEqual(config.DEFAULT_CONFIG["apply_policy"], "review")
+        self.assertEqual(config.DEFAULT_CONFIG["limits"]["max_concurrent_jobs"], 3)
+        for bcfg in config.DEFAULT_CONFIG["backends"].values():
+            self.assertNotIn("warm_session_ttl_min", bcfg)
+
     def test_set_modes_persists_atomically(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)
             res = config.set_modes(
                 dispatch_mode="manual",
-                view_mode="monitor",
-                delegation_level="aggressive",
+                apply_policy="auto",
+                default_backend="dsh",
                 data_dir=ddir,
             )
             self.assertEqual(res["dispatch_mode"], "manual")
-            self.assertEqual(res["delegation_level"], "aggressive")
-            self.assertEqual(res["view_mode"], "monitor")
-            self.assertEqual(res["rules_sync"], "skipped_pending_poc")
+            self.assertEqual(res["apply_policy"], "auto")
+            self.assertEqual(res["default_backend"], "dsh")
+            self.assertNotIn("rules_sync", res)
+            for obsolete in ("delegation_level", "acceptance_policy", "swarm"):
+                self.assertNotIn(obsolete, res)
 
             cfg, exists, _ = config.load_config(ddir)
             self.assertTrue(exists)
             self.assertEqual(cfg["dispatch_mode"], "manual")
-            self.assertEqual(cfg["delegation_level"], "aggressive")
-            self.assertEqual(cfg["view_mode"], "monitor")
+            self.assertEqual(cfg["apply_policy"], "auto")
+            self.assertEqual(cfg["default_backend"], "dsh")
+
+            alias = config.set_modes(apply_policy="auto_apply", data_dir=ddir)
+            self.assertEqual(alias["apply_policy"], "auto")
+            cfg2, _, _ = config.load_config(ddir)
+            self.assertEqual(cfg2["apply_policy"], "auto")
+
+            monitor = config.set_modes(view_mode="monitor", data_dir=ddir)
+            self.assertEqual(monitor["view_mode"], "monitor")
+            self.assertEqual(config.load_config(ddir)[0]["view_mode"], "monitor")
 
     def test_invalid_mode_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -46,8 +67,11 @@ class TestConfig(unittest.TestCase):
                 config.set_modes(dispatch_mode="invalid", data_dir=Path(tmp))
             self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
             with self.assertRaises(config.TurnoutError) as ctx2:
-                config.set_modes(delegation_level="ultra", data_dir=Path(tmp))
+                config.set_modes(apply_policy="yolo", data_dir=Path(tmp))
             self.assertEqual(ctx2.exception.code, "INVALID_ARGUMENT")
+            with self.assertRaises(config.TurnoutError) as ctx3:
+                config.set_modes(default_backend="missing-backend", data_dir=Path(tmp))
+            self.assertEqual(ctx3.exception.code, "INVALID_ARGUMENT")
 
     def test_load_config_validation_hardening(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,6 +117,161 @@ class TestConfig(unittest.TestCase):
             self.assertIn("opencode", cfg2["backends"])
             self.assertIs(cfg2["limits"]["headless_preamble"], False)
             self.assertEqual(cfg2["limits"]["worktree_base"], "head")
+
+    def test_load_config_legacy_migrations_and_save_strips_obsolete(self) -> None:
+        def write_and_load(raw: dict) -> dict:
+            with tempfile.TemporaryDirectory() as tmp:
+                data = Path(tmp)
+                (data / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+                return config.load_config(data)[0]
+
+        self.assertEqual(write_and_load({"apply_policy": "auto_apply"})["apply_policy"], "auto")
+        self.assertEqual(write_and_load({"acceptance_policy": "fast"})["apply_policy"], "auto")
+        self.assertEqual(write_and_load({"acceptance_policy": "strict"})["apply_policy"], "review")
+        self.assertEqual(write_and_load({"apply_policy": "yolo"})["apply_policy"], "review")
+        self.assertEqual(
+            write_and_load({"swarm": {"intensity": "turbo", "max_concurrency": 7}})["limits"][
+                "max_concurrent_jobs"
+            ],
+            7,
+        )
+        self.assertEqual(
+            write_and_load(
+                {
+                    "swarm": {"max_concurrency": 7},
+                    "limits": {"max_concurrent_jobs": 5},
+                }
+            )["limits"]["max_concurrent_jobs"],
+            5,
+        )
+        self.assertEqual(
+            write_and_load({"limits": {"max_concurrent_jobs": 0}})["limits"]["max_concurrent_jobs"],
+            1,
+        )
+        self.assertEqual(
+            write_and_load({"limits": {"max_concurrent_jobs": 99}})["limits"]["max_concurrent_jobs"],
+            10,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            legacy = {
+                "delegation_level": "aggressive",
+                "acceptance_policy": "fast",
+                "swarm": {"intensity": "turbo", "max_concurrency": 6, "strict_file_lock": True},
+                "warm_session_ttl_min": 30,
+                "limits": {"warm_session_ttl_min": 30},
+                "backends": {
+                    "opencode": {"enabled": False, "type": "opencode", "warm_session_ttl_min": 20}
+                },
+            }
+            cfg = write_and_load(legacy)
+            for key in ("delegation_level", "acceptance_policy", "swarm", "warm_session_ttl_min"):
+                self.assertNotIn(key, cfg)
+            self.assertNotIn("warm_session_ttl_min", cfg["limits"])
+            self.assertNotIn("warm_session_ttl_min", cfg["backends"]["opencode"])
+            self.assertEqual(cfg["limits"]["max_concurrent_jobs"], 6)
+
+            config.save_config(legacy, data)
+            persisted = json.loads((data / "config.json").read_text(encoding="utf-8"))
+            for key in ("delegation_level", "acceptance_policy", "swarm", "warm_session_ttl_min"):
+                self.assertNotIn(key, persisted)
+            self.assertNotIn("warm_session_ttl_min", persisted["backends"]["opencode"])
+
+    def test_max_concurrent_jobs_save_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            for value in (1, 3, 10):
+                res = config.save_backend_settings(
+                    limits={"max_concurrent_jobs": value}, data_dir=data
+                )
+                self.assertEqual(res["limits"]["max_concurrent_jobs"], value)
+                cfg, _, _ = config.load_config(data)
+                self.assertEqual(cfg["limits"]["max_concurrent_jobs"], value)
+            for bad in (0, 11, -1, True, "3", 3.5):
+                with self.assertRaises(config.TurnoutError) as ctx:
+                    config.save_backend_settings(
+                        limits={"max_concurrent_jobs": bad}, data_dir=data  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+    def test_list_summary_slim_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = config.list_summary(data_dir=Path(tmp))
+            self.assertIn("dispatch_mode", summary)
+            self.assertIn("apply_policy", summary)
+            self.assertEqual(summary["limits"]["max_concurrent_jobs"], 3)
+            for obsolete in ("delegation_level", "delegation_policy", "acceptance_policy", "swarm"):
+                self.assertNotIn(obsolete, summary)
+            for backend in summary["backends"]:
+                self.assertNotIn("warm_session_ttl_min", backend)
+
+    def test_acceptance_normalize_allowlist_and_out_of_scope(self) -> None:
+        self.assertEqual(acceptance.normalize_file_allowlist(None), [])
+        allow = acceptance.normalize_file_allowlist(
+            [
+                " ./src\\a.py:10-20 ",
+                "src/a.py",
+                "tests/",
+                "./tests//",
+                "docs/x.md:3",
+                "docs/x.md:3-5",
+            ]
+        )
+        self.assertEqual(allow, ["src/a.py", "tests/", "docs/x.md"])
+        changed = [
+            "src/a.py",
+            "src/b.py",
+            "tests/unit/test_x.py",
+            "./tests/y.py",
+            "docs/x.md",
+            "README.md",
+        ]
+        self.assertEqual(acceptance.check_out_of_scope(changed, allow), ["README.md", "src/b.py"])
+        self.assertEqual(acceptance.check_out_of_scope(changed, []), [])
+        self.assertEqual(acceptance.check_out_of_scope(changed, None), [])
+        self.assertEqual(acceptance.check_out_of_scope(["src/a.py"], ["src"]), [])
+        self.assertEqual(acceptance.check_out_of_scope(["src2/a.py"], ["src"]), ["src2/a.py"])
+
+    def test_acceptance_run_verify_command_pass_fail_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            ok = acceptance.run_verify_command(workdir, "echo verify-ok", timeout_sec=30)
+            self.assertTrue(ok["passed"])
+            self.assertEqual(ok["exit_code"], 0)
+            self.assertIn("verify-ok", ok["output"])
+            self.assertFalse(ok["timed_out"])
+            self.assertGreaterEqual(ok["duration_ms"], 0)
+            self.assertEqual(
+                set(ok),
+                {"command", "exit_code", "passed", "output", "timed_out", "duration_ms"},
+            )
+
+            fail_cmd = "exit /b 7" if os.name == "nt" else "exit 7"
+            fail = acceptance.run_verify_command(workdir, fail_cmd, timeout_sec=30)
+            self.assertFalse(fail["passed"])
+            self.assertEqual(fail["exit_code"], 7)
+            self.assertFalse(fail["timed_out"])
+
+            slow_cmd = "ping -n 2 127.0.0.1 >nul" if os.name == "nt" else "sleep 2"
+            timed = acceptance.run_verify_command(workdir, slow_cmd, timeout_sec=0.1)
+            self.assertTrue(timed["timed_out"])
+            self.assertFalse(timed["passed"])
+            self.assertIsNone(timed["exit_code"])
+
+            missing = acceptance.run_verify_command(workdir / "missing-dir", "echo x", timeout_sec=1)
+            self.assertFalse(missing["passed"])
+            self.assertFalse(missing["timed_out"])
+            self.assertIsNone(missing["exit_code"])
+
+            fake_proc = mock.MagicMock()
+            fake_proc.communicate.return_value = ("x" * 5000, None)
+            fake_proc.returncode = 0
+            fake_proc.stdout = None
+            with mock.patch.object(acceptance.subprocess, "Popen", return_value=fake_proc):
+                truncated = acceptance.run_verify_command(workdir, "mock-cmd", timeout_sec=1)
+            self.assertEqual(len(truncated["output"]), 4000)
+            self.assertEqual(truncated["output"], "x" * 4000)
 
     def test_validate_cwd_rejects_null_byte_as_invalid_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,38 +401,16 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(probed[0]["env_present"], {"MY_TEST_SECRET_KEY": True, "MISSING_KEY_XYZ": False})
             self.assertNotIn("top-secret-value", str(probed))
 
-    def test_default_dsh_models_and_compact_list_tiers(self) -> None:
-        from server import turnout_mcp
-
+    def test_default_dsh_models_slim_exists(self) -> None:
         self.assertEqual(config.DEFAULT_CONFIG["backends"]["dsh"]["models"], {"cheap": "", "strong": ""})
-
-        summary = {
-            "dispatch_mode": "auto",
-            "delegation_level": "balanced",
-            "delegation_policy": "route simple tasks to tier='cheap' and complex tasks to tier='strong'",
-            "view_mode": "minimal",
-            "default_backend": "dsh",
-            "backends": [
-                {
-                    "name": "dsh",
-                    "enabled": True,
-                    "available": True,
-                    "models": {"cheap": "opaque-model-v9", "strong": "opaque-model-v10"},
-                },
-                {
-                    "name": "opencode",
-                    "enabled": True,
-                    "available": True,
-                    "models": {"cheap": "", "strong": ""},
-                },
-            ],
-        }
-        text = turnout_mcp._compact_list_text(summary)
-        self.assertIn("default=dsh", text)
-        self.assertIn("dsh[cheap,strong]", text)
-        self.assertIn("opencode[default]", text)
-        self.assertNotIn("opaque-model-v9", text)
-        self.assertNotIn("opaque-model-v10", text)
+        repo_root = Path(__file__).resolve().parent.parent
+        example = json.loads((repo_root / "config.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(example["backends"]["dsh"]["models"], {"cheap": "", "strong": ""})
+        self.assertNotIn("warm_session_ttl_min", example["backends"]["dsh"])
+        self.assertNotIn("swarm", example)
+        self.assertNotIn("delegation_level", example)
+        self.assertNotIn("acceptance_policy", example)
+        self.assertEqual(example["limits"]["max_concurrent_jobs"], 3)
 
     def test_multi_slot_and_custom_env_secret_vault(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -437,74 +594,6 @@ class TestConfig(unittest.TestCase):
             )
             cfg3, _, _ = config.load_config(data)
             self.assertIn("custom", cfg3["priority"])
-
-    def test_warm_session_ttl_min_defaults_and_fallback(self) -> None:
-        self.assertEqual(config.DEFAULT_WARM_SESSION_TTL_MIN, 20)
-        self.assertEqual(config.MIN_WARM_SESSION_TTL_MIN, 0)
-        self.assertEqual(config.MAX_WARM_SESSION_TTL_MIN, 1440)
-        self.assertEqual(config.DEFAULT_CONFIG["backends"]["opencode"]["warm_session_ttl_min"], 20)
-        self.assertEqual(config.DEFAULT_CONFIG["backends"]["dsh"]["warm_session_ttl_min"], 20)
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp)
-            cfg, exists, _ = config.load_config(data)
-            self.assertFalse(exists)
-            self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, "opencode"), 20)
-            self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, "missing"), 20)
-            self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, None), 20)
-
-            # Old config without field + custom backend gets fallback 20
-            (data / "config.json").write_text(
-                json.dumps(
-                    {
-                        "backends": {
-                            "legacy": {"enabled": False, "type": "custom"},
-                            "weird": {"enabled": False, "type": "custom", "warm_session_ttl_min": True},
-                            "bad": {"enabled": False, "type": "custom", "warm_session_ttl_min": 99999},
-                            "custom5": {"enabled": False, "type": "custom", "warm_session_ttl_min": 5},
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            cfg2, _, _ = config.load_config(data)
-            self.assertEqual(cfg2["backends"]["legacy"]["warm_session_ttl_min"], 20)
-            self.assertEqual(cfg2["backends"]["weird"]["warm_session_ttl_min"], 20)
-            self.assertEqual(cfg2["backends"]["bad"]["warm_session_ttl_min"], 20)
-            self.assertEqual(cfg2["backends"]["custom5"]["warm_session_ttl_min"], 5)
-            # Default backends missing from raw still get 20 via merge/normalization
-            self.assertEqual(cfg2["backends"]["opencode"]["warm_session_ttl_min"], 20)
-
-    def test_warm_session_ttl_min_save_valid_and_reject_invalid(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp)
-            for value in (0, 5, 60, 1440):
-                res = config.save_backend_settings(
-                    backend="opencode", warm_session_ttl_min=value, data_dir=data
-                )
-                self.assertEqual(res["backends"][0]["warm_session_ttl_min"], value)
-                cfg, _, _ = config.load_config(data)
-                self.assertEqual(cfg["backends"]["opencode"]["warm_session_ttl_min"], value)
-                self.assertEqual(config.get_backend_warm_session_ttl_min(cfg, "opencode"), value)
-            for bad in (-1, 1441, True, "20", 20.5):
-                with self.assertRaises(config.TurnoutError) as ctx:
-                    config.save_backend_settings(
-                        backend="opencode", warm_session_ttl_min=bad, data_dir=data  # type: ignore[arg-type]
-                    )
-                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
-            cfg_after, _, _ = config.load_config(data)
-            self.assertEqual(cfg_after["backends"]["opencode"]["warm_session_ttl_min"], 1440)
-
-    def test_probe_backends_includes_warm_session_ttl_min(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg = {
-                "backends": {
-                    "a": {"enabled": False, "type": "custom", "command": "nonexistent-xyz", "warm_session_ttl_min": 7},
-                    "b": {"enabled": False, "type": "custom", "command": "nonexistent-xyz"},
-                }
-            }
-            probed = {item["name"]: item for item in config.probe_backends(cfg, data_dir=Path(td))}
-            self.assertEqual(probed["a"]["warm_session_ttl_min"], 7)
-            self.assertEqual(probed["b"]["warm_session_ttl_min"], 20)
 
     def test_validate_cli_token_blocks_injection_payloads(self) -> None:
         from server.adapters.base import normalize_exe_prefix, validate_cli_token

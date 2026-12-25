@@ -16,8 +16,6 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from server import jobs as jobs_module  # noqa: E402
-from server import swarm  # noqa: E402
 from server.config import (  # noqa: E402
     TurnoutError,
     clear_secret,
@@ -43,12 +41,6 @@ from server.jobs import (  # noqa: E402
     stop_job,
     tail_log_chunk,
     undo_job,
-)
-from server.acceptance import (  # noqa: E402
-    format_acceptance_compact,
-    format_acceptance_risk_compact,
-    format_impact_compact,
-    format_static_check_compact,
 )
 from server.worktree import format_change_fingerprint_compact  # noqa: E402
 
@@ -150,54 +142,18 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 0
 
 
-def _list_swarm_job_payloads(
-    swarm_id: str, record: dict[str, Any]
-) -> tuple[list[str], list[dict[str, Any]]]:
-    listed: Any = None
-    lister = getattr(jobs_module, "list_swarm_jobs", None)
-    if callable(lister):
-        try:
-            listed = lister(swarm_id)
-        except TypeError:
-            try:
-                listed = lister(record)
-            except TypeError:
-                listed = None
-    if isinstance(listed, dict):
-        listed = listed.get("jobs") if listed.get("jobs") is not None else listed.get("job_ids")
-    ids: list[str] = []
-    payloads: list[dict[str, Any]] = []
-    if isinstance(listed, list):
-        for item in listed:
-            raw = item.get("job_id") if isinstance(item, dict) else item
-            if not isinstance(raw, str) or not raw.strip():
-                continue
-            jid = raw.strip()
-            if jid not in ids:
-                ids.append(jid)
-            if isinstance(item, dict) and item.get("job_id"):
-                payloads.append(item)
-    if not ids:
-        for raw in record.get("job_ids") or []:
-            if isinstance(raw, str) and raw.strip() and raw.strip() not in ids:
-                ids.append(raw.strip())
-    return ids, payloads
-
-
-def _swarm_jobs(swarm_id: str, record: dict[str, Any]) -> list[dict[str, Any]]:
-    ids, payloads = _list_swarm_job_payloads(swarm_id, record)
-    by_id = {str(p.get("job_id")): p for p in payloads if p.get("job_id")}
-    result: list[dict[str, Any]] = []
-    for jid in ids:
-        job = by_id.get(jid)
-        if job is None:
-            try:
-                job = jobs_module.load_job(jid)
-            except TurnoutError:
-                continue
-        if isinstance(job, dict):
-            result.append(job)
-    return result
+def _verify_out_of_scope_lines(job: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    verify_result = job.get("verify_result")
+    if isinstance(verify_result, dict):
+        if verify_result.get("passed"):
+            lines.append("verify=pass")
+        else:
+            lines.append(f"verify=fail(exit={verify_result.get('exit_code')})")
+    out_of_scope = job.get("out_of_scope_files")
+    if isinstance(out_of_scope, list) and out_of_scope:
+        lines.append(f"out_of_scope={','.join(str(p) for p in out_of_scope)}")
+    return lines
 
 
 def _resolve_run_prompt(args: argparse.Namespace) -> str:
@@ -272,9 +228,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         files=files,
         context=args.context,
         verify=args.verify,
-        swarm_id=args.swarm_id,
-        criteria=args.criteria,
-        target_job_id=args.target_job_id,
     )
     status = str(res.get("status") or "")
     exit_code = 1 if (status in _TERMINAL_JOB_STATUSES and status not in _SUCCESS_JOB_STATUSES) else 0
@@ -294,26 +247,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     fingerprint_line = format_change_fingerprint_compact(res.get("change_fingerprint"))
     if fingerprint_line:
         print(fingerprint_line)
-    run_static_check = res.get("static_check")
-    if isinstance(run_static_check, dict) and run_static_check.get("passed") is False:
-        run_static_line = format_static_check_compact(run_static_check)
-        if run_static_line:
-            print(run_static_line)
-    run_acceptance_line = format_acceptance_compact(res.get("acceptance_report"))
-    if run_acceptance_line:
-        print(run_acceptance_line)
-    run_impact_line = format_impact_compact(res.get("impact_map"))
-    if run_impact_line:
-        print(run_impact_line)
-    run_acc_risk = res.get("acceptance_risk")
-    if status == "completed" and (
-        res.get("error_code") == "ACCEPTANCE_REVIEW_REQUIRED"
-        or (isinstance(run_acc_risk, dict) and run_acc_risk.get("requires_review_before_apply"))
-    ):
-        print(
-            f"gate: ACCEPTANCE_REVIEW_REQUIRED ({format_acceptance_risk_compact(run_acc_risk)}) "
-            f"-> review diff & apply {res.get('job_id', '')}"
-        )
+    for check_line in _verify_out_of_scope_lines(res):
+        print(check_line)
     if res.get("warning"):
         print(f"warning: {res['warning']}")
     if res.get("error"):
@@ -327,19 +262,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_await(args: argparse.Namespace) -> int:
     job_ids = [str(jid) for jid in (getattr(args, "job_ids", None) or [])]
-    swarm_id = getattr(args, "swarm", None)
-    if swarm_id:
-        record = swarm.load_swarm(str(swarm_id))
-        swarm_ids, _ = _list_swarm_job_payloads(str(swarm_id), record)
-        for jid in swarm_ids:
-            if jid not in job_ids:
-                job_ids.append(jid)
-        if not job_ids:
-            if args.json:
-                _print_json({"swarm_id": str(swarm_id), "jobs": [], "timed_out": False, "all_ok": True})
-            else:
-                print(f"no jobs in swarm {swarm_id}")
-            return 0
     if getattr(args, "active", False):
         active_ids = list_active_job_ids(conversation_id=getattr(args, "conv", None))
         for jid in active_ids:
@@ -378,26 +300,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
         sess = str(j.get("session_id") or "").strip()
         sess_suffix = f" session={sess}" if sess else ""
         fingerprint_line = format_change_fingerprint_compact(j.get("change_fingerprint"))
-        await_static_check = j.get("static_check")
-        static_check_line = (
-            format_static_check_compact(await_static_check)
-            if isinstance(await_static_check, dict)
-            and await_static_check.get("passed") is False
-            else ""
-        )
-        acceptance_line = format_acceptance_compact(j.get("acceptance_report"))
-        impact_line = format_impact_compact(j.get("impact_map"))
-        await_acc_risk = j.get("acceptance_risk")
-        await_gate_line = (
-            f"gate: ACCEPTANCE_REVIEW_REQUIRED ({format_acceptance_risk_compact(await_acc_risk)}) "
-            f"-> review diff & apply {j.get('job_id', '')}"
-            if status == "completed"
-            and (
-                j.get("error_code") == "ACCEPTANCE_REVIEW_REQUIRED"
-                or (isinstance(await_acc_risk, dict) and await_acc_risk.get("requires_review_before_apply"))
-            )
-            else ""
-        )
+        check_lines = _verify_out_of_scope_lines(j)
         if brief and healthy:
             duration_ms = j.get("duration_ms") or 0
             try:
@@ -412,14 +315,8 @@ def _cmd_await(args: argparse.Namespace) -> int:
             print(line)
             if fingerprint_line:
                 print(fingerprint_line)
-            if static_check_line:
-                print(static_check_line)
-            if acceptance_line:
-                print(acceptance_line)
-            if impact_line:
-                print(impact_line)
-            if await_gate_line:
-                print(await_gate_line)
+            for check_line in check_lines:
+                print(check_line)
             if changed:
                 print(f"files={','.join(str(x) for x in changed)}")
             continue
@@ -430,14 +327,8 @@ def _cmd_await(args: argparse.Namespace) -> int:
         )
         if fingerprint_line:
             print(fingerprint_line)
-        if static_check_line:
-            print(static_check_line)
-        if acceptance_line:
-            print(acceptance_line)
-        if impact_line:
-            print(impact_line)
-        if await_gate_line:
-            print(await_gate_line)
+        for check_line in check_lines:
+            print(check_line)
         if changed:
             print(f"changed_files: {', '.join(str(x) for x in changed)}")
         if j.get("warning"):
@@ -465,75 +356,7 @@ def _cmd_await(args: argparse.Namespace) -> int:
             )
     if timed_out:
         print("[AWAIT TIMEOUT] 部分任务仍在运行中。")
-    if getattr(args, "brief", False) and swarm_id:
-        print(swarm.format_swarm_brief(str(swarm_id), res.get("jobs") or []))
     return exit_code
-
-
-def _cmd_swarm(args: argparse.Namespace) -> int:
-    action = args.action
-    swarm_id = getattr(args, "swarm_id", None)
-    if action == "list":
-        summaries: list[dict[str, Any]] = []
-        for record in swarm.list_swarms(limit=50):
-            if not isinstance(record, dict):
-                continue
-            sid = str(record.get("swarm_id") or "")
-            if not sid:
-                continue
-            summaries.append(
-                swarm.compute_swarm_summary(record, _swarm_jobs(sid, record))
-            )
-        if args.json:
-            _print_json({"swarms": summaries})
-        elif not summaries:
-            print("暂无 Swarm 记录。")
-        else:
-            for item in summaries:
-                print(
-                    f"{item.get('swarm_id')}  {str(item.get('status')):<10}  "
-                    f"total={item.get('total_jobs', 0)}  "
-                    f"tokens={item.get('non_cache_tokens', 0)}"
-                )
-        return 0
-    if not swarm_id:
-        raise TurnoutError("INVALID_ARGUMENT", f"swarm {action} 需要提供 swarm_id。")
-    swarm_id = str(swarm_id)
-    if action == "status":
-        record = swarm.load_swarm(swarm_id)
-        member_jobs = _swarm_jobs(swarm_id, record)
-        summary = swarm.compute_swarm_summary(record, member_jobs)
-        brief = swarm.format_swarm_brief(swarm_id, member_jobs)
-        if args.json:
-            _print_json({"swarm_id": swarm_id, "summary": summary, "brief": brief})
-        else:
-            print(brief)
-        return 0
-    if action == "stop":
-        res = swarm.stop_swarm(swarm_id)
-    elif action == "apply":
-        res = swarm.apply_swarm(swarm_id, force=bool(args.force))
-    elif action == "undo":
-        res = swarm.undo_swarm(swarm_id, force=bool(args.force))
-    elif action == "discard":
-        res = swarm.discard_swarm(swarm_id)
-    else:
-        raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm action：{action!r}")
-    if args.json:
-        _print_json(res)
-    else:
-        print(f"swarm={swarm_id} action={action} status={res.get('status')}")
-        for key in (
-            "stopped_job_ids",
-            "applied_job_ids",
-            "undone_job_ids",
-            "discarded_job_ids",
-            "skipped_job_ids",
-        ):
-            values = res.get(key)
-            if values:
-                print(f"{key}={','.join(str(v) for v in values)}")
-    return 0
 
 
 def _cmd_guard_refresh(args: argparse.Namespace) -> int:
@@ -630,9 +453,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--files", action="append", default=None, help="允许改动的目标文件（可重复或逗号分隔）")
     p_run.add_argument("--context", default=None, help="共享上下文文本")
     p_run.add_argument("--verify", default=None, help="建议验收命令")
-    p_run.add_argument("--swarm-id", default=None, help="归属 Swarm ID")
-    p_run.add_argument("--criteria", action="append", default=None, help="业务验收条件（可重复指定多条）")
-    p_run.add_argument("--target-job", dest="target_job_id", default=None, help="独立审查关联的目标任务 ID（仅 task_type=review）")
     p_run.add_argument("--json", action="store_true", help="输出完整 JSON")
 
     p_list = sub.add_parser("list", help="列出最近任务与状态")
@@ -668,7 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("value", choices=("minimal", "monitor"))
 
     p_ap = sub.add_parser("apply-policy", help="切换写任务合入策略")
-    p_ap.add_argument("value", choices=("review", "auto_apply"))
+    p_ap.add_argument("value", choices=("review", "auto", "auto_apply"))
 
     p_status = sub.add_parser("status", help="查看单任务状态 JSON")
     p_status.add_argument("job_id")
@@ -696,7 +516,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_await.add_argument("--tail", type=int, default=1500, help="摘要截取字符数（默认 1500）")
     p_await.add_argument("--brief", action="store_true", help="健康完成任务仅输出紧凑单行摘要")
-    p_await.add_argument("--swarm", default=None, help="等待指定 Swarm 内全部任务完成")
     p_await.add_argument("--json", action="store_true")
 
     p_models = sub.add_parser("models", help="列出指定后端可用模型")
@@ -735,16 +554,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Worktree 基线：workspace（含未提交改动）或 head",
     )
-    p_c_swarm = cfg_sub.add_parser("set-swarm", help="设置 Swarm 并行强度、并发上限与严格文件锁")
-    p_c_swarm.add_argument("intensity", choices=("off", "light", "standard", "turbo"))
-    p_c_swarm.add_argument("--max-concurrency", type=int, default=None, help="并发上限 1-8")
-    p_c_swarm.add_argument("--strict-lock", choices=("on", "off"), default=None, help="严格文件冲突锁")
-
-    p_swarm = sub.add_parser("swarm", help="查看或批量控制 Swarm")
-    p_swarm.add_argument("action", choices=("list", "status", "stop", "apply", "undo", "discard"))
-    p_swarm.add_argument("swarm_id", nargs="?", default=None)
-    p_swarm.add_argument("--force", action="store_true")
-    p_swarm.add_argument("--json", action="store_true")
 
     p_guard = sub.add_parser("guard-refresh", help="刷新前检查是否存在窗口活跃任务")
     p_guard.add_argument("--json", action="store_true")
@@ -794,7 +603,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(set_modes(view_mode=args.value))
             return 0
         if cmd == "apply-policy":
-            _print_json(set_modes(apply_policy=args.value))
+            policy = "auto" if args.value == "auto_apply" else args.value
+            _print_json(set_modes(apply_policy=policy))
             return 0
         if cmd == "status":
             _print_json(get_job_status(args.job_id))
@@ -869,22 +679,6 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 _print_json(save_backend_settings(limits=lim))
                 return 0
-            if action == "set-swarm":
-                swarm_cfg: dict[str, Any] = {"intensity": args.intensity}
-                if args.max_concurrency is not None:
-                    _require_range(
-                        "--max-concurrency",
-                        args.max_concurrency,
-                        1,
-                        8,
-                    )
-                    swarm_cfg["max_concurrency"] = args.max_concurrency
-                if args.strict_lock is not None:
-                    swarm_cfg["strict_file_lock"] = args.strict_lock == "on"
-                _print_json(save_backend_settings(swarm=swarm_cfg))
-                return 0
-        if cmd == "swarm":
-            return _cmd_swarm(args)
         if cmd == "guard-refresh":
             return _cmd_guard_refresh(args)
         if cmd == "cleanup":
@@ -905,14 +699,6 @@ def main(argv: list[str] | None = None) -> int:
             oos_text = f"越界文件：{', '.join(oos)}；" if oos else ""
             print(
                 f"OUT_OF_SCOPE_EDIT: {oos_text}已中止合入，如确认覆盖请追加 --force。",
-                file=sys.stderr,
-            )
-        elif exc.code == "STATIC_CHECK_FAILED":
-            issues = exc.details.get("issues") if isinstance(exc.details, dict) else None
-            issue_count = len(issues) if isinstance(issues, list) else 0
-            print(
-                f"STATIC_CHECK_FAILED: 静态体检未通过（{issue_count} 项问题），"
-                "已中止合入，如确认覆盖请追加 --force。",
                 file=sys.stderr,
             )
         return 1

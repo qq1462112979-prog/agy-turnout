@@ -120,7 +120,7 @@ class TestWebBridge(unittest.TestCase):
         self.assertEqual(status, 401)
         self.assertEqual(json.loads(body)["code"], "UNAUTHORIZED")
 
-        for path in ("/api/state", "/api/jobs", "/api/jobs/j1", "/api/swarms"):
+        for path in ("/api/state", "/api/jobs", "/api/jobs/j1"):
             with self.subTest(path=path):
                 status, _, body = self._request("GET", path)
                 self.assertEqual(status, 401)
@@ -250,11 +250,54 @@ class TestWebBridge(unittest.TestCase):
         mock_modes.assert_called_once_with(
             dispatch_mode=None,
             view_mode="monitor",
-            delegation_level=None,
             apply_policy=None,
-            swarm_intensity=None,
+            default_backend=None,
             data_dir=self.data_dir,
         )
+
+    def test_models_endpoint_auth_backend_and_delegation(self) -> None:
+        status, _, body = self._request("GET", "/api/models?backend=opencode")
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(body)["code"], "UNAUTHORIZED")
+
+        auth = {"X-Turnout-Token": self.token}
+        for path in ("/api/models", "/api/models?backend=", "/api/models?backend=%20%20"):
+            with self.subTest(path=path):
+                status, _, body = self._request("GET", path, headers=auth)
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(body)["code"], "INVALID_ARGUMENT")
+
+        expected = {
+            "backend": "opencode",
+            "models": ["model-a"],
+            "source": "probe",
+            "secrets": {},
+            "secret_slots": [],
+        }
+        with patch.object(
+            web_bridge.turnout_mcp, "_ui_list_models", return_value=expected, create=True
+        ) as mock_models:
+            status, _, body = self._request(
+                "GET", "/api/models?backend=opencode", headers=auth
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), expected)
+        mock_models.assert_called_once_with({"backend": "opencode"})
+
+        with patch.object(
+            web_bridge,
+            "list_backend_models",
+            return_value={"backend": "dsh", "models": ["m1"], "source": "config"},
+        ) as mock_list, patch.object(
+            web_bridge, "secret_status", return_value={"KEY": {"configured": False, "source": "none"}}
+        ), patch.object(web_bridge, "list_secret_slots", return_value=[]):
+            status, _, body = self._request("GET", "/api/models?backend=dsh", headers=auth)
+        self.assertEqual(status, 200)
+        parsed = json.loads(body)
+        self.assertEqual(parsed["models"], ["m1"])
+        self.assertIn("secrets", parsed)
+        self.assertIn("secret_slots", parsed)
+        mock_list.assert_called_once_with("dsh", data_dir=self.data_dir)
 
     def test_main_env_token_and_generated_token_file(self) -> None:
         fake = MagicMock()

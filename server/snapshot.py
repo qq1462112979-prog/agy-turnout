@@ -145,6 +145,9 @@ def _matches_base_blob(
     import subprocess
 
     try:
+        from server.config import hidden_window_creationflags
+
+        cflags = hidden_window_creationflags()
         rel_posix = rel.replace("\\", "/")
         base_oid = subprocess.run(
             ["git", "rev-parse", f"{base_commit}:{rel_posix}"],
@@ -154,6 +157,7 @@ def _matches_base_blob(
             encoding="utf-8",
             shell=False,
             check=False,
+            creationflags=cflags,
         )
         if base_oid.returncode != 0 or not base_oid.stdout.strip():
             return False
@@ -165,6 +169,7 @@ def _matches_base_blob(
             encoding="utf-8",
             shell=False,
             check=False,
+            creationflags=cflags,
         )
         return work_oid.returncode == 0 and work_oid.stdout.strip() == base_oid.stdout.strip()
     except OSError:

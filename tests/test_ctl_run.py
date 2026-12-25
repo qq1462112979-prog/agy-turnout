@@ -88,8 +88,6 @@ class TestCtlRun(unittest.TestCase):
                     "ctx",
                     "--verify",
                     "pytest -q",
-                    "--swarm-id",
-                    "sw_1",
                 ]
             )
         self.assertEqual(code, 0, err)
@@ -109,12 +107,11 @@ class TestCtlRun(unittest.TestCase):
             files=["a.py", "b.py", "c.py"],
             context="ctx",
             verify="pytest -q",
-            swarm_id="sw_1",
-            criteria=None,
-            target_job_id=None,
         )
         self.assertIn("job=job_abc123", out)
         self.assertIn("status=running", out)
+        self.assertIn("auto_applied=False", out)
+        self.assertIn("changed=0", out)
         self.assertIn("session=sess_1", out)
         self.assertIn("worktree=C:/wt/job_abc123", out)
 

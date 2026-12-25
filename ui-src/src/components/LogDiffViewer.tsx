@@ -3,7 +3,6 @@ import { OpticalCollapse, OpticalScrollArea } from '../optical/react/index';
 import type { DiffResponse, JobActivity, JobRecord, LogEvent } from '../types';
 import { parseUnifiedDiff, type FileChangeKind, type ParsedFileDiff } from '../utils/diff';
 import {
-  type AcceptanceBadgeTone,
   canApplyJob,
   canDiscardJob,
   canUndoJob,
@@ -13,17 +12,17 @@ import {
   formatErrorBadge,
   formatFullTimestamp,
   formatShortId,
-  formatStaticIssueKind,
   formatTimestamp,
   formatTokens,
   formatTps,
   getAcceptanceBadgeClass,
   getStatusMeta,
+  getVerifyResultBadge,
   isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
 
-export type ViewerTab = 'summary' | 'logs' | 'diff';
+export type ViewerTab = 'summary' | 'verify' | 'logs' | 'diff';
 
 export interface LogDiffViewerProps {
   job: JobRecord | null;
@@ -51,6 +50,7 @@ export interface LogDiffViewerProps {
 const RAW_LOG_VISIBLE_LINES = 400;
 const TIMELINE_PAGE_SIZE = 200;
 const PIN_TOP_THRESHOLD_PX = 24;
+const VERIFY_OUTPUT_PREVIEW_CHARS = 500;
 const TOOLBAR_BUTTON_CLASS =
   'optical-btn-ghost inline-flex items-center justify-center rounded-full px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
 
@@ -60,21 +60,6 @@ function headerButtonClass(variant: HeaderButtonVariant): string {
   const padding = variant === 'ghost' ? 'px-2' : 'px-2.5';
   return `optical-btn-${variant} inline-flex items-center justify-center whitespace-nowrap rounded-full ${padding} py-1 text-[11px] leading-tight font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed`;
 }
-
-type AcceptanceRowStatus = 'pass' | 'fail' | 'unverified';
-
-const ACCEPTANCE_STATUS_META: Record<AcceptanceRowStatus, { label: string; tone: AcceptanceBadgeTone }> = {
-  pass: { label: '通过', tone: 'success' },
-  fail: { label: '未达标', tone: 'danger' },
-  unverified: { label: '待实测', tone: 'warning' },
-};
-
-const ACCEPTANCE_VERDICT_META: Record<string, { label: string; tone: AcceptanceBadgeTone }> = {
-  pass: { label: '业务通过', tone: 'success' },
-  fail: { label: '业务未达标', tone: 'danger' },
-  needs_verify: { label: '待实测', tone: 'warning' },
-  self_reported: { label: '仅自检', tone: 'neutral' },
-};
 
 const EVENT_KIND_META: Record<string, { label: string; textCls: string }> = {
   step: { label: '步骤', textCls: 'text-status-info' },
@@ -353,6 +338,13 @@ function ActivityEventRow({
   );
 }
 
+const DIFF_MAX_LINE_DISPLAY_CHARS = 1200;
+const DIFF_MINIFIED_LINE_THRESHOLD = 1000;
+
+function isOversizedSingleLineFile(file: ParsedFileDiff): boolean {
+  return file.lines.some((line) => line.length > DIFF_MINIFIED_LINE_THRESHOLD);
+}
+
 function renderDiffLine(line: string, idx: number) {
   let cls = 'text-ink-secondary';
   if (line.startsWith('diff --git ') || line.startsWith('index ')) {
@@ -366,9 +358,13 @@ function renderDiffLine(line: string, idx: number) {
   } else if (line.startsWith('-')) {
     cls = 'text-status-danger';
   }
+  const displayLine =
+    line.length > DIFF_MAX_LINE_DISPLAY_CHARS
+      ? `${line.slice(0, DIFF_MAX_LINE_DISPLAY_CHARS)} … [单行过长，已截断显示前 ${DIFF_MAX_LINE_DISPLAY_CHARS} 字符]`
+      : line;
   return (
-    <div key={idx} className={`whitespace-pre-wrap break-all leading-relaxed ${cls}`}>
-      {line || ' '}
+    <div key={idx} className={`whitespace-pre-wrap break-words leading-relaxed ${cls}`}>
+      {displayLine || ' '}
     </div>
   );
 }
@@ -443,10 +439,12 @@ export function LogDiffViewer({
   const [copied, setCopied] = useState(false);
   const [expandedCode, setExpandedCode] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string>('__all__');
+  const [expandedOversizedFiles, setExpandedOversizedFiles] = useState<Record<string, boolean>>({});
   const [showAllRawLogs, setShowAllRawLogs] = useState(false);
   const [timelineLimit, setTimelineLimit] = useState(TIMELINE_PAGE_SIZE);
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [promptMode, setPromptMode] = useState<'business' | 'assembled'>('business');
+  const [verifyOutputExpanded, setVerifyOutputExpanded] = useState(false);
   const fileRailRef = useRef<HTMLDivElement | null>(null);
   const logsScrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedTopRef = useRef(true);
@@ -467,6 +465,7 @@ export function LogDiffViewer({
     setTimelineLimit(TIMELINE_PAGE_SIZE);
     setPromptExpanded(false);
     setPromptMode('business');
+    setVerifyOutputExpanded(false);
     pinnedTopRef.current = true;
   }, [job?.job_id]);
 
@@ -490,7 +489,7 @@ export function LogDiffViewer({
 
   useEffect(() => {
     if (activeTab !== 'logs') return;
-    if (!job || (job.status !== 'running' && job.status !== 'queued')) return;
+    if (!job || job.status !== 'running') return;
     const viewport = logsScrollRef.current?.querySelector<HTMLElement>('.optical-scroll-viewport');
     if (!viewport) return;
     if (pinnedTopRef.current) {
@@ -565,14 +564,32 @@ export function LogDiffViewer({
     return () => el.removeEventListener('wheel', handleWheel);
   }, [hasFileRail, job?.job_id]);
 
-  const getCopyPayload = (): string =>
-    activeTab === 'logs'
-      ? logText
-      : activeTab === 'diff'
-        ? selectedFile === '__all__'
-          ? (diffData?.diff ?? '')
-          : (visibleDiffFiles.map((f) => f.lines.join('\n')).join('\n') || diffData?.diff || '')
-        : job?.summary ?? '';
+  const getCopyPayload = (): string => {
+    if (activeTab === 'logs') return logText;
+    if (activeTab === 'diff') {
+      return selectedFile === '__all__'
+        ? (diffData?.diff ?? '')
+        : (visibleDiffFiles.map((f) => f.lines.join('\n')).join('\n') || diffData?.diff || '');
+    }
+    if (activeTab === 'verify') {
+      const chunks: string[] = [];
+      if (job?.verify_result) {
+        const vr = job.verify_result;
+        chunks.push(
+          `verify: ${vr.passed ? 'pass' : vr.timed_out ? 'timeout' : 'fail'} (exit=${vr.exit_code ?? 'none'})`,
+        );
+        if (vr.command) chunks.push(`cmd: ${vr.command}`);
+        if (vr.output) chunks.push(vr.output);
+      }
+      if (job?.error?.message) chunks.push(`error(${job.error.code ?? 'ERROR'}): ${job.error.message}`);
+      if (job?.warning) chunks.push(`warning: ${job.warning}`);
+      if (job?.out_of_scope_files?.length) {
+        chunks.push(`out_of_scope: ${job.out_of_scope_files.join(', ')}`);
+      }
+      return chunks.join('\n');
+    }
+    return job?.summary ?? '';
+  };
 
   const handleCopy = async () => {
     const payload = getCopyPayload();
@@ -610,9 +627,6 @@ export function LogDiffViewer({
   const outOfScopeFiles = (Array.isArray(job.out_of_scope_files) ? job.out_of_scope_files : []).filter(
     (filePath): filePath is string => typeof filePath === 'string',
   );
-  const staticCheck = job.static_check ?? null;
-  const staticCheckIssues = Array.isArray(staticCheck?.issues) ? staticCheck.issues : [];
-  const staticCheckFailed = Boolean(staticCheck && staticCheck.passed === false);
   const fingerprintByPath = new Map<
     string,
     { path: string; op: string; added: number; deleted: number; binary?: boolean }
@@ -638,14 +652,14 @@ export function LogDiffViewer({
       : (job.change_fingerprint?.total_deleted ?? 0);
   const usage = job.usage;
   const meta = getStatusMeta(job.status);
-  const showStop = (job.status === 'running' || job.status === 'queued') && Boolean(onStop);
+  const showStop = job.status === 'running' && Boolean(onStop);
   const showApply = canApplyJob(job) && Boolean(onApply);
   const showForceRecover = !showApply && Boolean(job.has_recoverable_changes) && Boolean(onApply);
   const applyLabel = isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用';
   const showUndo = canUndoJob(job) && Boolean(onUndo);
   const showDiscard = canDiscardJob(job) && Boolean(onDiscard);
   const hasFooterActions = showStop || showApply || showForceRecover || showUndo || showDiscard;
-  const isActiveJob = job.status === 'running' || job.status === 'queued';
+  const isActiveJob = job.status === 'running';
   const hasPromptBlock = Boolean(job.prompt || job.assembled_prompt || job.prompt_preview);
   const hasAssembledPrompt = Boolean(job.prompt && job.assembled_prompt);
   const activePromptText =
@@ -653,108 +667,32 @@ export function LogDiffViewer({
       ? job.assembled_prompt
       : job.prompt || job.assembled_prompt || job.prompt_preview || '';
   const previewPrompt = activePromptText;
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
-  const errorCode = job.error?.code ?? job.error_code ?? null;
-  const errorCodeIsWarning =
-    errorCode === 'OUT_OF_SCOPE_EDIT' ||
-    errorCode === 'ACCEPTANCE_REVIEW_REQUIRED' ||
-    job.static_check_override === true;
-  const acceptanceRisk = job.acceptance_risk ?? null;
-  const showAcceptanceRiskBanner = Boolean(
-    acceptanceRisk &&
-      (job.error_code === 'ACCEPTANCE_REVIEW_REQUIRED' || acceptanceRisk.risk_level === 'high'),
-  );
-  const acceptanceRiskReasons =
-    showAcceptanceRiskBanner && Array.isArray(acceptanceRisk?.reasons)
-      ? acceptanceRisk.reasons.filter(
-          (reason): reason is string => typeof reason === 'string' && reason.trim().length > 0,
-        )
-      : [];
-  const acceptanceRiskCoreCount =
-    typeof acceptanceRisk?.core_files_count === 'number' &&
-    Number.isFinite(acceptanceRisk.core_files_count) &&
-    acceptanceRisk.core_files_count > 0
-      ? acceptanceRisk.core_files_count
-      : 0;
-  const acceptanceRiskImpactCount =
-    typeof acceptanceRisk?.impact_files_count === 'number' &&
-    Number.isFinite(acceptanceRisk.impact_files_count) &&
-    acceptanceRisk.impact_files_count > 0
-      ? acceptanceRisk.impact_files_count
-      : 0;
-  const acceptanceRiskLevelLabel =
-    acceptanceRisk?.risk_level === 'high'
-      ? '高风险'
-      : acceptanceRisk?.risk_level === 'medium'
-        ? '中风险'
-        : acceptanceRisk?.risk_level === 'low'
-          ? '低风险'
-          : String(acceptanceRisk?.risk_level ?? '风险');
+  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
+  const errorCode = job.error?.code ?? null;
+  const errorCodeIsWarning = errorCode === 'OUT_OF_SCOPE_EDIT';
+  const verifyResult = job.verify_result ?? null;
+  const verifyBadge = verifyResult ? getVerifyResultBadge(verifyResult) : null;
+  const verifyOutput = (verifyResult?.output ?? '').trim();
+  const verifyOutputHasMore = verifyOutput.length > VERIFY_OUTPUT_PREVIEW_CHARS;
+  const verifyOutputVisible = Boolean(verifyOutput) && (!verifyResult?.passed || verifyOutputExpanded);
+  const verifyOutputText = verifyOutputVisible
+    ? verifyOutputExpanded || !verifyOutputHasMore
+      ? verifyOutput
+      : `${verifyOutput.slice(0, VERIFY_OUTPUT_PREVIEW_CHARS)}…`
+    : '';
+  const showVerifyOutputToggle =
+    Boolean(verifyOutput) && (verifyOutputHasMore || Boolean(verifyResult?.passed));
   const showReviewCallout = Boolean(
-    errorBadge || job.error || job.warning || errorCode || outOfScopeFiles.length > 0 || staticCheckFailed,
+    errorBadge || job.error || job.warning || errorCode || outOfScopeFiles.length > 0,
   );
-  const acceptanceReport = job.acceptance_report ?? null;
-  const reportItems = Array.isArray(acceptanceReport?.items) ? acceptanceReport.items : [];
-  const reportBlockers = Array.isArray(acceptanceReport?.blockers)
-    ? acceptanceReport.blockers.filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
-    : [];
-  const promptCriteria = Array.isArray(job.prompt_criteria)
-    ? job.prompt_criteria.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-    : [];
-  const acceptanceRows: Array<{
-    key: string;
-    index: number;
-    criterion: string;
-    status: AcceptanceRowStatus;
-    evidence: string;
-  }> =
-    reportItems.length > 0
-      ? reportItems
-          .filter((item) => Boolean(item && typeof item === 'object'))
-          .map((item, idx) => ({
-            key: `report-${idx}-${item.index ?? idx}`,
-            index: typeof item.index === 'number' && Number.isFinite(item.index) ? item.index : idx + 1,
-            criterion: typeof item.criterion === 'string' ? item.criterion : '',
-            status: item.status === 'pass' || item.status === 'fail' ? item.status : 'unverified',
-            evidence: typeof item.evidence === 'string' ? item.evidence : '',
-          }))
-      : promptCriteria.map((criterion, idx) => ({
-          key: `prompt-${idx}`,
-          index: idx + 1,
-          criterion,
-          status: 'unverified' as const,
-          evidence: '',
-        }));
-  const hasAcceptanceChecklist = Boolean(acceptanceReport) || promptCriteria.length > 0;
-  const acceptanceSourceLabel = acceptanceReport
-    ? acceptanceReport.source === 'independent_review'
-      ? '独立审查核验'
-      : '子代理自检 · 未独立复核'
-    : '待核验';
-  const acceptanceVerdict =
-    acceptanceReport && typeof acceptanceReport.verdict === 'string'
-      ? (ACCEPTANCE_VERDICT_META[acceptanceReport.verdict] ?? null)
-      : null;
-  const reviewJobId =
-    (acceptanceReport &&
-    typeof acceptanceReport.review_job_id === 'string' &&
-    acceptanceReport.review_job_id
-      ? acceptanceReport.review_job_id
-      : null) ||
-    (typeof job.review_job_id === 'string' && job.review_job_id ? job.review_job_id : null);
-  const impactMap = job.impact_map ?? null;
-  const impactedFiles = Array.isArray(impactMap?.impacted_files)
-    ? impactMap.impacted_files.filter((file) => Boolean(file && typeof file === 'object'))
-    : [];
-  const hasImpactMap = impactedFiles.length > 0;
-  const totalImpactedFiles =
-    typeof impactMap?.total_impacted_files === 'number' && Number.isFinite(impactMap.total_impacted_files)
-      ? impactMap.total_impacted_files
-      : impactedFiles.length;
-  const truncatedImpacted =
-    typeof impactMap?.truncated === 'number' && Number.isFinite(impactMap.truncated)
-      ? impactMap.truncated
-      : 0;
+  const hasVerifyTab = Boolean(verifyResult || showReviewCallout);
+  const verifyTabTone: 'danger' | 'warning' | 'success' =
+    (verifyResult && !verifyResult.passed) || (job.error && !errorCodeIsWarning)
+      ? 'danger'
+      : Boolean(job.warning || outOfScopeFiles.length > 0 || errorCodeIsWarning || verifyResult?.timed_out)
+        ? 'warning'
+        : 'success';
+  const effectiveTab: ViewerTab = activeTab === 'verify' && !hasVerifyTab ? 'summary' : activeTab;
   const showUsageGrid = Boolean(usage) || (job.duration_ms !== null && job.duration_ms !== undefined);
   const rawRecentActivities = (job.recent_activities ?? []).filter(
     (act): act is JobActivity => Boolean(act && typeof act === 'object'),
@@ -772,12 +710,16 @@ export function LogDiffViewer({
   const copyPayload = getCopyPayload();
   const canCopy = copyPayload.trim().length > 0;
   const isRefreshing =
-    activeTab === 'summary' ? summaryLoading : activeTab === 'diff' ? diffLoading : logLoading;
-  const refreshDisabled = activeTab === 'summary' && !onRefreshSummary;
+    effectiveTab === 'summary' || effectiveTab === 'verify'
+      ? summaryLoading
+      : effectiveTab === 'diff'
+        ? diffLoading
+        : logLoading;
+  const refreshDisabled = (effectiveTab === 'summary' || effectiveTab === 'verify') && !onRefreshSummary;
   const handleRefreshActive = () => {
     if (isRefreshing) return;
-    if (activeTab === 'summary') onRefreshSummary?.();
-    else if (activeTab === 'diff') onRefreshDiff();
+    if (effectiveTab === 'summary' || effectiveTab === 'verify') onRefreshSummary?.();
+    else if (effectiveTab === 'diff') onRefreshDiff();
     else onRefreshLogs();
   };
 
@@ -812,7 +754,7 @@ export function LogDiffViewer({
       className={
         embedded
           ? 'rounded-opt-md bg-surface-2 overflow-hidden'
-          : 'rounded-opt-lg bg-surface-1 overflow-hidden'
+          : 'bg-surface-1 overflow-hidden'
       }
       onClick={(e) => {
         if (embedded) e.stopPropagation();
@@ -824,7 +766,7 @@ export function LogDiffViewer({
           <div className="flex items-center gap-2 min-w-0">
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
-                job.status === 'running' || job.status === 'queued' ? 'animate-pulse' : ''
+                job.status === 'running' ? 'animate-pulse' : ''
               }`}
               aria-hidden="true"
             />
@@ -861,7 +803,7 @@ export function LogDiffViewer({
                   onClick={() => onStop?.(job.job_id)}
                   className={headerButtonClass('tonal')}
                 >
-                  {job.status === 'queued' ? '取消排队' : '停止'}
+                  停止
                 </button>
               ) : null}
               {showApply ? (
@@ -909,18 +851,40 @@ export function LogDiffViewer({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'summary'}
-            data-active={activeTab === 'summary' ? 'true' : 'false'}
+            aria-selected={effectiveTab === 'summary'}
+            data-active={effectiveTab === 'summary' ? 'true' : 'false'}
             onClick={() => onTabChange('summary')}
             className="optical-file-tab px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer"
           >
             摘要
           </button>
+          {hasVerifyTab ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveTab === 'verify'}
+              data-active={effectiveTab === 'verify' ? 'true' : 'false'}
+              onClick={() => onTabChange('verify')}
+              className="optical-file-tab px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <span>验证</span>
+              <span
+                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                  verifyTabTone === 'danger'
+                    ? 'bg-status-danger'
+                    : verifyTabTone === 'warning'
+                      ? 'bg-status-warning'
+                      : 'bg-status-success'
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+          ) : null}
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'diff'}
-            data-active={activeTab === 'diff' ? 'true' : 'false'}
+            aria-selected={effectiveTab === 'diff'}
+            data-active={effectiveTab === 'diff' ? 'true' : 'false'}
             onClick={() => onTabChange('diff')}
             className="optical-file-tab px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
           >
@@ -936,8 +900,8 @@ export function LogDiffViewer({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'logs'}
-            data-active={activeTab === 'logs' ? 'true' : 'false'}
+            aria-selected={effectiveTab === 'logs'}
+            data-active={effectiveTab === 'logs' ? 'true' : 'false'}
             onClick={() => onTabChange('logs')}
             className="optical-file-tab px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer"
           >
@@ -974,7 +938,7 @@ export function LogDiffViewer({
 
       {/* Smooth Measured-Height Morph across Summary / Diff / Logs tabs (Zero-CLS) */}
       <OpticalCollapse open contentKey={`${job.job_id}:${activeTab}`}>
-        {activeTab === 'summary' ? (
+        {effectiveTab === 'summary' ? (
           <div className={`flex flex-col ${codeHeight} px-3.5 pt-1.5 pb-3 transition-[height] duration-300 overflow-hidden`}>
             {/* Collapsible task prompt block (Monitor mode only; embedded accordion renders it in-place in header) */}
             {!embedded && hasPromptBlock ? (
@@ -1097,292 +1061,6 @@ export function LogDiffViewer({
                 className={`shrink-0 ${!embedded && hasPromptBlock ? 'pt-2' : ''} text-[10px] font-mono text-ink-subtle truncate`}
               >
                 {job.model}
-              </div>
-            ) : null}
-
-            {showAcceptanceRiskBanner ? (
-              <div
-                className={`shrink-0 mt-2.5 rounded-opt-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 space-y-1 min-w-0`}
-              >
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                  <span className="text-[11px] font-medium text-status-warning whitespace-nowrap">
-                    先审后合 · {acceptanceRiskLevelLabel}待审阅
-                  </span>
-                  {acceptanceRiskCoreCount > 0 ? (
-                    <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap optical-tabular">
-                      核心文件 {acceptanceRiskCoreCount}
-                    </span>
-                  ) : null}
-                  {acceptanceRiskImpactCount > 0 ? (
-                    <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap optical-tabular">
-                      影响文件 {acceptanceRiskImpactCount}
-                    </span>
-                  ) : null}
-                </div>
-                {acceptanceRiskReasons.length > 0 ? (
-                  <ul className="space-y-0.5 min-w-0">
-                    {acceptanceRiskReasons.map((reason, idx) => (
-                      <li
-                        key={`${idx}-${reason}`}
-                        className="min-w-0 text-[10px] text-ink-secondary leading-relaxed break-words"
-                      >
-                        · {reason}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-                <p className="text-[10px] text-ink-muted leading-relaxed">
-                  请先切至「DIFF」审阅改动与影响面，确认无误后点击「应用」合入。
-                </p>
-              </div>
-            ) : null}
-
-            {showReviewCallout ? (
-              <div
-                className={`shrink-0 mt-2.5 rounded-opt-md ${chipSurface} p-3 space-y-1.5 max-h-24 overflow-y-auto`}
-              >
-                {errorBadge || job.error || errorCode ? (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {errorBadge ? (
-                      <span
-                        className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium ${
-                          errorCodeIsWarning
-                            ? 'bg-status-warning/10 text-status-warning'
-                            : 'bg-status-danger/10 text-status-danger'
-                        }`}
-                      >
-                        {errorBadge}
-                      </span>
-                    ) : null}
-                    {errorCode ? (
-                      <span
-                        className={`text-[11px] font-mono ${
-                          errorCodeIsWarning ? 'text-status-warning' : 'text-status-danger'
-                        }`}
-                      >
-                        {errorCode}
-                      </span>
-                    ) : null}
-                  </div>
-                ) : null}
-                {job.error?.message ? (
-                  <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
-                    {job.error.message}
-                  </p>
-                ) : null}
-                {job.warning ? (
-                  <p className="text-xs text-status-warning leading-relaxed whitespace-pre-wrap break-words">
-                    {job.warning}
-                  </p>
-                ) : null}
-                {outOfScopeFiles.length > 0 ? (
-                  <div className="rounded-opt-sm border border-status-warning/30 bg-status-warning/10 px-2 py-1.5 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] font-medium text-status-warning">
-                        越界文件（{outOfScopeFiles.length}）
-                      </span>
-                      {job.out_of_scope_override ? (
-                        <span
-                          className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
-                          title="越界改动已强制放行"
-                        >
-                          已放行
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {outOfScopeFiles.map((filePath) => (
-                        <span
-                          key={filePath}
-                          className="max-w-full truncate rounded-opt-sm bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-status-warning"
-                          title={filePath}
-                        >
-                          {filePath}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-                {staticCheck && staticCheckFailed ? (
-                  <div className="rounded-opt-sm border border-status-danger/30 bg-status-danger/10 px-2 py-1.5 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] font-medium text-status-danger">
-                        静态体检未通过
-                      </span>
-                      {job.static_check_override ? (
-                        <span
-                          className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
-                          title="静态体检问题已强制放行"
-                        >
-                          已放行
-                        </span>
-                      ) : null}
-                      <span className="text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
-                        已检 {staticCheck.checked_files ?? 0} 文件
-                      </span>
-                    </div>
-                    {staticCheckIssues.length > 0 ? (
-                      <ul className="space-y-0.5">
-                        {staticCheckIssues.map((issue, idx) => (
-                          <li
-                            key={`${issue.path}:${issue.line}:${issue.kind}:${idx}`}
-                            className="font-mono text-[10px] leading-relaxed text-ink-primary break-all"
-                          >
-                            <span className="text-ink-secondary">
-                              {issue.path}:{issue.line}
-                            </span>
-                            {' · '}[{formatStaticIssueKind(issue.kind)}] {issue.message}
-                          </li>
-                        ))}
-                        {(staticCheck.truncated_issues ?? 0) > 0 ? (
-                          <li className="text-[10px] text-ink-muted">
-                            …另有 {staticCheck.truncated_issues} 条未展示
-                          </li>
-                        ) : null}
-                      </ul>
-                    ) : (
-                      <p className="text-[11px] text-ink-secondary leading-relaxed">
-                        静态体检未通过，请查看详情或修复后重试
-                      </p>
-                    )}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {hasAcceptanceChecklist || hasImpactMap ? (
-              <div className="shrink-0 mt-2.5 max-h-56 overflow-y-auto space-y-2 pr-0.5 min-w-0">
-                {hasAcceptanceChecklist ? (
-                  <div className={`rounded-opt-md ${chipSurface} p-3 space-y-2 min-w-0`}>
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <span className="text-[11px] font-medium text-ink-primary">业务验收清单</span>
-                        <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
-                          {acceptanceSourceLabel}
-                        </span>
-                        {reviewJobId ? (
-                          <span
-                            className="font-mono text-[10px] text-ink-muted optical-tabular whitespace-nowrap"
-                            title={reviewJobId}
-                          >
-                            审查 #{reviewJobId.slice(-8)}
-                          </span>
-                        ) : null}
-                      </div>
-                      {acceptanceVerdict ? (
-                        <span
-                          className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(acceptanceVerdict.tone)}`}
-                        >
-                          {acceptanceVerdict.label}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    {acceptanceRows.length > 0 ? (
-                      <ul className="space-y-1 min-w-0">
-                        {acceptanceRows.map((row) => {
-                          const statusMeta = ACCEPTANCE_STATUS_META[row.status];
-                          return (
-                            <li key={row.key} className="flex items-start gap-1.5 min-w-0">
-                              <span className="shrink-0 font-mono text-[10px] text-ink-muted optical-tabular">
-                                #{row.index}
-                              </span>
-                              <span
-                                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(statusMeta.tone)}`}
-                              >
-                                {statusMeta.label}
-                              </span>
-                              <div className="min-w-0 flex-1">
-                                <div className="min-w-0 text-[11px] text-ink-primary leading-snug break-words">
-                                  {row.criterion || '—'}
-                                </div>
-                                {row.evidence ? (
-                                  <div className="min-w-0 pt-0.5 text-[10px] text-ink-secondary leading-relaxed break-words">
-                                    {row.evidence}
-                                  </div>
-                                ) : null}
-                              </div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    ) : reportBlockers.length === 0 ? (
-                      <p className="text-[11px] text-ink-muted">暂无验收条目</p>
-                    ) : null}
-
-                    {reportBlockers.length > 0 ? (
-                      <div className="rounded-opt-sm border border-status-danger/30 bg-status-danger/10 px-2 py-1.5 space-y-1 min-w-0">
-                        <div className="text-[11px] font-medium text-status-danger">
-                          阻断项（{reportBlockers.length}）
-                        </div>
-                        <ul className="space-y-0.5 min-w-0">
-                          {reportBlockers.map((blocker, idx) => (
-                            <li
-                              key={`${idx}-${blocker}`}
-                              className="min-w-0 text-[10px] text-ink-primary leading-relaxed break-words"
-                            >
-                              {blocker}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {hasImpactMap ? (
-                  <div className={`rounded-opt-md ${chipSurface} px-3 py-2 space-y-1.5 min-w-0`}>
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                      <span className="text-[11px] font-medium text-ink-primary">
-                        受影响外部文件（{totalImpactedFiles}）
-                      </span>
-                      {truncatedImpacted > 0 ? (
-                        <span className="text-[10px] text-ink-muted whitespace-nowrap">
-                          +{truncatedImpacted} 未展开
-                        </span>
-                      ) : null}
-                    </div>
-                    <ul className="space-y-1 min-w-0">
-                      {impactedFiles.map((file, idx) => {
-                        const symbols = Array.isArray(file.symbols)
-                          ? file.symbols.filter(
-                              (s): s is string => typeof s === 'string' && s.length > 0,
-                            )
-                          : [];
-                        const symbolsSummary = symbols.slice(0, 4).join(', ');
-                        const hits =
-                          typeof file.hits === 'number' && Number.isFinite(file.hits) ? file.hits : 0;
-                        const filePath = typeof file.path === 'string' ? file.path : '';
-                        return (
-                          <li
-                            key={`${filePath}-${idx}`}
-                            className="flex items-center justify-between gap-2 min-w-0"
-                          >
-                            <span
-                              className="min-w-0 truncate font-mono text-[10px] text-ink-secondary"
-                              title={filePath}
-                            >
-                              {filePath}
-                            </span>
-                            <span className="flex items-center gap-1.5 shrink-0 min-w-0">
-                              {symbolsSummary ? (
-                                <span
-                                  className="max-w-[180px] truncate font-mono text-[10px] text-ink-muted"
-                                  title={symbols.join(', ')}
-                                >
-                                  {symbolsSummary}
-                                </span>
-                              ) : null}
-                              <span className="shrink-0 text-[10px] text-ink-muted optical-tabular whitespace-nowrap">
-                                {hits}处
-                              </span>
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                ) : null}
               </div>
             ) : null}
 
@@ -1556,7 +1234,139 @@ export function LogDiffViewer({
           </div>
         ) : null}
 
-        {activeTab === 'logs' ? (
+        {effectiveTab === 'verify' ? (
+          <OpticalScrollArea
+            meltSurface={meltSurface}
+            className={`${codeHeight} transition-[height] duration-300`}
+            viewportClassName={`${codeHeight} transition-[height] duration-300 px-3.5 py-2.5 space-y-2.5`}
+          >
+            {verifyResult ? (
+              <div className={`rounded-opt-md ${chipSurface} p-3 space-y-2 min-w-0`}>
+                <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-ink-primary">独立验证结果</span>
+                    {verifyBadge ? (
+                      <span
+                        className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(verifyBadge.tone)}`}
+                        title={verifyBadge.title}
+                      >
+                        {verifyBadge.label}
+                      </span>
+                    ) : null}
+                    <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap optical-tabular">
+                      退出码 {verifyResult.exit_code ?? '—'}
+                    </span>
+                    {typeof verifyResult.duration_ms === 'number' ? (
+                      <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap optical-tabular">
+                        耗时 {formatDuration(verifyResult.duration_ms)}
+                      </span>
+                    ) : null}
+                    {verifyResult.timed_out ? (
+                      <span className="rounded-opt-sm bg-status-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-status-warning whitespace-nowrap">
+                        验证超时
+                      </span>
+                    ) : null}
+                  </div>
+                  {showVerifyOutputToggle ? (
+                    <button
+                      type="button"
+                      onClick={() => setVerifyOutputExpanded((prev) => !prev)}
+                      className={TOOLBAR_BUTTON_CLASS}
+                    >
+                      {verifyResult.passed
+                        ? verifyOutputExpanded
+                          ? '收起输出'
+                          : '查看输出'
+                        : verifyOutputExpanded
+                          ? '收起'
+                          : '展开全部'}
+                    </button>
+                  ) : null}
+                </div>
+                <div
+                  className="min-w-0 font-mono text-[10px] leading-relaxed text-ink-secondary whitespace-pre-wrap break-words"
+                  title={verifyResult.command || undefined}
+                >
+                  {verifyResult.command || '（未记录验证命令）'}
+                </div>
+                {verifyOutputVisible ? (
+                  <pre className="m-0 rounded-opt-sm bg-surface-3/40 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-ink-secondary whitespace-pre-wrap break-words">
+                    {verifyOutputText}
+                  </pre>
+                ) : null}
+              </div>
+            ) : null}
+
+            {showReviewCallout ? (
+              <div className={`rounded-opt-md ${chipSurface} p-3 space-y-2 min-w-0`}>
+                {errorBadge || job.error || errorCode ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {errorBadge ? (
+                      <span
+                        className={`rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium ${
+                          errorCodeIsWarning
+                            ? 'bg-status-warning/10 text-status-warning'
+                            : 'bg-status-danger/10 text-status-danger'
+                        }`}
+                      >
+                        {errorBadge}
+                      </span>
+                    ) : null}
+                    {errorCode ? (
+                      <span
+                        className={`text-[11px] font-mono ${
+                          errorCodeIsWarning ? 'text-status-warning' : 'text-status-danger'
+                        }`}
+                      >
+                        {errorCode}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+                {job.error?.message ? (
+                  <p className="text-xs text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
+                    {job.error.message}
+                  </p>
+                ) : null}
+                {job.warning ? (
+                  <p className="text-xs text-status-warning leading-relaxed whitespace-pre-wrap break-words">
+                    {job.warning}
+                  </p>
+                ) : null}
+                {outOfScopeFiles.length > 0 ? (
+                  <div className="rounded-opt-sm border border-status-warning/30 bg-status-warning/10 px-2.5 py-2 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-status-warning">
+                        越界文件（{outOfScopeFiles.length}）
+                      </span>
+                      {job.out_of_scope_override ? (
+                        <span
+                          className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
+                          title="越界改动已强制放行"
+                        >
+                          已放行
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {outOfScopeFiles.map((filePath) => (
+                        <span
+                          key={filePath}
+                          className="max-w-full truncate rounded-opt-sm bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-status-warning"
+                          title={filePath}
+                        >
+                          {filePath}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </OpticalScrollArea>
+        ) : null}
+
+        {effectiveTab === 'logs' ? (
           <div ref={logsScrollRef}>
             <OpticalScrollArea
               meltSurface={meltSurface}
@@ -1745,7 +1555,40 @@ export function LogDiffViewer({
                           </div>
                         </div>
 
-                        <div className="px-2.5 py-2">{file.lines.map(renderDiffLine)}</div>
+                        {isOversizedSingleLineFile(file) && !expandedOversizedFiles[file.path] ? (
+                          <div className="px-2.5 py-2 flex items-center justify-between gap-2 font-sans text-[11px] text-ink-muted">
+                            <span className="truncate">
+                              含超长单行（疑似压缩或构建产物），已默认折叠以防刷屏。
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedOversizedFiles((prev) => ({ ...prev, [file.path]: true }))
+                              }
+                              className={TOOLBAR_BUTTON_CLASS}
+                            >
+                              展开预览
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="px-2.5 py-2">
+                            {isOversizedSingleLineFile(file) ? (
+                              <div className="mb-1.5 flex items-center justify-between gap-2 font-sans text-[10px] text-ink-subtle">
+                                <span>已展开单行截断预览（单行上限 {DIFF_MAX_LINE_DISPLAY_CHARS} 字符）</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedOversizedFiles((prev) => ({ ...prev, [file.path]: false }))
+                                  }
+                                  className={TOOLBAR_BUTTON_CLASS}
+                                >
+                                  折叠
+                                </button>
+                              </div>
+                            ) : null}
+                            {file.lines.map(renderDiffLine)}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

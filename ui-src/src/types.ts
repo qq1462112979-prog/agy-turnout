@@ -1,50 +1,20 @@
 export type DispatchMode = 'auto' | 'manual';
-export type SwarmIntensity = 'off' | 'light' | 'standard' | 'turbo';
-export interface SwarmConfig {
-  intensity: SwarmIntensity;
-  max_concurrency: number;
-  strict_file_lock: boolean;
-}
-export interface SwarmSummary {
-  swarm_id: string;
-  conversation_id?: string | null;
-  repo_root?: string | null;
-  intensity?: SwarmIntensity;
-  status: string;
-  total_jobs: number;
-  counts: Record<string, number>;
-  job_ids: string[];
-  non_cache_tokens: number;
-  cache_read_tokens: number;
-  changed_files_count: number;
-  can_stop: boolean;
-  can_apply: boolean;
-  can_undo: boolean;
-  can_discard: boolean;
-  created_at?: number | null;
-  updated_at?: number | null;
-  total_added?: number;
-  total_deleted?: number;
-  out_of_scope_count?: number;
-  static_check_failed_count?: number;
-  acceptance_failed_count?: number;
-  acceptance_needs_verify_count?: number;
-  risk_flags?: string[];
-}
-export type DelegationLevel = 'conservative' | 'balanced' | 'aggressive' | 'max';
-export type AcceptancePolicy = 'fast' | 'standard' | 'strict' | 'auto';
-export interface AcceptanceRisk {
-  policy: AcceptancePolicy | string;
-  effective_policy: AcceptancePolicy | string;
-  risk_level: 'low' | 'medium' | 'high' | string;
-  requires_review_before_apply: boolean;
-  core_files_count?: number;
-  impact_files_count?: number;
-  total_changed_lines?: number;
-  reasons?: string[];
-}
 export type ViewMode = 'minimal' | 'monitor';
-export type ApplyPolicy = 'review' | 'auto_apply';
+export type ApplyPolicy = 'review' | 'auto';
+export interface SetModesPayload {
+  dispatch_mode?: DispatchMode;
+  apply_policy?: ApplyPolicy;
+  default_backend?: string;
+  view_mode?: ViewMode;
+}
+export interface VerifyResult {
+  command: string;
+  exit_code: number | null;
+  passed: boolean;
+  output: string;
+  timed_out?: boolean;
+  duration_ms?: number;
+}
 export interface RouteTarget {
   backend: string;
   model: string;
@@ -58,11 +28,11 @@ export interface LimitsConfig {
   idle_timeout_sec: number;
   default_timeout_sec: number;
   max_steps?: number;
+  max_concurrent_jobs?: number;
   headless_preamble?: boolean;
   worktree_base?: 'workspace' | 'head';
 }
 export type JobStatus =
-  | 'queued'
   | 'running'
   | 'completed'
   | 'failed'
@@ -85,7 +55,6 @@ export interface BackendSummary {
   resolved_command: string | null;
   models: BackendModels;
   default_model?: string;
-  warm_session_ttl_min?: number;
   mode_options: Record<string, unknown>;
   env_present: Record<string, boolean>;
   reason: string | null;
@@ -174,60 +143,7 @@ export interface ChangeFingerprint {
   total_added: number;
   total_deleted: number;
   files: ChangeFingerprintFile[];
-  flags: string[];
-  out_of_scope_files: string[];
   truncated_files?: number;
-}
-
-export interface StaticCheckIssue {
-  path: string;
-  kind: 'conflict_marker' | 'python_syntax' | 'json_syntax' | string;
-  line: number;
-  message: string;
-}
-
-export interface StaticCheckResult {
-  passed: boolean;
-  checked_files: number;
-  issues: StaticCheckIssue[];
-  truncated_issues?: number;
-}
-
-export interface ImpactFile {
-  path: string;
-  symbols: string[];
-  hits: number;
-}
-
-export interface ImpactMap {
-  changed_symbols: string[];
-  impacted_files: ImpactFile[];
-  total_impacted_files: number;
-  truncated: number;
-}
-
-export type AcceptanceItemStatus = 'pass' | 'fail' | 'unverified';
-export type AcceptanceVerdict = 'pass' | 'fail' | 'needs_verify' | 'self_reported';
-
-export interface AcceptanceItem {
-  index: number;
-  criterion: string;
-  status: AcceptanceItemStatus;
-  evidence: string;
-}
-
-export interface AcceptanceReport {
-  source: 'independent_review' | 'self_check';
-  verdict: AcceptanceVerdict;
-  review_job_id?: string | null;
-  total_criteria: number;
-  passed_count: number;
-  failed_count: number;
-  unverified_count: number;
-  blocker_count: number;
-  minor_count: number;
-  blockers: string[];
-  items: AcceptanceItem[];
 }
 
 export interface JobRecord {
@@ -245,12 +161,13 @@ export interface JobRecord {
   prompt_files?: string[];
   prompt_context?: string;
   prompt_verify?: string;
+  verify?: string | null;
+  verify_result?: VerifyResult | null;
   has_full_prompt?: boolean;
   current_activity?: string;
   recent_activities?: JobActivity[];
   session_id?: string | null;
   conversation_id?: string | null;
-  swarm_id?: string | null;
   repo_root?: string | null;
   created_at?: number;
   started_at?: number;
@@ -282,16 +199,8 @@ export interface JobRecord {
   cache_hit_rate?: number | null;
   change_fingerprint?: ChangeFingerprint | null;
   out_of_scope_files?: string[];
-  static_check?: StaticCheckResult | null;
-  error_code?: string | null;
   out_of_scope_override?: boolean;
-  static_check_override?: boolean;
-  prompt_criteria?: string[];
-  target_job_id?: string | null;
-  review_job_id?: string | null;
-  impact_map?: ImpactMap | null;
-  acceptance_report?: AcceptanceReport | null;
-  acceptance_risk?: AcceptanceRisk | null;
+  worktree_handed_off_to?: string | null;
 }
 
 export interface SecretSlot {
@@ -307,13 +216,9 @@ export interface SecretSlot {
 
 export interface UiStateResponse {
   dispatch_mode: DispatchMode;
-  delegation_level?: DelegationLevel;
   apply_policy?: ApplyPolicy;
-  acceptance_policy?: AcceptancePolicy;
   routing?: RoutingConfig;
   limits?: LimitsConfig;
-  swarm?: SwarmConfig;
-  swarms?: SwarmSummary[];
   view_mode: ViewMode;
   default_backend: string;
   host_conversation_id?: string | null;
@@ -326,10 +231,10 @@ export interface UiStateResponse {
   secret_slots?: SecretSlot[];
   supports_secret_slots?: boolean;
   adapter_schemas?: Record<string, AdapterUiSchema>;
-  secret_specs?: SecretSpec[];
   jobs: JobRecord[];
   selected: JobRecord | null;
   server_now?: number;
+  stale_process?: boolean;
 }
 
 export interface ConversationSummary {
@@ -382,20 +287,15 @@ export interface SaveSettingsArgs {
   default_model?: string;
   backend?: string;
   enabled?: boolean;
-  cheap_model?: string;
-  strong_model?: string;
-  warm_session_ttl_min?: number;
   mode_options?: Record<string, unknown>;
   routing?: Partial<Record<'cheap' | 'strong' | 'ro', RouteTarget | string>>;
   limits?: Partial<LimitsConfig>;
-  swarm?: Partial<SwarmConfig>;
   secret_action?: 'add' | 'update' | 'activate' | 'delete';
   secret_id?: string;
   secret_backend?: string;
   secret_label?: string;
   secret_key?: string;
   secret_value?: string;
-  clear_secret_key?: string;
 }
 
 export interface ActionConflictError {

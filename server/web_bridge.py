@@ -26,13 +26,16 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 import server  # noqa: E402
-from server import swarm  # noqa: E402
+import server.turnout_mcp as turnout_mcp  # noqa: E402
 from server.config import (  # noqa: E402
     TurnoutError,
     get_data_dir,
+    list_backend_models,
+    list_secret_slots,
     list_summary,
     plugin_root,
     save_backend_settings,
+    secret_status,
     set_modes,
 )
 from server.jobs import (  # noqa: E402
@@ -108,7 +111,6 @@ def _http_status_for_error(code: str) -> HTTPStatus:
     if (
         upper == "INVALID_STATE"
         or upper == "OUT_OF_SCOPE_EDIT"
-        or upper == "STATIC_CHECK_FAILED"
         or "CONFLICT" in upper
     ):
         return HTTPStatus.CONFLICT
@@ -147,6 +149,18 @@ def _parse_int_param(query: dict[str, list[str]], name: str, default: int, minim
 
 def _json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _list_models_payload(backend: str, data_dir: Path) -> Any:
+    fn = getattr(turnout_mcp, "_ui_list_models", None)
+    if callable(fn):
+        return fn({"backend": backend})
+    res = list_backend_models(backend, data_dir=data_dir)
+    if isinstance(res, dict):
+        res = dict(res)
+        res["secrets"] = secret_status(data_dir=data_dir)
+        res["secret_slots"] = list_secret_slots(data_dir=data_dir)
+    return res
 
 
 class TurnoutWebBridgeServer(ThreadingHTTPServer):
@@ -329,6 +343,14 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/models":
+                raw_backend = (query.get("backend") or [""])[0]
+                backend = raw_backend.strip() if isinstance(raw_backend, str) else ""
+                if not backend:
+                    raise TurnoutError("INVALID_ARGUMENT", "缺少必填查询参数 backend。")
+                self._send_json(HTTPStatus.OK, _list_models_payload(backend, ddir))
+                return
+
             if path == "/api/jobs":
                 limit = _parse_int_param(query, "limit", 30, 1, 200)
                 conv = (query.get("conversation_id") or [None])[0]
@@ -350,17 +372,6 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                         HTTPStatus.OK,
                         tail_log_chunk(parts[0], offset=offset, limit_bytes=limit_bytes, data_dir=ddir),
                     )
-                    return
-
-            if path == "/api/swarms":
-                limit = _parse_int_param(query, "limit", 50, 1, 200)
-                self._send_json(HTTPStatus.OK, {"swarms": swarm.list_swarms(limit=limit, data_dir=ddir)})
-                return
-
-            if path.startswith("/api/swarms/"):
-                parts = [unquote(p) for p in path[len("/api/swarms/") :].split("/") if p]
-                if len(parts) == 1:
-                    self._send_json(HTTPStatus.OK, swarm.load_swarm(parts[0], data_dir=ddir))
                     return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知路径：{path}")
@@ -410,9 +421,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 res = set_modes(
                     dispatch_mode=body.get("dispatch_mode"),
                     view_mode=body.get("view_mode"),
-                    delegation_level=body.get("delegation_level"),
                     apply_policy=body.get("apply_policy"),
-                    swarm_intensity=body.get("swarm_intensity"),
+                    default_backend=body.get("default_backend"),
                     data_dir=ddir,
                 )
                 self._send_json(HTTPStatus.OK, res)
@@ -429,8 +439,6 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                     default_backend=body.get("default_backend"),
                     routing=body.get("routing"),
                     limits=body.get("limits"),
-                    swarm=body.get("swarm"),
-                    warm_session_ttl_min=body.get("warm_session_ttl_min"),
                     data_dir=ddir,
                 )
                 self._send_json(HTTPStatus.OK, res)

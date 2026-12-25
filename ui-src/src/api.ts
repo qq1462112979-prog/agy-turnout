@@ -1,18 +1,15 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import type {
-  AcceptancePolicy,
   ActionConflictError,
   ApplyPolicy,
   ConversationSummary,
   DiffResponse,
-  DelegationLevel,
   DispatchMode,
   ModelsResponse,
   RouteTarget,
   RoutingConfig,
   SaveSettingsArgs,
-  SwarmConfig,
-  SwarmIntensity,
+  SetModesPayload,
   TailChunkResponse,
   UiStateResponse,
   ViewMode,
@@ -53,44 +50,146 @@ export function normalizeRouting(raw: unknown): RoutingConfig {
   };
 }
 
-const SWARM_INTENSITIES: readonly SwarmIntensity[] = ['off', 'light', 'standard', 'turbo'];
-const ACCEPTANCE_POLICIES: readonly AcceptancePolicy[] = ['auto', 'fast', 'standard', 'strict'];
-
-function normalizeAcceptancePolicy(raw: unknown): AcceptancePolicy {
-  return typeof raw === 'string' && (ACCEPTANCE_POLICIES as readonly string[]).includes(raw)
-    ? (raw as AcceptancePolicy)
-    : 'auto';
+export function normalizeApplyPolicy(raw: unknown): ApplyPolicy {
+  return raw === 'auto' || raw === 'auto_apply' ? 'auto' : 'review';
 }
 
-export function normalizeSwarmConfig(raw: unknown): SwarmConfig {
-  const defaults: SwarmConfig = {
-    intensity: 'off',
-    max_concurrency: 4,
-    strict_file_lock: true,
-  };
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return defaults;
+export type TransportMode = 'mcp' | 'http' | 'mock';
+
+const WEB_TOKEN_STORAGE_KEY = 'turnout_web_token';
+const WEB_HEALTH_TIMEOUT_MS = 1500;
+const URL_PARSE_BASE = 'http://127.0.0.1';
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const cleaned = (hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return cleaned === '127.0.0.1' || cleaned === 'localhost' || cleaned === '::1';
+}
+
+function parseTokenFromHref(href: string): { url: URL; token: string | null; isAbsolute: boolean } | null {
+  if (typeof href !== 'string' || !href) {
+    return null;
   }
-  const obj = raw as Record<string, unknown>;
-  const intensity =
-    typeof obj.intensity === 'string' &&
-    (SWARM_INTENSITIES as readonly string[]).includes(obj.intensity)
-      ? (obj.intensity as SwarmIntensity)
-      : defaults.intensity;
-  const maxConcurrency =
-    typeof obj.max_concurrency === 'number' &&
-    Number.isFinite(obj.max_concurrency) &&
-    obj.max_concurrency >= 1 &&
-    obj.max_concurrency <= 8
-      ? Math.round(obj.max_concurrency)
-      : defaults.max_concurrency;
-  const strictFileLock =
-    typeof obj.strict_file_lock === 'boolean' ? obj.strict_file_lock : defaults.strict_file_lock;
-  return {
-    intensity,
-    max_concurrency: maxConcurrency,
-    strict_file_lock: strictFileLock,
-  };
+  const isAbsolute = /^[a-z][a-z0-9+.-]*:/i.test(href);
+  try {
+    const url = isAbsolute ? new URL(href) : new URL(href, URL_PARSE_BASE);
+    let token = url.searchParams.get('token');
+    if (!token) {
+      const rawHash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
+      if (rawHash) {
+        const queryIndex = rawHash.indexOf('?');
+        const paramPart = queryIndex >= 0 ? rawHash.slice(queryIndex + 1) : rawHash;
+        const hashParams = new URLSearchParams(paramPart);
+        token = hashParams.get('token');
+      }
+    }
+    const cleaned = typeof token === 'string' && token.trim() ? token.trim() : null;
+    return { url, token: cleaned, isAbsolute };
+  } catch {
+    return null;
+  }
+}
+
+export function extractTokenFromUrl(href: string): string | null {
+  return parseTokenFromHref(href)?.token ?? null;
+}
+
+export function stripTokenFromUrl(href: string): string {
+  const parsed = parseTokenFromHref(href);
+  if (!parsed) {
+    return href;
+  }
+  const { url, isAbsolute } = parsed;
+  let changed = false;
+  if (url.searchParams.has('token')) {
+    url.searchParams.delete('token');
+    changed = true;
+  }
+  const rawHash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
+  if (rawHash) {
+    const queryIndex = rawHash.indexOf('?');
+    const prefix = queryIndex >= 0 ? rawHash.slice(0, queryIndex) : '';
+    const paramPart = queryIndex >= 0 ? rawHash.slice(queryIndex + 1) : rawHash;
+    const hashParams = new URLSearchParams(paramPart);
+    if (hashParams.has('token')) {
+      hashParams.delete('token');
+      changed = true;
+      const remaining = hashParams.toString();
+      let nextHash = '';
+      if (prefix && remaining) {
+        nextHash = `${prefix}?${remaining}`;
+      } else if (prefix) {
+        nextHash = prefix;
+      } else {
+        nextHash = remaining;
+      }
+      url.hash = nextHash ? `#${nextHash}` : '';
+    }
+  }
+  if (!changed) {
+    return href;
+  }
+  if (isAbsolute) {
+    return url.toString();
+  }
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function parseHttpErrorPayload(status: number, rawBody: string): ActionConflictError;
+export function parseHttpErrorPayload(payload: unknown, status?: number): ActionConflictError;
+export function parseHttpErrorPayload(arg1: unknown, arg2?: unknown): ActionConflictError {
+  let status: number | undefined;
+  let payload: unknown;
+  let rawText: string | undefined;
+  if (typeof arg1 === 'number') {
+    status = arg1;
+    if (typeof arg2 === 'string') {
+      rawText = arg2;
+    } else {
+      payload = arg2;
+    }
+  } else if (typeof arg1 === 'string') {
+    rawText = arg1;
+    if (typeof arg2 === 'number') {
+      status = arg2;
+    }
+  } else {
+    payload = arg1;
+    if (typeof arg2 === 'number') {
+      status = arg2;
+    }
+  }
+  if (rawText !== undefined) {
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      payload = undefined;
+    }
+  }
+  const root = isPlainObject(payload) ? payload : {};
+  const errObj = isPlainObject(root.error) ? root.error : root;
+  let code = typeof errObj.code === 'string' && errObj.code ? errObj.code : '';
+  if (!code) {
+    code = status === 401 ? 'UNAUTHORIZED' : status ? `HTTP_${status}` : 'HTTP_ERROR';
+  }
+  let message = typeof errObj.message === 'string' && errObj.message ? errObj.message : '';
+  if (!message) {
+    if (status === 401) {
+      message = '缺少或无效的 X-Turnout-Token。';
+    } else if (typeof rawText === 'string' && rawText.trim()) {
+      message = rawText.trim().slice(0, 200);
+    } else if (status) {
+      message = `HTTP 请求失败（${status}）`;
+    } else {
+      message = 'HTTP 请求失败';
+    }
+  }
+  const details = isPlainObject(errObj.details) ? errObj.details : undefined;
+  const conflicts = Array.isArray(errObj.conflicts)
+    ? (errObj.conflicts as string[])
+    : details && Array.isArray(details.conflicts)
+      ? (details.conflicts as string[])
+      : undefined;
+  return { code, message, details, conflicts };
 }
 
 export type HostSurface = 'panel' | 'inline' | 'unknown';
@@ -203,17 +302,20 @@ export function normalizeWorkspaces(raw: unknown): WorkspaceSummary[] {
 // Standalone preview mock state (only used when opened outside Antigravity iframe)
 const MOCK_STATE: UiStateResponse = {
   dispatch_mode: 'auto',
-  delegation_level: 'balanced',
   apply_policy: 'review',
-  acceptance_policy: 'auto',
   routing: {
     cheap: { backend: 'auto', model: '' },
     strong: { backend: 'auto', model: '' },
     ro: { backend: 'follow_cheap', model: '' },
   },
-  limits: { idle_timeout_sec: 90, default_timeout_sec: 300, max_steps: 0, headless_preamble: true },
-  swarm: { intensity: 'off', max_concurrency: 4, strict_file_lock: true },
-  swarms: [],
+  limits: {
+    idle_timeout_sec: 90,
+    default_timeout_sec: 300,
+    max_steps: 0,
+    max_concurrent_jobs: 3,
+    headless_preamble: true,
+    worktree_base: 'workspace',
+  },
   view_mode: 'monitor',
   default_backend: 'demo-cli-a',
   active_conversation_id: 'conv_demo_01',
@@ -306,10 +408,6 @@ const MOCK_STATE: UiStateResponse = {
       ],
     },
   },
-  secret_specs: [
-    { key: 'DEMO_CLI_API_KEY', label: 'Demo CLI Key', required_for_headless: false },
-    { key: 'DEMO_ALT_API_KEY', label: 'Demo Alt Key', required_for_headless: true },
-  ],
   secret_slots: [],
   supports_secret_slots: true,
   jobs: [
@@ -378,12 +476,171 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-class TurnoutBridge {
+export class TurnoutBridge {
   private app: App | null = null;
   private connected = false;
   private connectPromise: Promise<void> | null = null;
   private isStandalonePreview = false;
   private hostSurface: HostSurface = 'unknown';
+  private transportMode: TransportMode = 'mock';
+  private webToken: string | null = null;
+  private webTokenLoaded = false;
+  private webAuthRequired = false;
+
+  constructor() {
+    this.adoptTokenFromLocation();
+  }
+
+  getTransportMode(): TransportMode {
+    return this.transportMode;
+  }
+
+  setWebToken(token: string): void {
+    const cleaned = (token || '').trim();
+    this.webTokenLoaded = true;
+    this.webToken = cleaned || null;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        if (cleaned) {
+          window.sessionStorage.setItem(WEB_TOKEN_STORAGE_KEY, cleaned);
+        } else {
+          window.sessionStorage.removeItem(WEB_TOKEN_STORAGE_KEY);
+        }
+      }
+    } catch {
+      // Ignore storage access failures (private mode / sandboxed contexts).
+    }
+  }
+
+  private getWebToken(): string | null {
+    if (!this.webTokenLoaded) {
+      this.webTokenLoaded = true;
+      let stored: string | null = null;
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          stored = window.sessionStorage.getItem(WEB_TOKEN_STORAGE_KEY);
+        }
+      } catch {
+        stored = null;
+      }
+      this.webToken = typeof stored === 'string' && stored.trim() ? stored.trim() : null;
+    }
+    return this.webToken;
+  }
+
+  private adoptTokenFromLocation(): void {
+    if (typeof window === 'undefined' || !window.location) {
+      return;
+    }
+    const href = window.location.href;
+    if (typeof href !== 'string' || !href) {
+      return;
+    }
+    const token = extractTokenFromUrl(href);
+    if (!token) {
+      return;
+    }
+    this.setWebToken(token);
+    const stripped = stripTokenFromUrl(href);
+    if (stripped && stripped !== href) {
+      try {
+        if (window.history && typeof window.history.replaceState === 'function') {
+          window.history.replaceState(null, '', stripped);
+        }
+      } catch {
+        // Ignore history replacement failures.
+      }
+    }
+  }
+
+  private isLoopbackHttpOrigin(): boolean {
+    if (typeof window === 'undefined' || !window.location) {
+      return false;
+    }
+    const { protocol, hostname } = window.location;
+    if (protocol !== 'http:' && protocol !== 'https:') {
+      return false;
+    }
+    return isLoopbackHostname(hostname);
+  }
+
+  private promptForWebToken(): string | null {
+    if (typeof window === 'undefined' || typeof window.prompt !== 'function') {
+      return null;
+    }
+    let entered: string | null = null;
+    try {
+      entered = window.prompt('请输入本地 Web 桥接的 X-Turnout-Token：');
+    } catch {
+      entered = null;
+    }
+    const cleaned = typeof entered === 'string' ? entered.trim() : '';
+    if (!cleaned) {
+      return null;
+    }
+    this.setWebToken(cleaned);
+    return cleaned;
+  }
+
+  private async probeHttpBridge(): Promise<boolean> {
+    if (!this.isLoopbackHttpOrigin()) {
+      return false;
+    }
+    if (typeof fetch !== 'function') {
+      return false;
+    }
+    let controller: AbortController | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      if (controller) {
+        timer = setTimeout(() => controller?.abort(), WEB_HEALTH_TIMEOUT_MS);
+      }
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      const token = this.getWebToken();
+      if (token) {
+        headers['X-Turnout-Token'] = token;
+      }
+      const res = await fetch('/api/health', {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        credentials: 'same-origin',
+        signal: controller?.signal,
+      });
+      if (!res.ok) {
+        return false;
+      }
+      const payload = (await res.json()) as unknown;
+      if (!isPlainObject(payload) || payload.ok !== true) {
+        return false;
+      }
+      this.webAuthRequired = payload.auth_required === true;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private enableHttpMode(): void {
+    this.transportMode = 'http';
+    this.app = null;
+    this.isStandalonePreview = false;
+    this.hostSurface = 'panel';
+    this.connected = true;
+  }
+
+  private enableMockMode(): void {
+    this.transportMode = 'mock';
+    this.app = null;
+    this.isStandalonePreview = true;
+    this.hostSurface = 'panel';
+    this.connected = true;
+  }
 
   async connect(
     events: HostBridgeEvents = {},
@@ -410,11 +667,14 @@ class TurnoutBridge {
   }
 
   private async performConnect(events: HostBridgeEvents): Promise<void> {
+    this.adoptTokenFromLocation();
     const inFrame = typeof window !== 'undefined' && window.self !== window.top;
     if (!inFrame) {
-      this.isStandalonePreview = true;
-      this.hostSurface = 'panel';
-      this.connected = true;
+      if (await this.probeHttpBridge()) {
+        this.enableHttpMode();
+      } else {
+        this.enableMockMode();
+      }
       return;
     }
     this.isStandalonePreview = false;
@@ -458,6 +718,14 @@ class TurnoutBridge {
     } catch (err) {
       this.app = null;
       this.connected = false;
+      if (this.isLoopbackHttpOrigin()) {
+        if (await this.probeHttpBridge()) {
+          this.enableHttpMode();
+        } else {
+          this.enableMockMode();
+        }
+        return;
+      }
       const reason = err instanceof Error && err.message ? err.message : '无法连接宿主';
       throw new TurnoutApiError({
         code: 'HOST_CONNECT_FAILED',
@@ -467,6 +735,7 @@ class TurnoutBridge {
 
     this.app = app;
     this.connected = true;
+    this.transportMode = 'mcp';
     const ctx = app.getHostContext();
     if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
       events.onHostTheme?.(ctx.theme);
@@ -478,11 +747,224 @@ class TurnoutBridge {
     }
   }
 
+  private async ensureConnected(): Promise<void> {
+    if (!this.connected) {
+      await this.connect();
+    }
+  }
+
+  private async rawHttpFetch(
+    path: string,
+    method: 'GET' | 'POST',
+    body: unknown,
+    token: string | null,
+  ): Promise<Response> {
+    if (typeof fetch !== 'function') {
+      throw new TurnoutApiError({
+        code: 'HTTP_UNAVAILABLE',
+        message: '当前环境不支持 fetch，无法连接本地 Web 桥接。',
+      });
+    }
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (token) {
+      headers['X-Turnout-Token'] = token;
+    }
+    let payload: string | undefined;
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      payload = JSON.stringify(body);
+    }
+    await requestSemaphore.acquire();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      if (controller) {
+        timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      }
+      try {
+        return await fetch(path, {
+          method,
+          headers,
+          body: payload,
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: controller?.signal,
+        });
+      } catch (err) {
+        const errName =
+          err && typeof err === 'object' && 'name' in err
+            ? String((err as { name?: unknown }).name ?? '')
+            : '';
+        if (errName === 'AbortError') {
+          throw new TurnoutApiError({
+            code: 'TOOL_TIMEOUT',
+            message: `Web 桥接请求超时（${REQUEST_TIMEOUT_MS}ms）：${path}`,
+          });
+        }
+        const reason = err instanceof Error && err.message ? err.message : String(err);
+        throw new TurnoutApiError({
+          code: 'HTTP_ERROR',
+          message: `无法连接本地 Web 桥接：${reason}`,
+        });
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      requestSemaphore.release();
+    }
+  }
+
+  private async httpRequest<T>(
+    path: string,
+    options: { method?: 'GET' | 'POST'; body?: unknown } = {},
+  ): Promise<T> {
+    const method = options.method ?? 'GET';
+    let token = this.getWebToken();
+    if (this.webAuthRequired && !token) {
+      token = this.promptForWebToken();
+      if (!token) {
+        throw new TurnoutApiError({
+          code: 'UNAUTHORIZED',
+          message: 'Web 桥接需要 X-Turnout-Token：未提供访问令牌或已取消输入。',
+        });
+      }
+    }
+    let response = await this.rawHttpFetch(path, method, options.body, token);
+    if (response.status === 401) {
+      await response.text();
+      const prompted = this.promptForWebToken();
+      if (!prompted) {
+        throw new TurnoutApiError({
+          code: 'UNAUTHORIZED',
+          message: 'Web 桥接鉴权失败：缺少有效的 X-Turnout-Token，未提供或已取消输入。',
+        });
+      }
+      token = prompted;
+      response = await this.rawHttpFetch(path, method, options.body, token);
+    }
+    const text = await response.text();
+    if (!response.ok) {
+      throw new TurnoutApiError(parseHttpErrorPayload(response.status, text));
+    }
+    if (!text.trim()) {
+      return {} as T;
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new TurnoutApiError({
+        code: 'INVALID_RESPONSE',
+        message: 'Web 桥接返回了无效的 JSON。',
+      });
+    }
+  }
+
+  private adaptHttpState(
+    raw: Record<string, unknown>,
+    jobId?: string,
+    conversationId?: string | null,
+  ): UiStateResponse {
+    const config = isPlainObject(raw.config) ? raw.config : raw;
+    const rawJobs = Array.isArray(raw.jobs)
+      ? raw.jobs
+      : Array.isArray(config.jobs)
+        ? config.jobs
+        : [];
+    const jobs = rawJobs as UiStateResponse['jobs'];
+    let selected: UiStateResponse['selected'] = isPlainObject(raw.selected)
+      ? (raw.selected as unknown as UiStateResponse['selected'])
+      : null;
+    if (!selected) {
+      if (jobId) {
+        selected = jobs.find((job) => job.job_id === jobId) ?? null;
+      }
+      if (!selected && typeof conversationId === 'string' && conversationId) {
+        selected = jobs.find((job) => job.conversation_id === conversationId) ?? null;
+      }
+      if (!selected) {
+        selected = jobs[0] ?? null;
+      }
+    }
+    const cfgConv =
+      typeof config.active_conversation_id === 'string' ? config.active_conversation_id : null;
+    const activeConv =
+      (typeof conversationId === 'string' && conversationId) ||
+      cfgConv ||
+      (typeof selected?.conversation_id === 'string' ? selected.conversation_id : null);
+    const state = {
+      ...(config as unknown as UiStateResponse),
+      jobs,
+      selected,
+      supports_secret_slots: config.supports_secret_slots !== false,
+      host_conversation_id:
+        typeof config.host_conversation_id === 'string' ? config.host_conversation_id : null,
+      active_conversation_id: activeConv,
+      active_repo_root:
+        typeof config.active_repo_root === 'string' && config.active_repo_root.trim()
+          ? config.active_repo_root
+          : selected?.repo_root ?? selected?.cwd ?? null,
+    } as UiStateResponse;
+    if (typeof state.server_now !== 'number' || !Number.isFinite(state.server_now)) {
+      state.server_now = Date.now() / 1000;
+    }
+    return state;
+  }
+
+  private normalizeUiState(res: UiStateResponse): UiStateResponse {
+    if (res.dispatch_mode !== 'manual') {
+      res.dispatch_mode = 'auto';
+    }
+    res.apply_policy = normalizeApplyPolicy(res.apply_policy);
+    res.routing = normalizeRouting(res.routing);
+    if (!res.limits) {
+      res.limits = {
+        idle_timeout_sec: 90,
+        default_timeout_sec: 300,
+        max_steps: 0,
+        max_concurrent_jobs: 3,
+        headless_preamble: true,
+        worktree_base: 'workspace',
+      };
+    } else {
+      if (typeof res.limits.headless_preamble !== 'boolean') {
+        res.limits.headless_preamble = true;
+      }
+      if (
+        typeof res.limits.max_concurrent_jobs !== 'number' ||
+        !Number.isFinite(res.limits.max_concurrent_jobs)
+      ) {
+        res.limits.max_concurrent_jobs = 3;
+      }
+      if (res.limits.worktree_base !== 'workspace' && res.limits.worktree_base !== 'head') {
+        res.limits.worktree_base = 'workspace';
+      }
+    }
+    if (res.active_conversation_id !== undefined && typeof res.active_conversation_id !== 'string') {
+      res.active_conversation_id = null;
+    }
+    res.host_conversation_id =
+      typeof res.host_conversation_id === 'string' && res.host_conversation_id.trim()
+        ? res.host_conversation_id.trim()
+        : null;
+    res.active_repo_root =
+      typeof res.active_repo_root === 'string' && res.active_repo_root.trim()
+        ? res.active_repo_root
+        : null;
+    if (res.conversations !== undefined) {
+      res.conversations = normalizeConversations(res.conversations);
+    }
+    if (res.workspaces !== undefined) {
+      res.workspaces = normalizeWorkspaces(res.workspaces);
+    }
+    return res;
+  }
+
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
     if (!this.connected) {
       await this.connect();
     }
-    if (this.isStandalonePreview) {
+    if (this.transportMode === 'mock' || this.isStandalonePreview) {
       return this.mockCall<T>(name, args);
     }
     const app = this.app;
@@ -566,37 +1048,17 @@ class TurnoutBridge {
       if (args.view_mode === 'minimal' || args.view_mode === 'monitor') {
         MOCK_STATE.view_mode = args.view_mode;
       }
-      if (
-        args.delegation_level === 'conservative' ||
-        args.delegation_level === 'balanced' ||
-        args.delegation_level === 'aggressive' ||
-        args.delegation_level === 'max'
-      ) {
-        MOCK_STATE.delegation_level = args.delegation_level;
+      if (typeof args.apply_policy === 'string') {
+        MOCK_STATE.apply_policy = normalizeApplyPolicy(args.apply_policy);
       }
-      if (args.apply_policy === 'review' || args.apply_policy === 'auto_apply') {
-        MOCK_STATE.apply_policy = args.apply_policy;
-      }
-      if (
-        typeof args.acceptance_policy === 'string' &&
-        (ACCEPTANCE_POLICIES as readonly string[]).includes(args.acceptance_policy)
-      ) {
-        MOCK_STATE.acceptance_policy = args.acceptance_policy as AcceptancePolicy;
-      }
-      if (
-        typeof args.swarm_intensity === 'string' &&
-        (SWARM_INTENSITIES as readonly string[]).includes(args.swarm_intensity)
-      ) {
-        const swarm = (MOCK_STATE.swarm ??= normalizeSwarmConfig(undefined));
-        swarm.intensity = args.swarm_intensity as SwarmIntensity;
+      if (typeof args.default_backend === 'string' && args.default_backend.trim()) {
+        MOCK_STATE.default_backend = args.default_backend.trim();
       }
       return {
         dispatch_mode: MOCK_STATE.dispatch_mode,
-        delegation_level: MOCK_STATE.delegation_level ?? 'balanced',
         apply_policy: MOCK_STATE.apply_policy ?? 'review',
-        acceptance_policy: normalizeAcceptancePolicy(MOCK_STATE.acceptance_policy),
+        default_backend: MOCK_STATE.default_backend,
         view_mode: MOCK_STATE.view_mode,
-        ...(MOCK_STATE.swarm ? { swarm_intensity: MOCK_STATE.swarm.intensity } : {}),
       } as T;
     }
     if (name === 'turnout_ui_tail') {
@@ -652,6 +1114,9 @@ class TurnoutBridge {
           idle_timeout_sec: 90,
           default_timeout_sec: 300,
           max_steps: 0,
+          max_concurrent_jobs: 3,
+          headless_preamble: true,
+          worktree_base: 'workspace',
         });
         const incoming = args.limits as Record<string, unknown>;
         if (typeof incoming.idle_timeout_sec === 'number') {
@@ -663,15 +1128,15 @@ class TurnoutBridge {
         if (typeof incoming.max_steps === 'number') {
           limits.max_steps = incoming.max_steps;
         }
-      }
-      if (args.swarm && typeof args.swarm === 'object') {
-        const current = normalizeSwarmConfig(MOCK_STATE.swarm);
-        const incoming = args.swarm as Record<string, unknown>;
-        MOCK_STATE.swarm = normalizeSwarmConfig({
-          intensity: incoming.intensity ?? current.intensity,
-          max_concurrency: incoming.max_concurrency ?? current.max_concurrency,
-          strict_file_lock: incoming.strict_file_lock ?? current.strict_file_lock,
-        });
+        if (typeof incoming.max_concurrent_jobs === 'number') {
+          limits.max_concurrent_jobs = incoming.max_concurrent_jobs;
+        }
+        if (typeof incoming.headless_preamble === 'boolean') {
+          limits.headless_preamble = incoming.headless_preamble;
+        }
+        if (incoming.worktree_base === 'workspace' || incoming.worktree_base === 'head') {
+          limits.worktree_base = incoming.worktree_base;
+        }
       }
       const slots = (MOCK_STATE.secret_slots ??= []);
       if (args.secret_action === 'add' && typeof args.secret_key === 'string') {
@@ -702,25 +1167,32 @@ class TurnoutBridge {
         const idx = slots.findIndex((s) => s.id === args.secret_id);
         if (idx >= 0) slots.splice(idx, 1);
       }
-      return { saved: true, routing: MOCK_STATE.routing, swarm: MOCK_STATE.swarm } as T;
-    }
-    if (name === 'turnout_ui_swarm_action') {
-      const swarmId = String(args.swarm_id ?? '');
-      const action = String(args.action ?? '');
-      const swarms = MOCK_STATE.swarms ?? [];
-      const target = swarms.find((s) => s.swarm_id === swarmId) ?? null;
-      if (target) {
-        if (action === 'stop') target.can_stop = false;
-        else if (action === 'apply') { target.can_apply = false; target.can_undo = true; }
-        else if (action === 'undo') { target.can_undo = false; target.can_apply = true; }
-        else if (action === 'discard') { target.can_stop = false; target.can_apply = false; target.can_undo = false; }
-      }
-      return { swarm_id: swarmId, action, ok: true, summary: target } as T;
+      return {
+        saved: true,
+        default_backend: MOCK_STATE.default_backend,
+        routing: MOCK_STATE.routing,
+        limits: MOCK_STATE.limits,
+      } as T;
     }
     return { ok: true } as T;
   }
 
   async getState(jobId?: string, conversationId?: string | null): Promise<UiStateResponse> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      const params = new URLSearchParams();
+      if (jobId) {
+        params.set('job_id', jobId);
+      }
+      if (typeof conversationId === 'string' && conversationId) {
+        params.set('conversation_id', conversationId);
+      }
+      const qs = params.toString();
+      const raw = await this.httpRequest<Record<string, unknown>>(
+        `/api/state${qs ? `?${qs}` : ''}`,
+      );
+      return this.normalizeUiState(this.adaptHttpState(raw, jobId, conversationId));
+    }
     const args: Record<string, unknown> = {};
     if (jobId) {
       args.job_id = jobId;
@@ -729,41 +1201,20 @@ class TurnoutBridge {
       args.conversation_id = conversationId;
     }
     const res = await this.callTool<UiStateResponse>('turnout_ui_state', args);
-    res.routing = normalizeRouting(res.routing);
-    res.acceptance_policy = normalizeAcceptancePolicy(res.acceptance_policy);
-    if (!res.limits) {
-      res.limits = {
-        idle_timeout_sec: 90,
-        default_timeout_sec: 300,
-        max_steps: 0,
-        headless_preamble: true,
-      };
-    } else if (typeof res.limits.headless_preamble !== 'boolean') {
-      res.limits.headless_preamble = true;
-    }
-    res.swarm = normalizeSwarmConfig(res.swarm);
-    res.swarms = Array.isArray(res.swarms) ? res.swarms : [];
-    if (res.active_conversation_id !== undefined && typeof res.active_conversation_id !== 'string') {
-      res.active_conversation_id = null;
-    }
-    res.host_conversation_id =
-      typeof res.host_conversation_id === 'string' && res.host_conversation_id.trim()
-        ? res.host_conversation_id.trim()
-        : null;
-    res.active_repo_root =
-      typeof res.active_repo_root === 'string' && res.active_repo_root.trim()
-        ? res.active_repo_root
-        : null;
-    if (res.conversations !== undefined) {
-      res.conversations = normalizeConversations(res.conversations);
-    }
-    if (res.workspaces !== undefined) {
-      res.workspaces = normalizeWorkspaces(res.workspaces);
-    }
-    return res;
+    return this.normalizeUiState(res);
   }
 
-  tailLog(jobId: string, offset = 0, limitBytes = 65536): Promise<TailChunkResponse> {
+  async tailLog(jobId: string, offset = 0, limitBytes = 65536): Promise<TailChunkResponse> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      const params = new URLSearchParams({
+        offset: String(offset),
+        limit_bytes: String(limitBytes),
+      });
+      return this.httpRequest<TailChunkResponse>(
+        `/api/jobs/${encodeURIComponent(jobId)}/log?${params.toString()}`,
+      );
+    }
     return this.callTool<TailChunkResponse>('turnout_ui_tail', {
       job_id: jobId,
       offset,
@@ -771,61 +1222,90 @@ class TurnoutBridge {
     });
   }
 
-  getDiff(jobId: string): Promise<DiffResponse> {
+  async getDiff(jobId: string): Promise<DiffResponse> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      return this.httpRequest<DiffResponse>(`/api/jobs/${encodeURIComponent(jobId)}/diff`);
+    }
     return this.callTool<DiffResponse>('turnout_ui_diff', { job_id: jobId });
   }
 
-  stopJob(jobId: string): Promise<Record<string, unknown>> {
+  async stopJob(jobId: string): Promise<Record<string, unknown>> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      return this.httpRequest<Record<string, unknown>>(
+        `/api/jobs/${encodeURIComponent(jobId)}/stop`,
+        { method: 'POST', body: {} },
+      );
+    }
     return this.callTool('turnout_ui_stop', { job_id: jobId });
   }
 
-  applyJob(jobId: string, force = false): Promise<Record<string, unknown>> {
+  async applyJob(jobId: string, force = false): Promise<Record<string, unknown>> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      return this.httpRequest<Record<string, unknown>>(
+        `/api/jobs/${encodeURIComponent(jobId)}/apply`,
+        { method: 'POST', body: { force } },
+      );
+    }
     return this.callTool('turnout_ui_apply', { job_id: jobId, force });
   }
 
-  undoJob(jobId: string, force = false): Promise<Record<string, unknown>> {
+  async undoJob(jobId: string, force = false): Promise<Record<string, unknown>> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      return this.httpRequest<Record<string, unknown>>(
+        `/api/jobs/${encodeURIComponent(jobId)}/undo`,
+        { method: 'POST', body: { force } },
+      );
+    }
     return this.callTool('turnout_ui_undo', { job_id: jobId, force });
   }
 
-  discardJob(jobId: string): Promise<Record<string, unknown>> {
+  async discardJob(jobId: string): Promise<Record<string, unknown>> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      return this.httpRequest<Record<string, unknown>>(
+        `/api/jobs/${encodeURIComponent(jobId)}/discard`,
+        { method: 'POST', body: {} },
+      );
+    }
     return this.callTool('turnout_ui_discard', { job_id: jobId });
   }
 
-  swarmAction(
-    swarmId: string,
-    action: 'stop' | 'apply' | 'undo' | 'discard',
-    force?: boolean,
-  ): Promise<Record<string, unknown>> {
-    const args: Record<string, unknown> = { swarm_id: swarmId, action };
-    if (typeof force === 'boolean') {
-      args.force = force;
-    }
-    return this.callTool('turnout_ui_swarm_action', args);
-  }
-
-  setModes(params: {
-    dispatch_mode?: DispatchMode;
-    delegation_level?: DelegationLevel;
-    apply_policy?: ApplyPolicy;
-    acceptance_policy?: AcceptancePolicy;
-    swarm_intensity?: SwarmIntensity;
-    view_mode?: ViewMode;
-  }): Promise<{
+  async setModes(
+    params: SetModesPayload,
+  ): Promise<{
     dispatch_mode: DispatchMode;
-    delegation_level?: DelegationLevel;
-    apply_policy?: ApplyPolicy;
-    acceptance_policy?: AcceptancePolicy;
-    swarm_intensity?: SwarmIntensity;
+    apply_policy: ApplyPolicy;
+    default_backend?: string;
     view_mode: ViewMode;
   }> {
-    return this.callTool('turnout_ui_set_modes', params);
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      return this.httpRequest('/api/modes', { method: 'POST', body: params });
+    }
+    return this.callTool('turnout_ui_set_modes', params as Record<string, unknown>);
   }
 
-  listModels(backend: string): Promise<ModelsResponse> {
+  async listModels(backend: string): Promise<ModelsResponse> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      const params = new URLSearchParams({ backend });
+      return this.httpRequest<ModelsResponse>(`/api/models?${params.toString()}`);
+    }
     return this.callTool<ModelsResponse>('turnout_ui_models', { backend });
   }
 
-  saveSettings(args: SaveSettingsArgs): Promise<Record<string, unknown>> {
+  async saveSettings(args: SaveSettingsArgs): Promise<Record<string, unknown>> {
+    await this.ensureConnected();
+    if (this.transportMode === 'http') {
+      return this.httpRequest<Record<string, unknown>>('/api/config/settings', {
+        method: 'POST',
+        body: args,
+      });
+    }
     return this.callTool('turnout_ui_save_settings', args as Record<string, unknown>);
   }
 }

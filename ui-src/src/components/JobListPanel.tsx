@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { OpticalCollapse, OpticalScrollArea } from '../optical/react/index';
-import type { JobRecord, SwarmSummary } from '../types';
+import type { JobRecord } from '../types';
 import {
-  type AcceptanceBadge,
   canApplyJob,
   canDiscardJob,
   canUndoJob,
@@ -15,15 +14,11 @@ import {
   formatFullTimestamp,
   formatShortId,
   formatTimestamp,
-  formatTokens,
   formatTps,
   getAcceptanceBadgeClass,
-  getAcceptanceBadges,
   getJobCacheHitRate,
-  getJobCacheReadTokens,
-  getJobNonCacheTokens,
+  getJobVerifyBadges,
   getStatusMeta,
-  getSwarmRiskBadges,
   isPartialSalvageJob,
   isReapplyJob,
 } from '../utils/format';
@@ -32,8 +27,6 @@ export interface JobListPanelProps {
   jobs: JobRecord[];
   totalCount?: number;
   visibleCount?: number;
-  mode: 'accordion' | 'compact';
-  selectedJobId: string | null;
   expandedJobId?: string | null;
   expandedJobDetail?: JobRecord | null;
   busyJobId: string | null;
@@ -44,13 +37,6 @@ export interface JobListPanelProps {
   onApply: (jobId: string, force?: boolean) => void;
   onUndo: (jobId: string) => void;
   onDiscard: (jobId: string) => void;
-  swarms?: SwarmSummary[];
-  busySwarmId?: string | null;
-  onSwarmAction?: (
-    swarmId: string,
-    action: 'stop' | 'apply' | 'undo' | 'discard',
-    force?: boolean,
-  ) => void;
   onLoadMore?: () => void;
   onResetLimit?: () => void;
   stepSize?: number;
@@ -61,18 +47,6 @@ export interface JobListPanelProps {
 
 function formatJobDuration(job: JobRecord): string {
   return job.duration_ms != null ? formatDuration(job.duration_ms) : '—';
-}
-
-function formatJobTokens(job: JobRecord): string {
-  if (!job.usage) return '—';
-  return formatTokens(getJobNonCacheTokens(job.usage));
-}
-
-function jobTokenTitle(job: JobRecord): string | undefined {
-  const cacheRead = getJobCacheReadTokens(job.usage);
-  if (cacheRead <= 0) return undefined;
-  const nonCache = getJobNonCacheTokens(job.usage);
-  return `非缓存 ${formatTokens(nonCache)} · 缓存读 ${formatTokens(cacheRead)} · 总吞吐 ${formatTokens(nonCache + cacheRead)}`;
 }
 
 function jobTimestamp(job: JobRecord): { short: string; full: string } {
@@ -89,22 +63,9 @@ function jobHeadline(job: JobRecord): string {
   if (prompt) return prompt;
   const raw = (job.summary || '').replace(/\s+/g, ' ').trim();
   if (raw) return raw;
-  if (job.status === 'running' || job.status === 'queued') return '正在后台执行…';
+  if (job.status === 'running') return '正在后台执行…';
   if (job.error?.message) return job.error.message;
   return '无摘要输出';
-}
-
-function mergeJobRiskBadges(jobs: JobRecord[]): AcceptanceBadge[] {
-  const seen = new Set<string>();
-  const badges: AcceptanceBadge[] = [];
-  for (const job of jobs) {
-    for (const badge of getAcceptanceBadges(job)) {
-      if (seen.has(badge.key)) continue;
-      seen.add(badge.key);
-      badges.push(badge);
-    }
-  }
-  return badges;
 }
 
 interface PrimaryActionSpec {
@@ -114,17 +75,9 @@ interface PrimaryActionSpec {
 }
 
 type ActionButtonVariant = 'primary' | 'tonal' | 'ghost';
-type JobListLayout = 'accordion' | 'compact';
 
-function actionButtonClass(variant: ActionButtonVariant, mode: JobListLayout): string {
-  const paddingClass =
-    mode === 'accordion'
-      ? variant === 'ghost'
-        ? 'px-2.5 py-1'
-        : 'px-3 py-1'
-      : variant === 'ghost'
-        ? 'px-2 py-1'
-        : 'px-2.5 py-1';
+function actionButtonClass(variant: ActionButtonVariant): string {
+  const paddingClass = variant === 'ghost' ? 'px-2.5 py-1' : 'px-3 py-1';
   return `optical-btn-${variant} inline-flex items-center justify-center whitespace-nowrap rounded-full ${paddingClass} text-[11px] leading-tight font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50`;
 }
 
@@ -136,9 +89,9 @@ function resolvePrimaryAction(
     onUndo: (jobId: string) => void;
   },
 ): PrimaryActionSpec | null {
-  if (job.status === 'running' || job.status === 'queued') {
+  if (job.status === 'running') {
     return {
-      label: job.status === 'queued' ? '取消排队' : '停止',
+      label: '停止',
       variant: 'tonal',
       onClick: () => handlers.onStop(job.job_id),
     };
@@ -220,7 +173,7 @@ function AccordionJobCard({
   const diffStat = resolvedJob.change_fingerprint
     ? formatDiffStatCompact(resolvedJob.change_fingerprint)
     : '';
-  const riskBadges = getAcceptanceBadges(resolvedJob);
+  const riskBadges = getJobVerifyBadges(resolvedJob);
 
   useEffect(() => {
     setPromptExpanded(false);
@@ -264,14 +217,11 @@ function AccordionJobCard({
   };
 
   const meta = getStatusMeta(job.status);
-  const isActiveRun = job.status === 'running' || job.status === 'queued';
+  const isActiveRun = job.status === 'running';
   const changedCount = job.changed_files?.length ?? 0;
   const taskType = resolvedJob.task_type || job.task_type;
   const ts = jobTimestamp(job);
-  const errorBadge = formatErrorBadge(
-    resolvedJob.error,
-    resolvedJob.timeout_reason ?? resolvedJob.error_code,
-  );
+  const errorBadge = formatErrorBadge(resolvedJob.error, resolvedJob.timeout_reason);
   const errorBadgeClass =
     job.status === 'timed_out' || job.timeout_reason
       ? 'bg-status-warning/10 text-status-warning'
@@ -286,7 +236,6 @@ function AccordionJobCard({
 
   const primaryBtnClass = actionButtonClass(
     primaryAction?.variant === 'tonal' ? 'tonal' : 'primary',
-    'accordion',
   );
 
   useLayoutEffect(() => {
@@ -401,6 +350,7 @@ function AccordionJobCard({
             {riskBadges.map((badge) => (
               <span
                 key={badge.key}
+                title={badge.title}
                 className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
               >
                 {badge.label}
@@ -627,7 +577,7 @@ function AccordionJobCard({
                     e.stopPropagation();
                     onDiscard(job.job_id);
                   }}
-                  className={actionButtonClass('ghost', 'accordion')}
+                  className={actionButtonClass('ghost')}
                 >
                   丢弃
                 </button>
@@ -668,318 +618,10 @@ function AccordionJobCard({
   );
 }
 
-type SwarmBatchAction = 'stop' | 'apply' | 'undo' | 'discard';
-
-interface SwarmBatchCardProps {
-  swarmId: string;
-  summary?: SwarmSummary;
-  jobs: JobRecord[];
-  mode: 'accordion' | 'compact';
-  selectedJobId?: string | null;
-  busy: boolean;
-  onSwarmAction?: (
-    swarmId: string,
-    action: SwarmBatchAction,
-    force?: boolean,
-  ) => void;
-  children: ReactNode;
-}
-
-const SWARM_STATUS_ORDER = [
-  'running',
-  'queued',
-  'completed',
-  'applied',
-  'reverted',
-  'failed',
-  'timed_out',
-  'stopped',
-  'discarded',
-] as const;
-
-function buildSwarmStatusSummary(
-  summary: SwarmSummary | undefined,
-  jobs: JobRecord[],
-): string {
-  const counts: Record<string, number> = {};
-  if (summary?.counts && typeof summary.counts === 'object') {
-    for (const [key, value] of Object.entries(summary.counts)) {
-      if (typeof value === 'number' && value > 0) counts[key] = value;
-    }
-  }
-  if (Object.keys(counts).length === 0) {
-    for (const job of jobs) {
-      counts[job.status] = (counts[job.status] ?? 0) + 1;
-    }
-  }
-  const ordered = [
-    ...SWARM_STATUS_ORDER.filter((status) => (counts[status] ?? 0) > 0),
-    ...Object.keys(counts).filter(
-      (status) =>
-        !(SWARM_STATUS_ORDER as readonly string[]).includes(status) && (counts[status] ?? 0) > 0,
-    ),
-  ];
-  return ordered
-    .map((status) => `${getStatusMeta(status).label} ${counts[status]}`)
-    .join(' · ');
-}
-
-function resolveSwarmBadge(
-  jobs: JobRecord[],
-  summary: SwarmSummary | undefined,
-): { label: 'Swarm' | 'Swarming'; textClass: string } {
-  const counts: Record<string, number> = {};
-  for (const job of jobs) {
-    counts[job.status] = (counts[job.status] ?? 0) + 1;
-  }
-  if (Object.keys(counts).length === 0 && summary?.counts && typeof summary.counts === 'object') {
-    for (const [status, count] of Object.entries(summary.counts)) {
-      if (typeof count === 'number' && count > 0) counts[status] = count;
-    }
-  }
-  const hasAny = (...statuses: string[]) =>
-    statuses.some((status) => (counts[status] ?? 0) > 0);
-  if (hasAny('running', 'queued')) return { label: 'Swarming', textClass: getStatusMeta('running').textClass };
-  if (hasAny('failed')) return { label: 'Swarm', textClass: getStatusMeta('failed').textClass };
-  if (hasAny('timed_out', 'reverted')) return { label: 'Swarm', textClass: getStatusMeta('timed_out').textClass };
-  if (hasAny('completed', 'applied')) return { label: 'Swarm', textClass: getStatusMeta('applied').textClass };
-  return { label: 'Swarm', textClass: getStatusMeta('stopped').textClass };
-}
-
-function SwarmBatchCard({
-  swarmId,
-  summary,
-  jobs,
-  mode,
-  selectedJobId,
-  busy,
-  onSwarmAction,
-  children,
-}: SwarmBatchCardProps) {
-  const isCompact = mode === 'compact';
-  const containsSelected = Boolean(
-    selectedJobId && jobs.some((job) => job.job_id === selectedJobId),
-  );
-  const [open, setOpen] = useState<boolean>(() =>
-    jobs.some((job) => job.status === 'running' || job.status === 'queued'),
-  );
-
-  const statusSummary = buildSwarmStatusSummary(summary, jobs);
-  const swarmBadge = resolveSwarmBadge(jobs, summary);
-  const fallbackNonCache = jobs.reduce(
-    (total, job) => total + getJobNonCacheTokens(job.usage),
-    0,
-  );
-  const fallbackCacheRead = jobs.reduce(
-    (total, job) => total + getJobCacheReadTokens(job.usage),
-    0,
-  );
-  const nonCacheTokens =
-    typeof summary?.non_cache_tokens === 'number' ? summary.non_cache_tokens : fallbackNonCache;
-  const cacheReadTokens =
-    typeof summary?.cache_read_tokens === 'number' ? summary.cache_read_tokens : fallbackCacheRead;
-  const swarmRiskBadges = summary ? getSwarmRiskBadges(summary) : mergeJobRiskBadges(jobs);
-  const fallbackAdded = jobs.reduce(
-    (total, job) => total + (job.change_fingerprint?.total_added ?? 0),
-    0,
-  );
-  const fallbackDeleted = jobs.reduce(
-    (total, job) => total + (job.change_fingerprint?.total_deleted ?? 0),
-    0,
-  );
-  const totalAdded =
-    typeof summary?.total_added === 'number' && Number.isFinite(summary.total_added)
-      ? summary.total_added
-      : fallbackAdded;
-  const totalDeleted =
-    typeof summary?.total_deleted === 'number' && Number.isFinite(summary.total_deleted)
-      ? summary.total_deleted
-      : fallbackDeleted;
-  const swarmChangedFiles =
-    typeof summary?.changed_files_count === 'number' && summary.changed_files_count > 0
-      ? summary.changed_files_count
-      : 0;
-
-  const actions: Array<{ key: SwarmBatchAction; label: string; variant: ActionButtonVariant }> = [];
-  if (summary?.can_stop) {
-    actions.push({ key: 'stop', label: '整批停止', variant: 'tonal' });
-  }
-  if (summary?.can_apply && jobs.some(canApplyJob)) {
-    actions.push({ key: 'apply', label: '整批合入', variant: 'primary' });
-  }
-  if (summary?.can_undo) {
-    actions.push({ key: 'undo', label: '整批撤回', variant: 'primary' });
-  }
-  if (summary?.can_discard) {
-    actions.push({ key: 'discard', label: '整批丢弃', variant: 'ghost' });
-  }
-
-  const isActive =
-    jobs.some((job) => job.status === 'running' || job.status === 'queued') ||
-    ((summary as (SwarmSummary & { running?: number }) | undefined)?.running ?? 0) > 0;
-  const headerSelected = isCompact && !open && containsSelected;
-
-  return (
-    <div
-      className={
-        isCompact
-          ? 'bg-surface-1'
-          : `optical-prism prism-hover ${isActive && !open ? 'prism-active' : ''} rounded-opt-lg bg-surface-2`
-      }
-    >
-      <div
-        role="button"
-        tabIndex={0}
-        aria-expanded={open}
-        data-selected={isCompact ? (headerSelected ? 'true' : 'false') : undefined}
-        onClick={() => setOpen((prev) => !prev)}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            setOpen((prev) => !prev);
-          }
-        }}
-        className={`${isCompact ? 'optical-luma-item ' : ''}cursor-pointer space-y-1.5 ${
-          mode === 'accordion' ? 'px-3.5 py-2.5' : 'px-3 py-2.5'
-        }`}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <span className={`text-xs font-semibold tracking-tight whitespace-nowrap ${swarmBadge.textClass}`}>
-              {swarmBadge.label}
-            </span>
-            <span className="font-mono text-[10px] text-ink-subtle optical-tabular whitespace-nowrap">
-              #{formatShortId(swarmId)}
-            </span>
-            {statusSummary ? (
-              <span className="text-[11px] text-ink-secondary whitespace-nowrap">
-                {statusSummary}
-              </span>
-            ) : null}
-            {swarmRiskBadges.map((badge) => (
-              <span
-                key={badge.key}
-                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
-              >
-                {badge.label}
-              </span>
-            ))}
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {actions.map((action) => (
-              <button
-                key={action.key}
-                type="button"
-                disabled={busy || !onSwarmAction}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSwarmAction?.(swarmId, action.key);
-                }}
-                className={actionButtonClass(action.variant, mode)}
-              >
-                {action.label}
-              </button>
-            ))}
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 12 12"
-              fill="none"
-              aria-hidden="true"
-              style={{ transitionTimingFunction: 'var(--opt-ease)' }}
-              className={`text-ink-muted transition-transform duration-200 ${
-                open ? 'rotate-180' : ''
-              }`}
-            >
-              <path
-                d="M3 4.5L6 7.5L9 4.5"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-ink-subtle">
-          <span className="optical-tabular whitespace-nowrap">
-            非缓存 Token {formatTokens(nonCacheTokens)}
-          </span>
-          <span className="optical-tabular whitespace-nowrap">
-            · 缓存读 {formatTokens(cacheReadTokens)}
-          </span>
-          <span className="whitespace-nowrap">· {jobs.length} 个任务</span>
-          {totalAdded > 0 || totalDeleted > 0 ? (
-            <span className="optical-tabular whitespace-nowrap">
-              · <span className="text-status-success">+{totalAdded}</span>/
-              <span className="text-status-danger">-{totalDeleted}</span>
-              {swarmChangedFiles > 0 ? ` · ${swarmChangedFiles}文件` : ''}
-            </span>
-          ) : null}
-        </div>
-      </div>
-      <OpticalCollapse open={open}>
-        {isCompact ? (
-          <div className="border-t border-divider pl-3">
-            <div className="border-l border-divider divide-y divide-divider">{children}</div>
-          </div>
-        ) : (
-          <div className="px-2.5 pb-2.5 space-y-2">{children}</div>
-        )}
-      </OpticalCollapse>
-    </div>
-  );
-}
-
-export type JobListEntry =
-  | { kind: 'job'; job: JobRecord }
-  | { kind: 'swarm'; swarmId: string; summary?: SwarmSummary; jobs: JobRecord[] };
-
-export function groupJobEntries(jobs: JobRecord[], swarms?: SwarmSummary[]): JobListEntry[] {
-  const swarmById = new Map<string, SwarmSummary>();
-  for (const swarm of swarms ?? []) {
-    if (swarm?.swarm_id) swarmById.set(swarm.swarm_id, swarm);
-  }
-  const swarmJobCounts = new Map<string, number>();
-  for (const job of jobs) {
-    const sid = typeof job.swarm_id === 'string' ? job.swarm_id.trim() : '';
-    if (sid) swarmJobCounts.set(sid, (swarmJobCounts.get(sid) ?? 0) + 1);
-  }
-
-  const entries: JobListEntry[] = [];
-  const swarmEntryIndex = new Map<string, number>();
-  for (const job of jobs) {
-    const sid = typeof job.swarm_id === 'string' ? job.swarm_id.trim() : '';
-    const shouldGroup =
-      Boolean(sid) && (swarmById.has(sid) || (swarmJobCounts.get(sid) ?? 0) >= 2);
-    if (!shouldGroup) {
-      entries.push({ kind: 'job', job });
-      continue;
-    }
-    const existingIndex = swarmEntryIndex.get(sid);
-    if (existingIndex !== undefined) {
-      const existing = entries[existingIndex];
-      if (existing && existing.kind === 'swarm') existing.jobs.push(job);
-    } else {
-      swarmEntryIndex.set(sid, entries.length);
-      entries.push({
-        kind: 'swarm',
-        swarmId: sid,
-        summary: swarmById.get(sid),
-        jobs: [job],
-      });
-    }
-  }
-  return entries;
-}
-
 export function JobListPanel({
   jobs,
   totalCount,
   visibleCount,
-  mode,
-  selectedJobId,
   expandedJobId,
   expandedJobDetail,
   busyJobId,
@@ -990,9 +632,6 @@ export function JobListPanel({
   onApply,
   onUndo,
   onDiscard,
-  swarms,
-  busySwarmId,
-  onSwarmAction,
   onLoadMore,
   onResetLimit,
   stepSize = 10,
@@ -1012,82 +651,6 @@ export function JobListPanel({
   const visible = visibleCount ?? jobs.length;
   const remaining = Math.max(0, total - visible);
   const nextStep = Math.min(stepSize, remaining);
-
-  const renderQuickActions = (job: JobRecord, includeDiscard: boolean) => {
-    const isBusy = busyJobId === job.job_id;
-    const isRunning = job.status === 'running' || job.status === 'queued';
-    const applyLabel = isReapplyJob(job) ? '重新应用' : isPartialSalvageJob(job) ? '审阅应用' : '应用';
-
-    return (
-      <>
-        {isRunning ? (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={(e) => {
-              e.stopPropagation();
-              onStop(job.job_id);
-            }}
-            className={actionButtonClass('tonal', mode)}
-          >
-            {job.status === 'queued' ? '取消排队' : '停止'}
-          </button>
-        ) : null}
-        {job.has_recoverable_changes ? (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={(e) => {
-              e.stopPropagation();
-              onApply(job.job_id, true);
-            }}
-            className={actionButtonClass('tonal', mode)}
-          >
-            强制恢复
-          </button>
-        ) : null}
-        {canApplyJob(job) ? (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={(e) => {
-              e.stopPropagation();
-              onApply(job.job_id);
-            }}
-            className={actionButtonClass('primary', mode)}
-          >
-            {applyLabel}
-          </button>
-        ) : null}
-        {canUndoJob(job) ? (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={(e) => {
-              e.stopPropagation();
-              onUndo(job.job_id);
-            }}
-            className={actionButtonClass('primary', mode)}
-          >
-            撤回
-          </button>
-        ) : null}
-        {includeDiscard && canDiscardJob(job) ? (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={(e) => {
-              e.stopPropagation();
-              onDiscard(job.job_id);
-            }}
-            className={actionButtonClass('ghost', mode)}
-          >
-            丢弃
-          </button>
-        ) : null}
-      </>
-    );
-  };
 
   const renderPaginationFooter = () => {
     if (remaining <= 0 && !onResetLimit) return null;
@@ -1115,210 +678,26 @@ export function JobListPanel({
     );
   };
 
-  const entries = groupJobEntries(jobs, swarms);
-
-  const renderAccordionCard = (job: JobRecord) => (
-    <AccordionJobCard
-      key={job.job_id}
-      job={job}
-      isExpanded={expandedJobId === job.job_id}
-      isBusy={busyJobId === job.job_id}
-      onSelect={onSelect}
-      onToggleExpand={onToggleExpand}
-      renderExpandedBody={renderExpandedBody}
-      onStop={onStop}
-      onApply={onApply}
-      onUndo={onUndo}
-      onDiscard={onDiscard}
-      nowMs={nowMs}
-      detailedJob={expandedJobDetail}
-      onToast={onToast}
-    />
-  );
-
-  const renderCompactRow = (job: JobRecord) => {
-    const meta = getStatusMeta(job.status);
-    const isSelected = selectedJobId === job.job_id;
-    const isActiveRun = job.status === 'running' || job.status === 'queued';
-    const changedCount = job.changed_files?.length ?? 0;
-    const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
-    const riskBadges = getAcceptanceBadges(job);
-    const ts = jobTimestamp(job);
-    const errorBadge = formatErrorBadge(job.error, job.timeout_reason ?? job.error_code);
-    const errorBadgeClass =
-      job.status === 'timed_out' || job.timeout_reason
-        ? 'bg-status-warning/10 text-status-warning'
-        : 'bg-status-danger/10 text-status-danger';
-    const outputTps = job.usage?.output_tps;
-    const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
-    const cacheHitRate = getJobCacheHitRate(job);
-
-    return (
-      <div
-        key={job.job_id}
-        role="button"
-        tabIndex={0}
-        aria-pressed={isSelected}
-        data-selected={isSelected ? 'true' : 'false'}
-        onClick={() => onSelect(job.job_id)}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onSelect(job.job_id);
-          }
-        }}
-        className="optical-luma-item cursor-pointer px-3 py-2.5 space-y-1.5"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
-                isActiveRun ? 'animate-pulse' : ''
-              }`}
-              aria-hidden="true"
-            />
-            <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
-              {meta.label}
-            </span>
-            {errorBadge ? (
-              <span
-                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
-              >
-                {errorBadge}
-              </span>
-            ) : null}
-            {riskBadges.map((badge) => (
-              <span
-                key={badge.key}
-                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
-              >
-                {badge.label}
-              </span>
-            ))}
-            <span className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
-              {job.backend}
-            </span>
-            {job.has_recoverable_changes ? (
-              <span
-                className="rounded-opt-sm bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary whitespace-nowrap"
-                title="任务失联但隔离工作树中保留了可恢复改动，可强制恢复合入"
-              >
-                有可恢复改动
-              </span>
-            ) : null}
-            {ts.short ? (
-              <span
-                className="optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
-                title={ts.full}
-              >
-                {ts.short}
-              </span>
-            ) : null}
-            <span className="font-mono text-[10px] text-ink-subtle optical-tabular truncate">
-              #{formatShortId(job.job_id)}
-            </span>
-          </div>
-          {/* Hide action buttons on the selected row so they don't duplicate the Live Inspector header */}
-          <div className="flex items-center gap-1 shrink-0">
-            {isSelected ? (
-              <>
-                {job.has_recoverable_changes ? (
-                  <button
-                    type="button"
-                    disabled={busyJobId === job.job_id}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onApply(job.job_id, true);
-                    }}
-                    className={actionButtonClass('tonal', 'compact')}
-                  >
-                    强制恢复
-                  </button>
-                ) : null}
-                <span className="text-[10px] text-ink-subtle whitespace-nowrap">检视中</span>
-              </>
-            ) : (
-              renderQuickActions(job, true)
-            )}
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
-          <span className="truncate min-w-0" title={jobHeadline(job)}>
-            {jobHeadline(job)}
-          </span>
-          <span
-            className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap"
-            title={jobTokenTitle(job)}
-          >
-            {isActiveRun ? formatElapsed(job.created_at, nowMs) : formatJobDuration(job)}
-            {!isActiveRun && hasOutputTps ? ` · ${formatTps(outputTps)}` : ''}
-            {' · '}
-            {formatJobTokens(job)}
-            {cacheHitRate !== null ? ` · 命中 ${formatCacheHitRate(cacheHitRate)}` : ''}
-            {diffStat ? ` · ${diffStat}` : changedCount > 0 ? ` · ${changedCount} 文件` : ''}
-          </span>
-          {isActiveRun && job.steps_count && job.steps_count > 0 ? (
-            <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
-              · 第 {job.steps_count} 步
-            </span>
-          ) : null}
-        </div>
-      </div>
-    );
-  };
-
-  /* Accordion mode (Minimal / Side-pane daily mode) */
-  if (mode === 'accordion') {
-    return (
-      <div className="space-y-2.5">
-        {entries.map((entry) => {
-          if (entry.kind === 'job') return renderAccordionCard(entry.job);
-          return (
-            <SwarmBatchCard
-              key={`swarm:${entry.swarmId}`}
-              swarmId={entry.swarmId}
-              summary={entry.summary}
-              jobs={entry.jobs}
-              mode="accordion"
-              selectedJobId={selectedJobId}
-              busy={busySwarmId === entry.swarmId}
-              onSwarmAction={onSwarmAction}
-            >
-              {entry.jobs.map((job) => renderAccordionCard(job))}
-            </SwarmBatchCard>
-          );
-        })}
-
-        {renderPaginationFooter()}
-      </div>
-    );
-  }
-
-  /* Compact mode (Monitor mode): stepped card list rendered BELOW live inspector */
   return (
     <div className="space-y-2.5">
-      <div className="optical-luma-list border-t border-b border-divider divide-y divide-divider">
-        {entries.map((entry) => {
-          if (entry.kind === 'job') return renderCompactRow(entry.job);
-          return (
-            <SwarmBatchCard
-              key={`swarm:${entry.swarmId}`}
-              swarmId={entry.swarmId}
-              summary={entry.summary}
-              jobs={entry.jobs}
-              mode="compact"
-              selectedJobId={selectedJobId}
-              busy={busySwarmId === entry.swarmId}
-              onSwarmAction={onSwarmAction}
-            >
-              {entry.jobs.map((job) => renderCompactRow(job))}
-            </SwarmBatchCard>
-          );
-        })}
-      </div>
-
+      {jobs.map((job) => (
+        <AccordionJobCard
+          key={job.job_id}
+          job={job}
+          isExpanded={expandedJobId === job.job_id}
+          isBusy={busyJobId === job.job_id}
+          onSelect={onSelect}
+          onToggleExpand={onToggleExpand}
+          renderExpandedBody={renderExpandedBody}
+          onStop={onStop}
+          onApply={onApply}
+          onUndo={onUndo}
+          onDiscard={onDiscard}
+          nowMs={nowMs}
+          detailedJob={expandedJobDetail}
+          onToast={onToast}
+        />
+      ))}
       {renderPaginationFooter()}
     </div>
   );

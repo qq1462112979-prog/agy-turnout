@@ -17,19 +17,16 @@ from server.file_lock import read_text_with_retry, require_file_lock
 
 VALID_DISPATCH_MODES = ("auto", "manual")
 VALID_VIEW_MODES = ("minimal", "monitor")
-VALID_DELEGATION_LEVELS = ("conservative", "balanced", "aggressive", "max")
-VALID_APPLY_POLICIES = ("review", "auto_apply")
-VALID_ACCEPTANCE_POLICIES = ("fast", "standard", "strict", "auto")
-DEFAULT_ACCEPTANCE_POLICY = "auto"
+VALID_APPLY_POLICIES = ("review", "auto")
+LEGACY_APPLY_POLICY_ALIASES = {"auto_apply": "auto"}
+OBSOLETE_CONFIG_KEYS = ("delegation_level", "acceptance_policy", "swarm", "warm_session_ttl_min")
 VALID_ROUTING_SLOTS = ("cheap", "strong", "ro")
 VALID_WORKTREE_BASES = ("workspace", "head")
 DEFAULT_WORKTREE_BASE = "workspace"
-VALID_SWARM_INTENSITIES = ("off", "light", "standard", "turbo")
-SWARM_INTENSITY_DEFAULTS = {"off": 1, "light": 2, "standard": 4, "turbo": 6}
-SWARM_MAX_CONCURRENCY_MIN = 1
-SWARM_MAX_CONCURRENCY_MAX = 8
+DEFAULT_MAX_CONCURRENT_JOBS = 3
+MIN_MAX_CONCURRENT_JOBS = 1
+MAX_MAX_CONCURRENT_JOBS = 10
 VALID_TASK_TYPES = ("edit", "explore", "review", "test")
-MANUAL_DISPATCH_POLICY = "Manual mode: do NOT auto-delegate; keep tasks in main session or native subagents unless the user explicitly asks to use Turnout."
 TASK_TYPE_OUTPUT_PROTOCOLS: dict[str, str] = {
     "edit": "Task type: EDIT. Edit ONLY the listed target files. Do not modify unrelated files or run git commit/push. Return <= 10 lines: changed files, key edits, verification result.",
     "explore": "Task type: EXPLORE (read-only). Do NOT edit any file. Return <= 2500 chars formatted as: file_path:line_range | symbol | finding.",
@@ -38,18 +35,9 @@ TASK_TYPE_OUTPUT_PROTOCOLS: dict[str, str] = {
 }
 RECURSION_DEPTH_ENV = "AGY_TURNOUT_DEPTH"
 DEFAULT_MAX_RECURSION_DEPTH = 1
-DELEGATION_LEVEL_POLICIES: dict[str, str] = {
-    "conservative": "Assist mode: keep all core source edits in main session (never line-gated); offload >3-file reads & research via mode='ro'; ask user before delegating >=3 core source files.",
-    "balanced": "Balanced mode: keep core source refactors in main session (never line-gated); offload >2-file reads & research via mode='ro' and >40-line peripheral test edits; ask user before delegating >=3 core source files.",
-    "aggressive": "Keep <=2-file reads and <=30-line edits in main session; offload 3+ file ro/reviews and parallel >30-line tasks; ask user before delegating >=3 core source files.",
-    "max": "Offload Max mode: reserve main session for plan/verify/<=30-line tweaks; offload reads, reviews, coding & tests via Turnout.",
-}
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_]+$")
 
 DEFAULT_IDLE_TIMEOUT_SEC = 300
-DEFAULT_WARM_SESSION_TTL_MIN = 20
-MIN_WARM_SESSION_TTL_MIN = 0
-MAX_WARM_SESSION_TTL_MIN = 1440
 DEFAULT_HARD_TIMEOUT_SEC = 0
 DEFAULT_MAX_STEPS = 0
 DEFAULT_HEADLESS_PREAMBLE = True
@@ -75,23 +63,17 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
     "dispatch_mode": "auto",
-    "delegation_level": "balanced",
     "view_mode": "minimal",
     "apply_policy": "review",
-    "acceptance_policy": DEFAULT_ACCEPTANCE_POLICY,
     "default_backend": "auto",
     "routing": copy.deepcopy(DEFAULT_ROUTING),
     "priority": [],
-    "swarm": {
-        "intensity": "off",
-        "max_concurrency": 4,
-        "strict_file_lock": True,
-    },
     "limits": {
         "max_summary_chars": 4000,
         "idle_timeout_sec": DEFAULT_IDLE_TIMEOUT_SEC,
         "default_timeout_sec": DEFAULT_HARD_TIMEOUT_SEC,
         "max_steps": DEFAULT_MAX_STEPS,
+        "max_concurrent_jobs": DEFAULT_MAX_CONCURRENT_JOBS,
         "headless_preamble": DEFAULT_HEADLESS_PREAMBLE,
         "log_retention_days": 7,
         "snapshot_retention_days": 14,
@@ -110,7 +92,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "models": {"cheap": "", "strong": ""},
             "env_passthrough": [],
             "extra_args": [],
-            "warm_session_ttl_min": DEFAULT_WARM_SESSION_TTL_MIN,
         },
         "dsh": {
             "enabled": False,
@@ -124,7 +105,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "models": {"cheap": "", "strong": ""},
             "env_passthrough": ["DEEPSEEK_API_KEY"],
             "extra_args": [],
-            "warm_session_ttl_min": DEFAULT_WARM_SESSION_TTL_MIN,
         },
     },
 }
@@ -316,58 +296,6 @@ def normalize_routing(raw: Any) -> dict[str, dict[str, str]]:
     }
 
 
-def normalize_swarm_config(raw: Any) -> dict[str, Any]:
-    """Normalize swarm config, falling back to defaults for missing/invalid fields."""
-    source = raw if isinstance(raw, dict) else {}
-    default_swarm = DEFAULT_CONFIG["swarm"]
-    intensity = source.get("intensity")
-    if not isinstance(intensity, str) or intensity not in VALID_SWARM_INTENSITIES:
-        intensity = default_swarm["intensity"]
-    max_concurrency = _coerce_int(source.get("max_concurrency"))
-    if max_concurrency is None or not (
-        SWARM_MAX_CONCURRENCY_MIN <= max_concurrency <= SWARM_MAX_CONCURRENCY_MAX
-    ):
-        max_concurrency = default_swarm["max_concurrency"]
-    strict_file_lock = source.get("strict_file_lock")
-    if not isinstance(strict_file_lock, bool):
-        strict_file_lock = default_swarm["strict_file_lock"]
-    return {
-        "intensity": intensity,
-        "max_concurrency": max_concurrency,
-        "strict_file_lock": strict_file_lock,
-    }
-
-
-def validate_swarm_config(raw: Any, strict: bool = True) -> dict[str, Any]:
-    """Validate swarm config strictly (raise TurnoutError) or normalize gracefully."""
-    if not strict:
-        return normalize_swarm_config(raw)
-    if not isinstance(raw, dict):
-        raise TurnoutError("INVALID_ARGUMENT", "swarm 必须为对象。")
-    result = normalize_swarm_config(None)
-    if "intensity" in raw:
-        intensity = raw["intensity"]
-        if not isinstance(intensity, str) or intensity not in VALID_SWARM_INTENSITIES:
-            raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm intensity：{intensity!r}")
-        result["intensity"] = intensity
-    if "max_concurrency" in raw:
-        max_concurrency = raw["max_concurrency"]
-        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int):
-            raise TurnoutError("INVALID_ARGUMENT", "swarm.max_concurrency 必须为整数。")
-        if not (SWARM_MAX_CONCURRENCY_MIN <= max_concurrency <= SWARM_MAX_CONCURRENCY_MAX):
-            raise TurnoutError(
-                "INVALID_ARGUMENT",
-                f"swarm.max_concurrency 必须为 {SWARM_MAX_CONCURRENCY_MIN}..{SWARM_MAX_CONCURRENCY_MAX}。",
-            )
-        result["max_concurrency"] = max_concurrency
-    if "strict_file_lock" in raw:
-        strict_file_lock = raw["strict_file_lock"]
-        if not isinstance(strict_file_lock, bool):
-            raise TurnoutError("INVALID_ARGUMENT", "swarm.strict_file_lock 必须为布尔值。")
-        result["strict_file_lock"] = strict_file_lock
-    return result
-
-
 def _resolve_priority(raw_priority: Any, backends: dict[str, Any]) -> list[str]:
     """Resolve backend priority: keep explicit user lists, else derive dynamically."""
     if isinstance(raw_priority, (list, tuple)):
@@ -411,18 +339,57 @@ def validate_limits_consistency(limits: Any) -> list[str]:
     return []
 
 
-def get_backend_warm_session_ttl_min(cfg: dict[str, Any], backend_name: str | None) -> int:
-    """Return the configured warm-session TTL (minutes) for a backend, with safe fallback."""
-    backends = cfg.get("backends") if isinstance(cfg, dict) else None
-    if not isinstance(backends, dict):
-        return DEFAULT_WARM_SESSION_TTL_MIN
-    bcfg = backends.get(backend_name or "")
-    if not isinstance(bcfg, dict):
-        return DEFAULT_WARM_SESSION_TTL_MIN
-    ttl = bcfg.get("warm_session_ttl_min")
-    if isinstance(ttl, bool) or not isinstance(ttl, int) or not (MIN_WARM_SESSION_TTL_MIN <= ttl <= MAX_WARM_SESSION_TTL_MIN):
-        return DEFAULT_WARM_SESSION_TTL_MIN
-    return ttl
+def _resolve_apply_policy(raw: dict[str, Any]) -> str:
+    """Resolve apply_policy, migrating legacy values and acceptance_policy hints."""
+    value = raw.get("apply_policy")
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned:
+            cleaned = LEGACY_APPLY_POLICY_ALIASES.get(cleaned, cleaned)
+            if cleaned in VALID_APPLY_POLICIES:
+                return cleaned
+            return "review"
+    elif value is not None:
+        return "review"
+    legacy_acceptance = raw.get("acceptance_policy")
+    if isinstance(legacy_acceptance, str) and legacy_acceptance.strip() == "fast":
+        return "auto"
+    return DEFAULT_CONFIG["apply_policy"]
+
+
+def _clamp_max_concurrent_jobs(value: int) -> int:
+    return max(MIN_MAX_CONCURRENT_JOBS, min(MAX_MAX_CONCURRENT_JOBS, value))
+
+
+def _resolve_max_concurrent_jobs(raw: dict[str, Any], raw_limits: dict[str, Any]) -> int:
+    """Resolve limits.max_concurrent_jobs, migrating legacy swarm.max_concurrency."""
+    if "max_concurrent_jobs" in raw_limits:
+        value = _coerce_int(raw_limits.get("max_concurrent_jobs"))
+        if value is None:
+            return DEFAULT_MAX_CONCURRENT_JOBS
+        return _clamp_max_concurrent_jobs(value)
+    legacy_swarm = raw.get("swarm")
+    if isinstance(legacy_swarm, dict):
+        legacy = _coerce_int(legacy_swarm.get("max_concurrency"))
+        if legacy is not None:
+            return _clamp_max_concurrent_jobs(legacy)
+    return DEFAULT_MAX_CONCURRENT_JOBS
+
+
+def _strip_obsolete_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of cfg with removed v1 keys stripped for persisted v2 config.json."""
+    cleaned = copy.deepcopy(cfg)
+    for key in OBSOLETE_CONFIG_KEYS:
+        cleaned.pop(key, None)
+    limits = cleaned.get("limits")
+    if isinstance(limits, dict):
+        limits.pop("warm_session_ttl_min", None)
+    backends = cleaned.get("backends")
+    if isinstance(backends, dict):
+        for bcfg in backends.values():
+            if isinstance(bcfg, dict):
+                bcfg.pop("warm_session_ttl_min", None)
+    return cleaned
 
 
 def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Path]:
@@ -445,10 +412,7 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
         backends = {}
     cfg["backends"] = {name: bcfg for name, bcfg in backends.items() if isinstance(bcfg, dict)}
     for bcfg in cfg["backends"].values():
-        ttl = bcfg.get("warm_session_ttl_min")
-        if isinstance(ttl, bool) or not isinstance(ttl, int) or not (MIN_WARM_SESSION_TTL_MIN <= ttl <= MAX_WARM_SESSION_TTL_MIN):
-            ttl = DEFAULT_WARM_SESSION_TTL_MIN
-        bcfg["warm_session_ttl_min"] = ttl
+        bcfg.pop("warm_session_ttl_min", None)
     cfg["priority"] = _resolve_priority(raw.get("priority"), cfg["backends"])
     limits = cfg.get("limits")
     if not isinstance(limits, dict):
@@ -478,6 +442,7 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
     if steps is None or not (0 <= steps <= 500):
         steps = DEFAULT_MAX_STEPS
     limits["max_steps"] = steps
+    limits["max_concurrent_jobs"] = _resolve_max_concurrent_jobs(raw, raw_limits)
     preamble = limits.get("headless_preamble")
     limits["headless_preamble"] = preamble if isinstance(preamble, bool) else DEFAULT_HEADLESS_PREAMBLE
     worktree_base = limits.get("worktree_base")
@@ -485,74 +450,56 @@ def load_config(data_dir: Path | None = None) -> tuple[dict[str, Any], bool, Pat
 
     if cfg.get("dispatch_mode") not in VALID_DISPATCH_MODES:
         cfg["dispatch_mode"] = DEFAULT_CONFIG["dispatch_mode"]
-    if cfg.get("delegation_level") not in VALID_DELEGATION_LEVELS:
-        cfg["delegation_level"] = DEFAULT_CONFIG["delegation_level"]
     if cfg.get("view_mode") not in VALID_VIEW_MODES:
         cfg["view_mode"] = DEFAULT_CONFIG["view_mode"]
-    if cfg.get("apply_policy") not in VALID_APPLY_POLICIES:
-        cfg["apply_policy"] = DEFAULT_CONFIG["apply_policy"]
-    if cfg.get("acceptance_policy") not in VALID_ACCEPTANCE_POLICIES:
-        cfg["acceptance_policy"] = DEFAULT_ACCEPTANCE_POLICY
-    cfg["swarm"] = normalize_swarm_config(raw.get("swarm"))
-    return cfg, True, path
+    cfg["apply_policy"] = _resolve_apply_policy(raw)
+    return _strip_obsolete_config(cfg), True, path
 
 
 def save_config(cfg: dict[str, Any], data_dir: Path | None = None) -> Path:
     path = config_path(data_dir)
-    atomic_write_json(path, cfg)
+    atomic_write_json(path, _strip_obsolete_config(cfg))
     return path
 
 
 def set_modes(
     dispatch_mode: str | None = None,
     view_mode: str | None = None,
-    delegation_level: str | None = None,
     apply_policy: str | None = None,
+    default_backend: str | None = None,
     data_dir: Path | None = None,
-    swarm_intensity: str | None = None,
-    acceptance_policy: str | None = None,
 ) -> dict[str, Any]:
     ddir = data_dir or get_data_dir()
     with require_file_lock(ddir / "locks" / "config.lock", timeout_sec=10.0, resource_label="config.json"):
         cfg, _, path = load_config(ddir)
         if dispatch_mode is not None:
-            if dispatch_mode not in VALID_DISPATCH_MODES:
+            if not isinstance(dispatch_mode, str) or dispatch_mode not in VALID_DISPATCH_MODES:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 dispatch_mode：{dispatch_mode}")
             cfg["dispatch_mode"] = dispatch_mode
         if view_mode is not None:
-            if view_mode not in VALID_VIEW_MODES:
+            if not isinstance(view_mode, str) or view_mode not in VALID_VIEW_MODES:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 view_mode：{view_mode}")
             cfg["view_mode"] = view_mode
-        if delegation_level is not None:
-            if delegation_level not in VALID_DELEGATION_LEVELS:
-                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 delegation_level：{delegation_level}")
-            cfg["delegation_level"] = delegation_level
         if apply_policy is not None:
-            if apply_policy not in VALID_APPLY_POLICIES:
+            normalized = apply_policy.strip() if isinstance(apply_policy, str) else apply_policy
+            if isinstance(normalized, str):
+                normalized = LEGACY_APPLY_POLICY_ALIASES.get(normalized, normalized)
+            if normalized not in VALID_APPLY_POLICIES:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 apply_policy：{apply_policy}")
-            cfg["apply_policy"] = apply_policy
-        if swarm_intensity is not None:
-            if not isinstance(swarm_intensity, str) or swarm_intensity not in VALID_SWARM_INTENSITIES:
-                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm_intensity：{swarm_intensity}")
-            cur_swarm = normalize_swarm_config(cfg.get("swarm"))
-            cur_swarm["intensity"] = swarm_intensity
-            if swarm_intensity != "off":
-                cur_swarm["max_concurrency"] = SWARM_INTENSITY_DEFAULTS[swarm_intensity]
-            cfg["swarm"] = cur_swarm
-        if acceptance_policy is not None:
-            if not isinstance(acceptance_policy, str) or acceptance_policy not in VALID_ACCEPTANCE_POLICIES:
-                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 acceptance_policy：{acceptance_policy}")
-            cfg["acceptance_policy"] = acceptance_policy
+            cfg["apply_policy"] = normalized
+        if default_backend is not None:
+            val = str(default_backend).strip()
+            backends = cfg.get("backends") if isinstance(cfg.get("backends"), dict) else {}
+            if val != "auto" and val not in backends:
+                raise TurnoutError("INVALID_ARGUMENT", f"未知默认后端：{val}")
+            cfg["default_backend"] = val
         save_config(cfg, ddir)
         return {
             "dispatch_mode": cfg["dispatch_mode"],
-            "delegation_level": cfg["delegation_level"],
             "view_mode": cfg["view_mode"],
             "apply_policy": cfg.get("apply_policy", "review"),
-            "acceptance_policy": cfg.get("acceptance_policy", DEFAULT_ACCEPTANCE_POLICY),
-            "swarm": cfg["swarm"],
+            "default_backend": cfg.get("default_backend", "auto"),
             "config_path": str(path),
-            "rules_sync": "skipped_pending_poc",
         }
 
 
@@ -634,8 +581,6 @@ def save_backend_settings(
     data_dir: Path | None = None,
     default_model: str | None = None,
     limits: dict[str, Any] | None = None,
-    swarm: dict[str, Any] | None = None,
-    warm_session_ttl_min: int | None = None,
 ) -> dict[str, Any]:
     """Update non-secret backend settings in config.json under the config lock."""
     ddir = data_dir or get_data_dir()
@@ -651,8 +596,6 @@ def save_backend_settings(
             data_dir=ddir,
             default_model=default_model,
             limits=limits,
-            swarm=swarm,
-            warm_session_ttl_min=warm_session_ttl_min,
         )
 
 
@@ -667,8 +610,6 @@ def _save_backend_settings_locked(
     data_dir: Path | None = None,
     default_model: str | None = None,
     limits: dict[str, Any] | None = None,
-    swarm: dict[str, Any] | None = None,
-    warm_session_ttl_min: int | None = None,
 ) -> dict[str, Any]:
     cfg, _, path = load_config(data_dir)
     backends = cfg.setdefault("backends", {})
@@ -708,7 +649,14 @@ def _save_backend_settings_locked(
     if limits is not None:
         if not isinstance(limits, dict):
             raise TurnoutError("INVALID_ARGUMENT", "limits 必须为对象。")
-        allowed = {"idle_timeout_sec", "default_timeout_sec", "max_steps", "headless_preamble", "worktree_base"}
+        allowed = {
+            "idle_timeout_sec",
+            "default_timeout_sec",
+            "max_steps",
+            "max_concurrent_jobs",
+            "headless_preamble",
+            "worktree_base",
+        }
         for key in limits:
             if key not in allowed:
                 raise TurnoutError("INVALID_ARGUMENT", f"不支持的 limits 项：{key}")
@@ -737,6 +685,16 @@ def _save_backend_settings_locked(
             if not (0 <= val <= 500):
                 raise TurnoutError("INVALID_ARGUMENT", "max_steps 必须为 0..500。")
             cur_limits["max_steps"] = val
+        if "max_concurrent_jobs" in limits:
+            val = limits["max_concurrent_jobs"]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TurnoutError("INVALID_ARGUMENT", "max_concurrent_jobs 必须为整数。")
+            if not (MIN_MAX_CONCURRENT_JOBS <= val <= MAX_MAX_CONCURRENT_JOBS):
+                raise TurnoutError(
+                    "INVALID_ARGUMENT",
+                    f"max_concurrent_jobs 必须为 {MIN_MAX_CONCURRENT_JOBS}..{MAX_MAX_CONCURRENT_JOBS}。",
+                )
+            cur_limits["max_concurrent_jobs"] = val
         if "headless_preamble" in limits:
             val = limits["headless_preamble"]
             if not isinstance(val, bool):
@@ -751,25 +709,6 @@ def _save_backend_settings_locked(
         if consistency_warnings:
             raise TurnoutError("CONFIG_INVALID", consistency_warnings[0])
 
-    if swarm is not None:
-        if not isinstance(swarm, dict):
-            raise TurnoutError("INVALID_ARGUMENT", "swarm 必须为对象。")
-        allowed_swarm = {"intensity", "max_concurrency", "strict_file_lock"}
-        for key in swarm:
-            if key not in allowed_swarm:
-                raise TurnoutError("INVALID_ARGUMENT", f"不支持的 swarm 项：{key}")
-        cur_swarm = normalize_swarm_config(cfg.get("swarm"))
-        previous_intensity = cur_swarm["intensity"]
-        merged_swarm = {**cur_swarm, **swarm}
-        cfg["swarm"] = validate_swarm_config(merged_swarm, strict=True)
-        if (
-            "intensity" in swarm
-            and cfg["swarm"]["intensity"] != previous_intensity
-            and cfg["swarm"]["intensity"] != "off"
-            and "max_concurrency" not in swarm
-        ):
-            cfg["swarm"]["max_concurrency"] = SWARM_INTENSITY_DEFAULTS[cfg["swarm"]["intensity"]]
-
     if backend is not None:
         bcfg = backends.get(backend)
         if not isinstance(bcfg, dict):
@@ -783,17 +722,6 @@ def _save_backend_settings_locked(
             models["cheap"] = str(cheap_model).strip()
         if strong_model is not None:
             models["strong"] = str(strong_model).strip()
-        if warm_session_ttl_min is not None:
-            if (
-                isinstance(warm_session_ttl_min, bool)
-                or not isinstance(warm_session_ttl_min, int)
-                or not (MIN_WARM_SESSION_TTL_MIN <= warm_session_ttl_min <= MAX_WARM_SESSION_TTL_MIN)
-            ):
-                raise TurnoutError(
-                    "INVALID_ARGUMENT",
-                    f"warm_session_ttl_min must be an integer between {MIN_WARM_SESSION_TTL_MIN} and {MAX_WARM_SESSION_TTL_MIN}",
-                )
-            bcfg["warm_session_ttl_min"] = int(warm_session_ttl_min)
         if mode_options:
             from server.adapters import get_allowed_mode_options
 
@@ -813,10 +741,12 @@ def _save_backend_settings_locked(
             "idle_timeout_sec": int(cfg.get("limits", {}).get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
             "default_timeout_sec": int(cfg.get("limits", {}).get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
             "max_steps": int(cfg.get("limits", {}).get("max_steps", DEFAULT_MAX_STEPS)),
+            "max_concurrent_jobs": int(
+                cfg.get("limits", {}).get("max_concurrent_jobs", DEFAULT_MAX_CONCURRENT_JOBS)
+            ),
             "headless_preamble": bool(cfg.get("limits", {}).get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE)),
             "worktree_base": str(cfg.get("limits", {}).get("worktree_base", DEFAULT_WORKTREE_BASE)),
         },
-        "swarm": cfg["swarm"],
         "backends": probe_backends(cfg, data_dir=data_dir),
         "secrets": secret_status(data_dir=data_dir),
         "secret_slots": list_secret_slots(data_dir=data_dir),
@@ -915,7 +845,6 @@ def probe_backends(cfg: dict[str, Any], data_dir: Path | None = None) -> list[di
                 },
                 "default_model": str(bcfg.get("default_model") or models.get("cheap") or models.get("strong") or "").strip(),
                 "mode_options": {k: bcfg[k] for k in option_keys if k in bcfg},
-                "warm_session_ttl_min": get_backend_warm_session_ttl_min(cfg, name),
                 "env_present": env_present,
                 "reason": reason,
             }
@@ -974,8 +903,21 @@ def build_child_env(
             continue
         if k in os.environ:
             env[k] = os.environ[k]
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     env[RECURSION_DEPTH_ENV] = str(get_recursion_depth() + 1)
     return env
+
+
+def hidden_window_creationflags(extra: int = 0) -> int:
+    """Return Windows CREATE_NO_WINDOW combined with optional flags (0 on POSIX).
+
+    Note: Do not combine CREATE_NO_WINDOW with DETACHED_PROCESS (mutually exclusive on Win32).
+    """
+    if os.name != "nt":
+        return 0
+    import subprocess
+
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) | int(extra)
 
 
 def _normalize_env_passthrough(raw: Any) -> list[str]:
@@ -995,26 +937,17 @@ def list_summary(data_dir: Path | None = None) -> dict[str, Any]:
         setup_hint = f"尚未初始化配置文件，请参考 config.example.json 创建 {path}"
     elif not any_ready:
         setup_hint = "当前没有已启用且可用的后端；请编辑 config.json 或运行 turnoutctl doctor 检查。"
-    level = cfg.get("delegation_level", "balanced")
     lim = cfg.get("limits") or {}
-    policy = (
-        MANUAL_DISPATCH_POLICY
-        if cfg["dispatch_mode"] == "manual"
-        else DELEGATION_LEVEL_POLICIES.get(level, DELEGATION_LEVEL_POLICIES["balanced"])
-    )
     return {
         "dispatch_mode": cfg["dispatch_mode"],
-        "delegation_level": level,
-        "delegation_policy": policy,
         "view_mode": cfg["view_mode"],
         "apply_policy": cfg.get("apply_policy", "review"),
-        "acceptance_policy": cfg.get("acceptance_policy", DEFAULT_ACCEPTANCE_POLICY),
         "routing": normalize_routing(cfg.get("routing")),
-        "swarm": normalize_swarm_config(cfg.get("swarm")),
         "limits": {
             "idle_timeout_sec": int(lim.get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
             "default_timeout_sec": int(lim.get("default_timeout_sec", DEFAULT_HARD_TIMEOUT_SEC)),
             "max_steps": int(lim.get("max_steps", DEFAULT_MAX_STEPS)),
+            "max_concurrent_jobs": int(lim.get("max_concurrent_jobs", DEFAULT_MAX_CONCURRENT_JOBS)),
             "headless_preamble": bool(lim.get("headless_preamble", DEFAULT_HEADLESS_PREAMBLE)),
             "worktree_base": str(lim.get("worktree_base", DEFAULT_WORKTREE_BASE)),
         },
