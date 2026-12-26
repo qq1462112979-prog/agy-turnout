@@ -8,20 +8,17 @@ import {
   formatDiffStatCompact,
   formatDuration,
   formatElapsed,
-  formatErrorBadge,
   formatFullTimestamp,
   formatShortId,
   formatTimestamp,
   formatTokens,
   formatTps,
-  getAcceptanceBadgeClass,
-  getJobVerifyBadges,
   getJobCacheHitRate,
   getJobCacheReadTokens,
   getJobNonCacheTokens,
-  getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
+  resolveJobStatusDisplay,
 } from '../utils/format';
 
 export interface InlineJobCardProps {
@@ -128,7 +125,7 @@ export function InlineJobCard({
     );
   }
 
-  const meta = getStatusMeta(job.status);
+  const statusDisplay = resolveJobStatusDisplay(job);
   const isActiveRun = job.status === 'running';
   const showStop = job.status === 'running' && Boolean(onStop);
   const showApply = canApplyJob(job) && Boolean(onApply);
@@ -140,16 +137,10 @@ export function InlineJobCard({
   const hasFooterActions = showStop || showApply || showUndo || showDiscard || showForceRecover;
   const changedCount = job.changed_files?.length ?? 0;
   const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
-  const riskBadges = getJobVerifyBadges(job);
   const ts = job.finished_at ?? job.created_at;
   const tsShort = formatTimestamp(ts);
   const tsFull = formatFullTimestamp(ts);
   const headline = (job.prompt_preview || job.prompt || '').replace(/\s+/g, ' ').trim();
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
-  const errorBadgeClass =
-    job.status === 'timed_out' || job.timeout_reason
-      ? 'bg-status-warning/10 text-status-warning'
-      : 'bg-status-danger/10 text-status-danger';
   const outputTps = job.usage?.output_tps;
   const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
 
@@ -163,29 +154,21 @@ export function InlineJobCard({
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span
-              className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
-                isActiveRun ? 'animate-pulse' : ''
-              }`}
-              aria-hidden="true"
-            />
-            <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
-              {meta.label}
+              className="inline-flex items-center gap-1.5 shrink-0"
+              title={statusDisplay.title}
+            >
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${statusDisplay.dotClass} ${
+                  isActiveRun ? 'animate-pulse' : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span
+                className={`shrink-0 text-xs font-medium whitespace-nowrap ${statusDisplay.textClass}`}
+              >
+                {statusDisplay.label}
+              </span>
             </span>
-            {errorBadge ? (
-              <span
-                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
-              >
-                {errorBadge}
-              </span>
-            ) : null}
-            {riskBadges.map((badge) => (
-              <span
-                key={badge.key}
-                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
-              >
-                {badge.label}
-              </span>
-            ))}
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>

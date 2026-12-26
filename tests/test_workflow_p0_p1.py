@@ -456,6 +456,61 @@ class TestP0VerifyAutoFix(unittest.TestCase):
             finally:
                 _cleanup_worktrees(repo, data, wt_path)
 
+    def test_case_d_verify_command_error_skips_auto_fix_and_exposes_field(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            repo, data = self._setup_repo(tmp)
+            calls: list[dict] = []
+
+            def build_side_effect(*args, **kwargs):
+                calls.append(dict(kwargs))
+                script = (
+                    "from pathlib import Path\n"
+                    "Path('hello.txt').write_bytes(b'ok\\n')\n"
+                    "print('done')\n"
+                )
+                return _fake_plan(script)
+
+            wt_path: Path | None = None
+            try:
+                with _recursion_depth_unset():
+                    with mock.patch(
+                        "server.jobs.build_command", side_effect=build_side_effect
+                    ):
+                        with mock.patch(
+                            "server.jobs.select_backend",
+                            return_value=("dsh", {"env_passthrough": []}),
+                        ):
+                            with mock.patch(
+                                "server.jobs.parse_ndjson_summary",
+                                side_effect=lambda *a, **k: self._parsed(),
+                            ):
+                                with mock.patch(
+                                    "server.jobs.schedule_background_cleanup",
+                                    return_value=False,
+                                ):
+                                    res = jobs.start_job(
+                                        str(repo),
+                                        "edit hello",
+                                        mode="rw",
+                                        use_worktree=True,
+                                        files=["hello.txt"],
+                                        verify="__turnout_no_such_verify_cmd_xyz__",
+                                        wait_sec=15,
+                                        data_dir=data,
+                                    )
+                if res.get("worktree_path"):
+                    wt_path = Path(str(res["worktree_path"]))
+                self.assertEqual(res["status"], "completed", res.get("error"))
+                self.assertFalse(res.get("auto_applied"))
+                self.assertEqual(len(calls), 1)
+                auto_fix = res.get("verify_auto_fix")
+                self.assertIsInstance(auto_fix, dict)
+                self.assertFalse(auto_fix.get("attempted"))
+                self.assertEqual(auto_fix.get("skipped_reason"), "verify_command_error")
+                self.assertIn("跳过自动修复", str(res.get("warning") or ""))
+            finally:
+                _cleanup_worktrees(repo, data, wt_path)
+
 
 class TestP1RwFileOverlapPrecheck(unittest.TestCase):
     def _save_active_job(self, data: Path, repo: Path) -> None:

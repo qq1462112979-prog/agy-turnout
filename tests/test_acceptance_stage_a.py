@@ -304,6 +304,159 @@ class TestAcceptancePrimitives(unittest.TestCase):
             self.assertTrue(res["timed_out"], res)
             self.assertLess(res["duration_ms"], 8000, res)
 
+    def test_windows_verify_shell_routing_matrix(self) -> None:
+        from server.acceptance import _build_verify_argv
+
+        ps_cases = [
+            "py -m unittest tests/a.py -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; py -m pyrefly check",
+            "cd frontend; npm run typecheck; npm run build",
+            "Push-Location frontend; npm test; Pop-Location",
+            "$env:NODE_ENV='test'; npm test",
+            "pytest -q;if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+        ]
+        for cmd in ps_cases:
+            argv = _build_verify_argv(cmd, is_windows=True)
+            self.assertEqual(argv[0], "powershell.exe", cmd)
+            self.assertEqual(argv[-2:], ["-Command", cmd], cmd)
+
+        cmd_cases = [
+            "python -m unittest -q && python -m mypy server",
+            'python -c "import sys; print(1)"',
+            "python -c 'import os; print(2)'",
+            "set PYTHONPATH=src;lib && pytest -q",
+            "cd frontend && npm run typecheck && npm run build",
+        ]
+        for cmd in cmd_cases:
+            argv = _build_verify_argv(cmd, is_windows=True)
+            self.assertEqual(argv, ["cmd.exe", "/d", "/s", "/c", cmd], cmd)
+
+        self.assertEqual(
+            _build_verify_argv(ps_cases[0], is_windows=False),
+            ["/bin/sh", "-c", ps_cases[0]],
+        )
+
+    def test_is_verify_command_error_deterministic(self) -> None:
+        from server.acceptance import is_verify_command_error
+
+        self.assertFalse(
+            is_verify_command_error(
+                {"passed": True, "timed_out": False, "exit_code": 0, "output": ""}
+            )
+        )
+        self.assertFalse(
+            is_verify_command_error(
+                {"passed": False, "timed_out": True, "exit_code": None, "output": ""}
+            )
+        )
+        self.assertFalse(
+            is_verify_command_error(
+                {
+                    "passed": False,
+                    "timed_out": False,
+                    "exit_code": 1,
+                    "output": "AssertionError: expected 1 == 2",
+                },
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            is_verify_command_error(
+                {"passed": False, "timed_out": False, "exit_code": None, "output": "OSError"},
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            is_verify_command_error(
+                {"passed": False, "timed_out": False, "exit_code": 9009, "output": ""},
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            is_verify_command_error(
+                {"passed": False, "timed_out": False, "exit_code": 127, "output": ""},
+                is_windows=False,
+            )
+        )
+        self.assertTrue(
+            is_verify_command_error(
+                {
+                    "passed": False,
+                    "timed_out": False,
+                    "exit_code": 1,
+                    "output": "FullyQualifiedErrorId : CommandNotFoundException",
+                },
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            is_verify_command_error(
+                {
+                    "passed": False,
+                    "timed_out": False,
+                    "exit_code": 1,
+                    "output": "CategoryInfo : ParserError: (:) []",
+                },
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            is_verify_command_error(
+                {
+                    "passed": False,
+                    "timed_out": False,
+                    "exit_code": 1,
+                    "output": "'foo' 不是内部或外部命令，也不是可运行的程序",
+                },
+                is_windows=True,
+            )
+        )
+
+    def test_decode_verify_output_utf8_and_fallback(self) -> None:
+        from server.acceptance import _decode_verify_output
+
+        self.assertEqual(_decode_verify_output("中文utf8\n".encode("utf-8")), "中文utf8\n")
+        mixed = "第一行UTF8\n".encode("utf-8") + "第二行GBK\n".encode("gbk")
+        with mock.patch("server.acceptance._console_fallback_encoding", return_value="cp936"):
+            decoded = _decode_verify_output(mixed)
+        self.assertIn("第一行UTF8", decoded)
+        self.assertIn("第二行GBK", decoded)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell routing test")
+    def test_windows_powershell_verify_cases_a_and_b_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "frontend"
+            sub.mkdir()
+            (sub / "ok.py").write_text("print('frontend_ok')\n", encoding="utf-8")
+            py_exe = f'& "{sys.executable}"' if " " in sys.executable else sys.executable
+
+            # Case A pass: chained with PowerShell $LASTEXITCODE guard
+            cmd_a_pass = (
+                f"{py_exe} -c \"import sys; sys.exit(0)\"; "
+                "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "
+                f"{py_exe} -c \"print('step2_ok')\""
+            )
+            res_a_pass = run_verify_command(root, cmd_a_pass, timeout_sec=30)
+            self.assertTrue(res_a_pass["passed"], res_a_pass)
+            self.assertIn("step2_ok", res_a_pass["output"])
+
+            # Case A fail-fast: step 1 exits 2 and short-circuits step 2
+            cmd_a_fail = (
+                f"{py_exe} -c \"import sys; sys.exit(2)\"; "
+                "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "
+                f"{py_exe} -c \"print('should_not_run')\""
+            )
+            res_a_fail = run_verify_command(root, cmd_a_fail, timeout_sec=30)
+            self.assertFalse(res_a_fail["passed"], res_a_fail)
+            self.assertEqual(res_a_fail["exit_code"], 2, res_a_fail)
+            self.assertNotIn("should_not_run", res_a_fail["output"])
+
+            # Case B: cd persists across semicolon-separated statements in PowerShell
+            cmd_b = f"cd frontend; {py_exe} ok.py"
+            res_b = run_verify_command(root, cmd_b, timeout_sec=30)
+            self.assertTrue(res_b["passed"], res_b)
+            self.assertIn("frontend_ok", res_b["output"])
+
 
 class TestReviewModeArguments(unittest.TestCase):
     def test_start_job_review_with_rw_rejected(self) -> None:

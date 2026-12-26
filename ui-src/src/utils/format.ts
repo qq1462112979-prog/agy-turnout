@@ -151,6 +151,239 @@ export function getJobVerifyBadges(
   return badges;
 }
 
+export interface JobStatusDisplay extends StatusMeta {
+  title?: string;
+}
+
+export interface ResolveStatusOptions {
+  stalled?: boolean;
+  isActionable?: boolean;
+}
+
+type JobStatusDisplayInput = Pick<JobRecord, 'status'> &
+  Partial<
+    Pick<
+      JobRecord,
+      | 'verify_result'
+      | 'out_of_scope_files'
+      | 'error'
+      | 'timeout_reason'
+      | 'can_apply'
+      | 'mode'
+      | 'has_recoverable_changes'
+      | 'changed_files'
+      | 'change_fingerprint'
+    >
+  >;
+
+const KNOWN_ERROR_CODE_RE = /^[A-Z0-9_]+$/;
+
+function getReadableErrorLabel(
+  error?: TurnoutErrorPayload | null,
+  timeoutReason?: string | null,
+): string | null {
+  const mapped = formatErrorBadge(error, timeoutReason);
+  if (!mapped || KNOWN_ERROR_CODE_RE.test(mapped)) return null;
+  return mapped;
+}
+
+function getVerifyFailureDetail(verifyResult?: VerifyResult | null): string | null {
+  if (!verifyResult || verifyResult.passed) return null;
+  const reason = verifyResult.timed_out
+    ? '验证命令超时'
+    : `验证命令未通过（exit=${verifyResult.exit_code ?? 'n/a'}）`;
+  return verifyResult.command ? `${reason}：${verifyResult.command}` : reason;
+}
+
+function joinTitles(parts: Array<string | null | undefined>, dedupe = false): string | undefined {
+  const filtered = parts.filter((part): part is string => Boolean(part));
+  const joined = dedupe ? Array.from(new Set(filtered)) : filtered;
+  return joined.length > 0 ? joined.join(' · ') : undefined;
+}
+
+export function resolveJobStatusDisplay(
+  job: JobStatusDisplayInput,
+  options?: ResolveStatusOptions,
+): JobStatusDisplay {
+  const status = job.status;
+
+  // Rule 1: Terminal archived/cancelled states suppress stale verify/out-of-scope badges.
+  if (status === 'reverted' || status === 'stopped' || status === 'discarded') {
+    return {
+      ...STATUS_META[status],
+      title: job.error?.message || undefined,
+    };
+  }
+
+  // Rule 2: running (optionally stalled).
+  if (status === 'running') {
+    if (options?.stalled) {
+      return {
+        label: '运行中 · 静默',
+        dotClass: 'bg-status-warning',
+        textClass: 'text-status-warning',
+        title: '任务长时间无新输出，可能正在深度思考或处于静默状态',
+      };
+    }
+    return { ...STATUS_META.running };
+  }
+
+  const verifyResult = job.verify_result ?? null;
+  const verifyFailed = Boolean(verifyResult && !verifyResult.passed);
+  const outOfScopeFiles = job.out_of_scope_files ?? [];
+  const hasOutOfScope = outOfScopeFiles.length > 0;
+  const verifyDetail = getVerifyFailureDetail(verifyResult);
+  const outOfScopeDetail = hasOutOfScope
+    ? `越界文件：${outOfScopeFiles.join('、')}`
+    : null;
+  const detailParts = [verifyDetail, outOfScopeDetail].filter(
+    (part): part is string => Boolean(part),
+  );
+  const readableErrorLabel = getReadableErrorLabel(job.error, job.timeout_reason);
+
+  // Rule 3: applied.
+  if (status === 'applied') {
+    if (verifyFailed) {
+      return {
+        label: verifyResult?.timed_out ? '已应用 · 验证超时' : '已应用 · 未过验',
+        dotClass: 'bg-status-warning',
+        textClass: 'text-status-warning',
+        title: joinTitles(detailParts),
+      };
+    }
+    if (hasOutOfScope) {
+      return {
+        label: '已应用 · 越界',
+        dotClass: 'bg-status-warning',
+        textClass: 'text-status-warning',
+        title: joinTitles(detailParts),
+      };
+    }
+    return {
+      label: '已应用',
+      dotClass: 'bg-status-success',
+      textClass: 'text-status-success',
+      title: verifyResult?.passed
+        ? verifyResult.command
+          ? `验证通过：${verifyResult.command}`
+          : '验证通过'
+        : undefined,
+    };
+  }
+
+  // Rule 4: completed.
+  if (status === 'completed') {
+    if (verifyFailed) {
+      if (verifyResult?.timed_out) {
+        return {
+          label: '验证超时',
+          dotClass: 'bg-status-warning',
+          textClass: 'text-status-warning',
+          title: joinTitles(detailParts),
+        };
+      }
+      return {
+        label: '验证未过',
+        dotClass: 'bg-status-danger',
+        textClass: 'text-status-danger',
+        title: joinTitles(detailParts),
+      };
+    }
+    if (hasOutOfScope) {
+      return {
+        label: '越界待审',
+        dotClass: 'bg-status-warning',
+        textClass: 'text-status-warning',
+        title: joinTitles(detailParts),
+      };
+    }
+    if (readableErrorLabel) {
+      const warning = Boolean(job.timeout_reason);
+      return {
+        label: readableErrorLabel,
+        dotClass: warning ? 'bg-status-warning' : 'bg-status-danger',
+        textClass: warning ? 'text-status-warning' : 'text-status-danger',
+        title: job.error?.message || undefined,
+      };
+    }
+    const isActionable = options?.isActionable ?? canApplyJob(job as JobRecord);
+    if (isActionable) {
+      return {
+        label: '待应用',
+        dotClass: 'bg-status-info',
+        textClass: 'text-status-info',
+        title: verifyResult?.passed
+          ? verifyResult.command
+            ? `等待合入工作区 · 验证通过：${verifyResult.command}`
+            : '等待合入工作区 · 验证通过'
+          : '等待合入工作区',
+      };
+    }
+    return {
+      label: '已完成',
+      dotClass: 'bg-status-success',
+      textClass: 'text-status-success',
+      title: verifyResult?.passed
+        ? verifyResult.command
+          ? `验证通过：${verifyResult.command}`
+          : '验证通过'
+        : undefined,
+    };
+  }
+
+  // Rule 5: timed_out.
+  if (status === 'timed_out') {
+    return {
+      label: readableErrorLabel || '已超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: joinTitles([job.error?.message, verifyDetail]),
+    };
+  }
+
+  // Rule 6: failed.
+  if (status === 'failed') {
+    if (readableErrorLabel) {
+      return {
+        label: readableErrorLabel,
+        dotClass: 'bg-status-danger',
+        textClass: 'text-status-danger',
+        title: joinTitles([job.error?.message, verifyDetail, outOfScopeDetail], true),
+      };
+    }
+    const failedTitle = joinTitles(
+      [job.error?.code, job.error?.message, verifyDetail, outOfScopeDetail],
+      true,
+    );
+    if (verifyFailed) {
+      const timedOut = Boolean(verifyResult?.timed_out);
+      return {
+        label: timedOut ? '验证超时' : '验证未过',
+        dotClass: timedOut ? 'bg-status-warning' : 'bg-status-danger',
+        textClass: timedOut ? 'text-status-warning' : 'text-status-danger',
+        title: failedTitle,
+      };
+    }
+    if (hasOutOfScope) {
+      return {
+        label: '越界拦截',
+        dotClass: 'bg-status-danger',
+        textClass: 'text-status-danger',
+        title: failedTitle,
+      };
+    }
+    return {
+      label: '失败',
+      dotClass: 'bg-status-danger',
+      textClass: 'text-status-danger',
+      title: failedTitle,
+    };
+  }
+
+  // Rule 7: fallback for unknown status.
+  return { ...getStatusMeta(status) };
+}
+
 export function formatDiffStatCompact(fp?: ChangeFingerprint | null): string {
   if (!fp || fp.files_changed <= 0) return '';
   return `+${fp.total_added}/-${fp.total_deleted} · ${fp.files_changed}文件`;

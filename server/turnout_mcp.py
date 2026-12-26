@@ -191,7 +191,7 @@ TOOLS: list[dict[str, Any]] = [
                 "task_type": {"type": "string", "enum": ["edit", "explore", "review", "test"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "context": {"type": "string"},
-                "verify": {"type": "string"},
+                "verify": {"type": "string", "description": "Shell cmd (Win: cmd && or PS)"},
             },
             "required": ["cwd", "prompt"],
             "additionalProperties": False,

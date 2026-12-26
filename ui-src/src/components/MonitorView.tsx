@@ -13,18 +13,15 @@ import {
   formatDiffStatCompact,
   formatDuration,
   formatElapsed,
-  formatErrorBadge,
   formatShortId,
   formatTokens,
   formatTps,
-  getAcceptanceBadgeClass,
   getJobCacheHitRate,
   getJobCacheReadTokens,
   getJobNonCacheTokens,
-  getJobVerifyBadges,
-  getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
+  resolveJobStatusDisplay,
 } from '../utils/format';
 
 const STALL_THRESHOLD_MS = 45_000;
@@ -168,14 +165,6 @@ function useJobStallMap(
 
     return stalled;
   }, [jobs, logsByJob, nowMs]);
-}
-
-function formatStallDuration(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  if (totalSec < 60) return `${totalSec}s`;
-  const minutes = Math.floor(totalSec / 60);
-  const seconds = totalSec % 60;
-  return `${minutes}m${seconds < 10 ? '0' : ''}${seconds}s`;
 }
 
 type MonitorButtonVariant = 'primary' | 'tonal' | 'ghost';
@@ -396,15 +385,14 @@ function MonitorActiveRow({
   onSelect: (jobId: string) => void;
   handlers: MonitorActionHandlers;
 }) {
-  const meta = getStatusMeta(job.status);
   const active = isActiveJob(job);
   const stalled =
     job.status === 'running' && stalledMs !== undefined && stalledMs >= STALL_THRESHOLD_MS;
+  const statusDisplay = resolveJobStatusDisplay(job, { stalled });
   const headline = laneHeadline(job);
   const metrics = jobLaneMetrics(job);
   const busy = busyJobId === job.job_id;
   const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
-  const riskBadges = getJobVerifyBadges(job);
 
   return (
     <div
@@ -425,13 +413,20 @@ function MonitorActiveRow({
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
           <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              stalled ? 'bg-status-warning' : meta.dotClass
-            } ${active ? 'animate-pulse' : ''}`}
-            aria-hidden="true"
-          />
-          <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
-            {meta.label}
+            className="inline-flex items-center gap-1.5 shrink-0"
+            title={statusDisplay.title}
+          >
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${statusDisplay.dotClass} ${
+                active ? 'animate-pulse' : ''
+              }`}
+              aria-hidden="true"
+            />
+            <span
+              className={`shrink-0 text-xs font-medium whitespace-nowrap ${statusDisplay.textClass}`}
+            >
+              {statusDisplay.label}
+            </span>
           </span>
           {job.task_type ? (
             <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-muted whitespace-nowrap">
@@ -441,15 +436,6 @@ function MonitorActiveRow({
           <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
             {job.backend}
           </span>
-          {riskBadges.map((badge) => (
-            <span
-              key={badge.key}
-              title={badge.title}
-              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
-            >
-              {badge.label}
-            </span>
-          ))}
           {diffStat ? (
             <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-secondary optical-tabular whitespace-nowrap">
               {diffStat}
@@ -467,14 +453,6 @@ function MonitorActiveRow({
           {active && typeof job.steps_count === 'number' && job.steps_count > 0 ? (
             <span className="shrink-0 optical-tabular text-[10px] text-ink-subtle whitespace-nowrap">
               第 {job.steps_count} 步
-            </span>
-          ) : null}
-          {stalled && stalledMs !== undefined ? (
-            <span
-              className="shrink-0 optical-tabular text-[10px] font-medium text-status-warning whitespace-nowrap"
-              title="超过 45 秒无新步骤或输出推进，建议查看执行过程或考虑停止"
-            >
-              静默 {formatStallDuration(stalledMs)}
             </span>
           ) : null}
           {isSelected ? (
@@ -520,17 +498,11 @@ function MonitorHistoryRow({
   onSelect: (jobId: string) => void;
   handlers: MonitorActionHandlers;
 }) {
-  const meta = getStatusMeta(job.status);
-  const errorBadge = formatErrorBadge(job.error, job.timeout_reason);
-  const errorBadgeClass =
-    job.status === 'timed_out' || job.timeout_reason
-      ? 'bg-status-warning/10 text-status-warning'
-      : 'bg-status-danger/10 text-status-danger';
+  const statusDisplay = resolveJobStatusDisplay(job, { isActionable });
   const headline = laneHeadline(job);
   const metrics = jobLaneMetrics(job);
   const busy = busyJobId === job.job_id;
   const diffStat = job.change_fingerprint ? formatDiffStatCompact(job.change_fingerprint) : '';
-  const riskBadges = getJobVerifyBadges(job);
 
   return (
     <div
@@ -551,33 +523,19 @@ function MonitorHistoryRow({
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
           <span
-            className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
-            aria-hidden="true"
-          />
-          <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
-            {meta.label}
+            className="inline-flex items-center gap-1.5 shrink-0"
+            title={statusDisplay.title}
+          >
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${statusDisplay.dotClass}`}
+              aria-hidden="true"
+            />
+            <span
+              className={`shrink-0 text-xs font-medium whitespace-nowrap ${statusDisplay.textClass}`}
+            >
+              {statusDisplay.label}
+            </span>
           </span>
-          {isActionable ? (
-            <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-muted whitespace-nowrap">
-              待处理
-            </span>
-          ) : null}
-          {errorBadge ? (
-            <span
-              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
-            >
-              {errorBadge}
-            </span>
-          ) : null}
-          {riskBadges.map((badge) => (
-            <span
-              key={badge.key}
-              title={badge.title}
-              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
-            >
-              {badge.label}
-            </span>
-          ))}
           {job.task_type ? (
             <span className="shrink-0 rounded-full bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-muted whitespace-nowrap">
               {job.task_type}

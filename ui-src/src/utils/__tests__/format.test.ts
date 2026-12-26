@@ -16,6 +16,7 @@ import {
   isPartialSalvageJob,
   isReapplyJob,
   formatDiffStatCompact,
+  resolveJobStatusDisplay,
 } from '../format';
 
 function makeJob(overrides: Partial<JobRecord> = {}): JobRecord {
@@ -404,5 +405,398 @@ describe('formatDiffStatCompact', () => {
         files: [],
       }),
     ).toBe('+10/-3 · 2文件');
+  });
+});
+
+describe('resolveJobStatusDisplay', () => {
+  const failedVerify = {
+    command: 'npm test',
+    exit_code: 1,
+    passed: false,
+    output: '',
+  };
+  const timedOutVerify = {
+    command: 'npm test',
+    exit_code: 1,
+    passed: false,
+    output: '',
+    timed_out: true,
+  };
+  const passedVerify = {
+    command: 'npm test',
+    exit_code: 0,
+    passed: true,
+    output: '',
+  };
+
+  it('suppresses stale verify/out-of-scope badges for archived/cancelled terminal states', () => {
+    for (const status of ['reverted', 'stopped', 'discarded'] as const) {
+      const display = resolveJobStatusDisplay(
+        makeJob({
+          status,
+          verify_result: failedVerify,
+          out_of_scope_files: ['a.ts'],
+          error: { code: 'X', message: 'detail msg' },
+        }),
+      );
+      expect(display.label).toBe(getStatusMeta(status).label);
+      expect(display.dotClass).toBe(getStatusMeta(status).dotClass);
+      expect(display.textClass).toBe(getStatusMeta(status).textClass);
+      expect(display.title).toBe('detail msg');
+    }
+    expect(resolveJobStatusDisplay(makeJob({ status: 'reverted' })).title).toBeUndefined();
+  });
+
+  it('resolves running with and without stalled flag', () => {
+    expect(resolveJobStatusDisplay(makeJob({ status: 'running' }))).toEqual({
+      ...getStatusMeta('running'),
+      title: undefined,
+    });
+    expect(resolveJobStatusDisplay(makeJob({ status: 'running' }), { stalled: true })).toEqual({
+      label: '运行中 · 静默',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '任务长时间无新输出，可能正在深度思考或处于静默状态',
+    });
+  });
+
+  it('resolves applied with silent success, verify failure, timeout, and out-of-scope', () => {
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({ status: 'applied', verify_result: passedVerify }),
+      ),
+    ).toEqual({
+      label: '已应用',
+      dotClass: 'bg-status-success',
+      textClass: 'text-status-success',
+      title: '验证通过：npm test',
+    });
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'applied',
+          verify_result: { ...passedVerify, command: '' },
+        }),
+      ).title,
+    ).toBe('验证通过');
+    expect(resolveJobStatusDisplay(makeJob({ status: 'applied' })).title).toBeUndefined();
+
+    const verifyFailedDisplay = resolveJobStatusDisplay(
+      makeJob({
+        status: 'applied',
+        verify_result: failedVerify,
+        out_of_scope_files: ['x.ts', 'y.ts'],
+      }),
+    );
+    expect(verifyFailedDisplay).toEqual({
+      label: '已应用 · 未过验',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '验证命令未通过（exit=1）：npm test · 越界文件：x.ts、y.ts',
+    });
+
+    expect(
+      resolveJobStatusDisplay(makeJob({ status: 'applied', verify_result: timedOutVerify })),
+    ).toEqual({
+      label: '已应用 · 验证超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '验证命令超时：npm test',
+    });
+
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({ status: 'applied', out_of_scope_files: ['a.ts', 'b.ts'] }),
+      ),
+    ).toEqual({
+      label: '已应用 · 越界',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '越界文件：a.ts、b.ts',
+    });
+  });
+
+  it('resolves completed verify failure, timeout, out-of-scope, error, pending-apply, and done', () => {
+    expect(
+      resolveJobStatusDisplay(makeJob({ status: 'completed', verify_result: failedVerify })),
+    ).toEqual({
+      label: '验证未过',
+      dotClass: 'bg-status-danger',
+      textClass: 'text-status-danger',
+      title: '验证命令未通过（exit=1）：npm test',
+    });
+
+    expect(
+      resolveJobStatusDisplay(makeJob({ status: 'completed', verify_result: timedOutVerify })),
+    ).toEqual({
+      label: '验证超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '验证命令超时：npm test',
+    });
+
+    expect(
+      resolveJobStatusDisplay(makeJob({ status: 'completed', out_of_scope_files: ['a.ts'] })),
+    ).toEqual({
+      label: '越界待审',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '越界文件：a.ts',
+    });
+
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          error: { code: 'ORPHANED_JOB', message: '失联了' },
+        }),
+      ),
+    ).toEqual({
+      label: '连接失联',
+      dotClass: 'bg-status-danger',
+      textClass: 'text-status-danger',
+      title: '失联了',
+    });
+
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          timeout_reason: 'idle',
+          error: { code: 'TIMEOUT', message: '多轮无输出' },
+        }),
+      ),
+    ).toEqual({
+      label: '静默超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '多轮无输出',
+    });
+
+    // Unknown raw error code is not promoted to label; falls through to actionable detection.
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          error: { code: 'SOME_NEW_CODE', message: 'raw message' },
+        }),
+      ),
+    ).toEqual({
+      label: '已完成',
+      dotClass: 'bg-status-success',
+      textClass: 'text-status-success',
+      title: undefined,
+    });
+
+    // Actionable via inferred canApplyJob.
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          worktree_path: '.wt',
+          changed_files: ['a.ts'],
+        }),
+      ),
+    ).toEqual({
+      label: '待应用',
+      dotClass: 'bg-status-info',
+      textClass: 'text-status-info',
+      title: '等待合入工作区',
+    });
+
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          worktree_path: '.wt',
+          changed_files: ['a.ts'],
+          verify_result: passedVerify,
+        }),
+      ).title,
+    ).toBe('等待合入工作区 · 验证通过：npm test');
+
+    // Explicit isActionable=false suppresses pending-apply.
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          worktree_path: '.wt',
+          changed_files: ['a.ts'],
+        }),
+        { isActionable: false },
+      ),
+    ).toEqual({
+      label: '已完成',
+      dotClass: 'bg-status-success',
+      textClass: 'text-status-success',
+      title: undefined,
+    });
+
+    // Read-only job is not actionable.
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          mode: 'ro',
+          worktree_path: '.wt',
+          changed_files: ['a.ts'],
+        }),
+      ).label,
+    ).toBe('已完成');
+
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'completed',
+          worktree_path: '.wt',
+          changed_files: ['a.ts'],
+          verify_result: { ...passedVerify, command: '' },
+        }),
+        { isActionable: false },
+      ).title,
+    ).toBe('验证通过');
+  });
+
+  it('resolves timed_out labels and tooltip details', () => {
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'timed_out',
+          error: { code: 'TIMEOUT', message: '超时消息' },
+          verify_result: failedVerify,
+        }),
+      ),
+    ).toEqual({
+      label: '执行超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '超时消息 · 验证命令未通过（exit=1）：npm test',
+    });
+
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'timed_out',
+          timeout_reason: 'max_steps',
+          error: { code: 'TIMEOUT', message: '步数触顶消息' },
+        }),
+      ),
+    ).toEqual({
+      label: '步数触顶',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: '步数触顶消息',
+    });
+
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'timed_out',
+          error: { code: 'UNMAPPED_CODE', message: 'unknown code' },
+        }),
+      ),
+    ).toEqual({
+      label: '已超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: 'unknown code',
+    });
+
+    expect(resolveJobStatusDisplay(makeJob({ status: 'timed_out' }))).toEqual({
+      label: '已超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: undefined,
+    });
+  });
+
+  it('resolves failed with mapped errors, verify failure, out-of-scope, and plain failure', () => {
+    const mappedCases: Array<[string, string]> = [
+      ['ORPHANED_JOB', '连接失联'],
+      ['OUT_OF_SCOPE_EDIT', '越界拦截'],
+      ['APPLY_CONFLICT', '合入冲突'],
+      ['SUBAGENT_LIMIT_REACHED', '额度受限'],
+      ['RECURSION_LIMIT', '递归拦截'],
+      ['ADAPTER_ERROR', '适配器异常'],
+    ];
+    for (const [code, label] of mappedCases) {
+      expect(
+        resolveJobStatusDisplay(
+          makeJob({
+            status: 'failed',
+            error: { code, message: `${label}消息` },
+            out_of_scope_files: ['a.ts'],
+          }),
+        ),
+      ).toEqual({
+        label,
+        dotClass: 'bg-status-danger',
+        textClass: 'text-status-danger',
+        title: `${label}消息 · 越界文件：a.ts`,
+      });
+    }
+
+    // Unknown code + verify failure includes raw code in tooltip.
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'failed',
+          error: { code: 'MY_UNMAPPED_ERR', message: 'boom' },
+          verify_result: failedVerify,
+          out_of_scope_files: ['a.ts'],
+        }),
+      ),
+    ).toEqual({
+      label: '验证未过',
+      dotClass: 'bg-status-danger',
+      textClass: 'text-status-danger',
+      title:
+        'MY_UNMAPPED_ERR · boom · 验证命令未通过（exit=1）：npm test · 越界文件：a.ts',
+    });
+
+    // Unknown code + verify timeout uses warning tone.
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'failed',
+          error: { code: 'MY_UNMAPPED_ERR', message: 'boom' },
+          verify_result: timedOutVerify,
+        }),
+      ),
+    ).toEqual({
+      label: '验证超时',
+      dotClass: 'bg-status-warning',
+      textClass: 'text-status-warning',
+      title: 'MY_UNMAPPED_ERR · boom · 验证命令超时：npm test',
+    });
+
+    // Unknown code + out-of-scope only.
+    expect(
+      resolveJobStatusDisplay(
+        makeJob({
+          status: 'failed',
+          error: { code: 'MY_UNMAPPED_ERR', message: 'boom' },
+          out_of_scope_files: ['z.ts'],
+        }),
+      ),
+    ).toEqual({
+      label: '越界拦截',
+      dotClass: 'bg-status-danger',
+      textClass: 'text-status-danger',
+      title: 'MY_UNMAPPED_ERR · boom · 越界文件：z.ts',
+    });
+
+    // Plain failure with no details.
+    expect(resolveJobStatusDisplay(makeJob({ status: 'failed' }))).toEqual({
+      label: '失败',
+      dotClass: 'bg-status-danger',
+      textClass: 'text-status-danger',
+      title: undefined,
+    });
+  });
+
+  it('falls back for unknown status', () => {
+    const job = makeJob({ status: 'weird_state' as JobRecord['status'] });
+    expect(resolveJobStatusDisplay(job)).toEqual(getStatusMeta('weird_state'));
   });
 });

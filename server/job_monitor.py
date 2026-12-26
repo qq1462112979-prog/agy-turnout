@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from server.acceptance import run_verify_command
+from server.acceptance import is_verify_command_error, run_verify_command
 from server.adapters import StreamSignal, get_adapter
 from server.backend_health import (
     detect_auth_error,
@@ -831,7 +831,16 @@ def _start_monitor_thread(
                     if verify_cmd:
                         verify_res = _run_verify_checked("正在运行 verify 独立验证…")
                         current["verify_result"] = verify_res
-                        if (
+                        if is_verify_command_error(verify_res):
+                            current["verify_auto_fix"] = {
+                                "attempted": False,
+                                "initial_exit_code": verify_res.get("exit_code"),
+                                "exit_code": None,
+                                "timed_out": False,
+                                "recovered": False,
+                                "skipped_reason": "verify_command_error",
+                            }
+                        elif (
                             MAX_VERIFY_AUTO_FIX > 0
                             and not verify_res.get("passed")
                             and not verify_res.get("timed_out")
@@ -939,12 +948,21 @@ def _start_monitor_thread(
                                 fail_detail = "timeout（超时）"
                             else:
                                 fail_detail = f"exit_code={verify_res.get('exit_code')}"
-                            auto_fix_note = (
-                                "（已尝试 1 次同 Worktree 自动修复仍未通过）"
+                            auto_fix_dict = (
+                                current.get("verify_auto_fix")
                                 if isinstance(current.get("verify_auto_fix"), dict)
-                                and current["verify_auto_fix"].get("attempted")
-                                else ""
+                                else None
                             )
+                            if auto_fix_dict and auto_fix_dict.get("attempted"):
+                                auto_fix_note = "（已尝试 1 次同 Worktree 自动修复仍未通过）"
+                            elif (
+                                auto_fix_dict
+                                and auto_fix_dict.get("skipped_reason")
+                                == "verify_command_error"
+                            ):
+                                auto_fix_note = "（疑似验证命令本身错误，已跳过自动修复）"
+                            else:
+                                auto_fix_note = ""
                             verify_warn = (
                                 f"独立验证命令（verify）未通过（{fail_detail}：{verify_cmd}）{auto_fix_note}，"
                                 "已跳过自动合入并保留 Worktree。"

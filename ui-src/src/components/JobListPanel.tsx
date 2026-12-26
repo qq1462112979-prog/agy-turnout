@@ -10,17 +10,14 @@ import {
   formatDiffStatCompact,
   formatDuration,
   formatElapsed,
-  formatErrorBadge,
   formatFullTimestamp,
   formatShortId,
   formatTimestamp,
   formatTps,
-  getAcceptanceBadgeClass,
   getJobCacheHitRate,
-  getJobVerifyBadges,
-  getStatusMeta,
   isPartialSalvageJob,
   isReapplyJob,
+  resolveJobStatusDisplay,
 } from '../utils/format';
 
 export interface JobListPanelProps {
@@ -173,7 +170,6 @@ function AccordionJobCard({
   const diffStat = resolvedJob.change_fingerprint
     ? formatDiffStatCompact(resolvedJob.change_fingerprint)
     : '';
-  const riskBadges = getJobVerifyBadges(resolvedJob);
 
   useEffect(() => {
     setPromptExpanded(false);
@@ -216,16 +212,11 @@ function AccordionJobCard({
     window.setTimeout(() => setPromptCopied(false), 1500);
   };
 
-  const meta = getStatusMeta(job.status);
+  const statusDisplay = resolveJobStatusDisplay(resolvedJob);
   const isActiveRun = job.status === 'running';
   const changedCount = job.changed_files?.length ?? 0;
   const taskType = resolvedJob.task_type || job.task_type;
   const ts = jobTimestamp(job);
-  const errorBadge = formatErrorBadge(resolvedJob.error, resolvedJob.timeout_reason);
-  const errorBadgeClass =
-    job.status === 'timed_out' || job.timeout_reason
-      ? 'bg-status-warning/10 text-status-warning'
-      : 'bg-status-danger/10 text-status-danger';
   const outputTps = job.usage?.output_tps;
   const hasOutputTps = typeof outputTps === 'number' && outputTps > 0;
   const cacheHitRate = getJobCacheHitRate(job);
@@ -332,30 +323,21 @@ function AccordionJobCard({
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span
-              className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
-                isActiveRun ? 'animate-pulse' : ''
-              }`}
-              aria-hidden="true"
-            />
-            <span className={`shrink-0 text-xs font-medium whitespace-nowrap ${meta.textClass}`}>
-              {meta.label}
+              className="inline-flex items-center gap-1.5 shrink-0"
+              title={statusDisplay.title}
+            >
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${statusDisplay.dotClass} ${
+                  isActiveRun ? 'animate-pulse' : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span
+                className={`shrink-0 text-xs font-medium whitespace-nowrap ${statusDisplay.textClass}`}
+              >
+                {statusDisplay.label}
+              </span>
             </span>
-            {errorBadge ? (
-              <span
-                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${errorBadgeClass}`}
-              >
-                {errorBadge}
-              </span>
-            ) : null}
-            {riskBadges.map((badge) => (
-              <span
-                key={badge.key}
-                title={badge.title}
-                className={`shrink-0 rounded-opt-sm px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${getAcceptanceBadgeClass(badge.tone)}`}
-              >
-                {badge.label}
-              </span>
-            ))}
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>

@@ -20,6 +20,7 @@ import {
   getVerifyResultBadge,
   isPartialSalvageJob,
   isReapplyJob,
+  resolveJobStatusDisplay,
 } from '../utils/format';
 
 export type ViewerTab = 'summary' | 'verify' | 'logs' | 'diff';
@@ -629,7 +630,7 @@ export function LogDiffViewer({
       ? parsedDiff.totalDeleted
       : (job.change_fingerprint?.total_deleted ?? 0);
   const usage = job.usage;
-  const meta = getStatusMeta(job.status);
+  const statusDisplay = resolveJobStatusDisplay(job);
   const showStop = job.status === 'running' && Boolean(onStop);
   const showApply = canApplyJob(job) && Boolean(onApply);
   const showForceRecover = !showApply && Boolean(job.has_recoverable_changes) && Boolean(onApply);
@@ -743,12 +744,21 @@ export function LogDiffViewer({
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3 pb-1">
           <div className="flex items-center gap-2 min-w-0">
             <span
-              className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass} ${
-                job.status === 'running' ? 'animate-pulse' : ''
-              }`}
-              aria-hidden="true"
-            />
-            <span className={`text-xs font-medium whitespace-nowrap ${meta.textClass}`}>{meta.label}</span>
+              className="inline-flex items-center gap-1.5 shrink-0"
+              title={statusDisplay.title}
+            >
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${statusDisplay.dotClass} ${
+                  job.status === 'running' ? 'animate-pulse' : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span
+                className={`text-xs font-medium whitespace-nowrap ${statusDisplay.textClass}`}
+              >
+                {statusDisplay.label}
+              </span>
+            </span>
             <span className="rounded-opt-sm bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-secondary whitespace-nowrap">
               {job.backend}
             </span>

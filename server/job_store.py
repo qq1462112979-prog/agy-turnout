@@ -947,6 +947,8 @@ def _format_job_result(
         result["out_of_scope_override"] = True
     if job.get("verify_result") is not None:
         result["verify_result"] = job.get("verify_result")
+    if isinstance(job.get("verify_auto_fix"), dict):
+        result["verify_auto_fix"] = job.get("verify_auto_fix")
     if include_details:
         result["prompt"] = str(job.get("prompt") or "")
         result["assembled_prompt"] = str(job.get("assembled_prompt") or "")

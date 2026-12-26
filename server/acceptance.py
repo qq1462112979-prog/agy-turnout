@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import locale
 import os
 import posixpath
 import re
@@ -13,6 +14,19 @@ from typing import Any
 MAX_VERIFY_OUTPUT_CHARS = 4000
 _LINE_RANGE_RE = re.compile(r":\d+(?:-\d+)?$")
 _WIN_ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
+_PS_TOKEN_RE = re.compile(
+    r"(?:\$LASTEXITCODE\b|\$\?(?!\w)|\$env:|\$ErrorActionPreference\b"
+    r"|;\s*(?:if|foreach|for|while|try)\s*\("
+    r"|\b(?:Push-Location|Pop-Location|Set-Location|Test-Path"
+    r"|Get-ChildItem|Select-String|Where-Object|ForEach-Object)\b)",
+    re.IGNORECASE,
+)
+_CMD_NOT_FOUND_MARKERS = (
+    "is not recognized as an internal or external command",
+    "不是内部或外部命令",
+    "CommandNotFoundException",
+    "ParserError:",
+)
 
 
 def _path_key(path: str) -> str:
@@ -145,11 +159,46 @@ def check_out_of_scope(
     return sorted(out_of_scope)
 
 
+def _console_fallback_encoding() -> str:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None:
+                cp = int(windll.kernel32.GetOEMCP())
+                if cp > 0:
+                    return f"cp{cp}"
+        except Exception:
+            pass
+        return "mbcs"
+    return locale.getpreferredencoding(False) or "utf-8"
+
+
+def _decode_verify_output(raw: bytes) -> str:
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    fallback = _console_fallback_encoding()
+    if fallback.lower().replace("_", "-") == "utf-8":
+        fallback = "latin-1"
+    lines: list[str] = []
+    for chunk in raw.splitlines(keepends=True):
+        try:
+            lines.append(chunk.decode("utf-8"))
+        except UnicodeDecodeError:
+            lines.append(chunk.decode(fallback, errors="replace"))
+    return "".join(lines)
+
+
 def _as_text(value: Any) -> str:
     if value is None:
         return ""
     if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
+        return _decode_verify_output(value)
     return str(value)
 
 
@@ -157,6 +206,87 @@ def _truncate_tail(text: str, max_chars: int = MAX_VERIFY_OUTPUT_CHARS) -> str:
     if len(text) <= max_chars:
         return text
     return text[-max_chars:]
+
+
+def _has_unquoted_statement_semicolon(command: str) -> bool:
+    """Return True if an unquoted ';' separates statements (followed by whitespace + command)."""
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            if ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == ";":
+            j = i + 1
+            if j < n and command[j].isspace():
+                while j < n and command[j].isspace():
+                    j += 1
+                if j < n:
+                    return True
+        i += 1
+    return False
+
+
+def _needs_windows_powershell(command: str) -> bool:
+    """Detect PowerShell-only syntax so Windows verify routes to powershell.exe instead of cmd.exe."""
+    if not command:
+        return False
+    if _PS_TOKEN_RE.search(command):
+        return True
+    return _has_unquoted_statement_semicolon(command)
+
+
+def _build_verify_argv(command: str, *, is_windows: bool | None = None) -> list[str]:
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if win:
+        if _needs_windows_powershell(command):
+            return [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                command,
+            ]
+        return ["cmd.exe", "/d", "/s", "/c", command]
+    return ["/bin/sh", "-c", command]
+
+
+def is_verify_command_error(
+    verify_result: dict[str, Any] | None,
+    *,
+    is_windows: bool | None = None,
+) -> bool:
+    """Return True when verify failed due to shell/command invocation error rather than code failure."""
+    if not isinstance(verify_result, dict):
+        return False
+    if verify_result.get("passed") or verify_result.get("timed_out"):
+        return False
+    exit_code = verify_result.get("exit_code")
+    if exit_code is None:
+        return True
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if win:
+        if exit_code == 9009:
+            return True
+    else:
+        if exit_code in (126, 127):
+            return True
+    output = str(verify_result.get("output") or "")
+    return any(marker in output for marker in _CMD_NOT_FOUND_MARKERS)
 
 
 def run_verify_command(worktree_dir: Path, command: str, timeout_sec: int = 180) -> dict[str, Any]:
@@ -172,10 +302,7 @@ def run_verify_command(worktree_dir: Path, command: str, timeout_sec: int = 180)
             "duration_ms": 0,
         }
 
-    if os.name == "nt":
-        argv = ["cmd.exe", "/d", "/s", "/c", command]
-    else:
-        argv = ["/bin/sh", "-c", command]
+    argv = _build_verify_argv(command)
 
     try:
         timeout = float(timeout_sec)
@@ -187,7 +314,7 @@ def run_verify_command(worktree_dir: Path, command: str, timeout_sec: int = 180)
     output = ""
     exit_code: int | None = None
     timed_out = False
-    proc: subprocess.Popen[str] | None = None
+    proc: subprocess.Popen[bytes] | None = None
     try:
         env = dict(os.environ)
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -206,9 +333,6 @@ def run_verify_command(worktree_dir: Path, command: str, timeout_sec: int = 180)
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             start_new_session=(os.name != "nt"),
             creationflags=creationflags,
         )
