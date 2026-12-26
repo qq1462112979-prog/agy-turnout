@@ -1,6 +1,6 @@
 # agy-turnout 产品需求文档（PRD）
 
-> **状态**：v1.6.0 v2 Orchestrator-Worker 精简基线（双后端端到端验证通过；核心闭环、隔离 Worktree 与 `node_modules` 零拷贝链接、原子快照、可执行 `verify` 验证循环、二态 `apply_policy`、`limits.max_concurrent_jobs` 并发守卫、`files` 白名单、纯 `diff_stat` 变更指纹、MCP 磁盘过期进程提醒、`PYTHONDONTWRITEBYTECODE=1` 防 `.pyc` 污染、跨宿主 `turnoutctl run` 与本地 Web 桥接均已落地；ADR-16 已移除 4 档 `delegation_level` 与原生工具门禁、`acceptance_policy` 启发式风险评分、`criteria`/`target_job_id`/`[SELF_*]`/`acceptance_report`/`impact_map`/静态体检、Swarm 并行编排与 `session_id="auto"` 暖会话启发式匹配）。
+> **状态**：v2.0.0 Orchestrator-Worker 精简与核心业务硬化基线（双后端端到端验证通过；核心闭环、隔离 Worktree 与 `node_modules` 零拷贝链接、原子快照与 `applied` Diff 缓存、可执行 `verify` 单次自愈循环、并行 `rw` 文件冲突预检、后端健康冷却路由、二态 `apply_policy`、`limits.max_concurrent_jobs` 并发守卫、`files` 白名单、纯 `diff_stat` 变更指纹、MCP 磁盘过期进程提醒、`PYTHONDONTWRITEBYTECODE=1` 防 `.pyc` 污染、跨宿主 `turnoutctl run` 与本地 Web 桥接均已落地；ADR-16 已移除 4 档 `delegation_level` 与原生工具门禁、`acceptance_policy` 启发式风险评分、`criteria`/`target_job_id`/`[SELF_*]`/`acceptance_report`/`impact_map`/静态体检、Swarm 并行编排与 `session_id="auto"` 暖会话启发式匹配）。
 > **目标平台**：Google Antigravity（Desktop App 与 CLI，插件规范 v1，兼容 MCP Apps / SEP-1865）
 > **运行环境**：Python 3.10+ 标准库（运行时零第三方依赖）
 > **首期聚焦后端**：`opencode`（OpenCode Go 模型通道）与 `dsh`（DeepSeek Harness）
@@ -97,16 +97,16 @@
 ## 4. 非功能需求（NFR）与验收标准
 
 ### 4.1 关键指标
-- **前置 Token 预算**：目标每轮固定注入 <= 600 tokens（待实际工具 Schema 定稿后按真实 tokenizer / 字节估算复核，避免虚标）。App 专属工具与 UI HTML 对主控前置消耗必须为 0。
+- **前置 Token 预算**：严格控制 Skill frontmatter（`<= 55` tokens）与 3 个 LLM 可见工具序列化 Schema（`<= 430` tokens，合计 `<= 485` tokens）；`rules/AGENTS.md` 保持简洁清晰但不设死板 120-token 上限，确保能稳定表达 Turnout 优先委派策略。App 专属工具与 UI HTML 对主控前置消耗必须为 0。
 - **控制动作消耗**：查看日志、停止、Diff、合入、撤回、丢弃、模式切换的主控模型 Token 消耗为 0。
-- **依赖与体积**：运行时零第三方 Python/Node 依赖，用户端零构建步骤；单文件离线面板 `ui/panel.html` 目标 `< 1.2 MiB`（实测约 1000.6 KB，其中 React 19 + `@modelcontextprotocol/ext-apps`/Zod 约 768 KB、Geist 双字体 Latin 子集 68.4 KB、CSS 67 KB，远低于宿主 10 MiB 上限，兼顾零外链离线渲染）。
+- **依赖与体积**：运行时零第三方 Python/Node 依赖，用户端零构建步骤；单文件离线面板 `ui/panel.html` 目标 `< 1.2 MiB`（实测约 **578.0 KB**，以自研零依赖 SEP-1865 `postMessage` 桥接 `ui-src/src/mcpBridge.ts` 替代 `@modelcontextprotocol/ext-apps` / Zod v4，含 React 19、Tailwind CSS 与 Geist 双字体 Latin 子集，远低于宿主 10 MiB 上限，兼顾零外链离线渲染）。
 - **响应延迟**：MCP `initialize` <= 250 ms；本地控制动作端到端 <= 1 s（视文件规模而定）。
 - **安全与隔离**：禁止密钥落盘/回显、命令注入与路径穿越；`apply`/`undo` 必须检测与人工改动的冲突；大文件/二进制快照须设保护阈值（细则见 `docs/API_SPEC.md`）。
 - **平台兼容**：优先保障 Windows 原生环境（注意 `python` 命令名、CRLF 行尾与进程树回收），兼顾 macOS/Linux/WSL。
 
 ### 4.2 验收标准（AC）
 - [ ] **纯净安装**：无 `config.json`、无外部 CLI 登录态时通过 `agy plugin validate --strict` 与 `agy plugin install`，零报错启用（注：本机无 `agy` CLI，已通过结构化 manifest 断言与 Desktop 真实目录拷贝实测加载）。
-- [x] **前置预算达标**：LLM 可见工具严格为 3 个，按实际序列化 Schema 核算 `auto`/`manual` 前置 Token 预算（`test_token_budget.py` 实测 < 600 tokens）。
+- [x] **前置预算达标**：LLM 可见工具严格为 3 个，`test_token_budget.py` 实测 Skill frontmatter `<= 55` tokens、MCP 工具 Schema `<= 430` tokens（合计 `<= 485` tokens）。
 - [x] **零 Token 控制验证**：不调用任何大模型，通过 `turnoutctl`（及 MCP App 面板调用 `turnout_ui_*`）跑通 `watch` -> `diff` -> `apply` -> `undo` -> `discard`、模型/密钥配置与模式切换全流程。
 - [x] **快照撤回完整性**：`created`/`modified`/`deleted` 混合变更在 `undo` 后字节级完全一致（原始字节 SHA-256 相等），无关脏文件不受影响；合入后人工改动同一文件时默认拒绝覆盖并列出冲突（`test_snapshot.py` 通过）。
 - [x] **只读与隔离**：`mode="ro"` 不传写授权标志（同时在文档中明确外部 CLI 沙箱能力边界）；`mode="rw"` + `use_worktree=true` 合入前主工作区干净。
@@ -176,7 +176,7 @@ agy-turnout/
 | **ADR-06** | 运行期配置与数据外置于 `${PLUGIN_DATA}` | 已采纳 | 升级不覆盖用户配置与快照，`mcp_config.json` 不设必填 `variables`。 |
 | **ADR-07** | `cwd` 作为 `turnout_run` 必填参数传入 | 已采纳 | 规避 `${workspaceFolder}` 缺失风险。 |
 | **ADR-08** | v1.0 后端范围收窄至 `opencode`（OpenCode Go）与 `dsh` | 已采纳 | 避免初期做 5 个半成品适配器；先跑通双后端闭环再扩展。 |
-| **ADR-09** | `ui/panel.html` 采用开发期预打包 `@modelcontextprotocol/ext-apps` + Optical Lens SSOT 模板 | 已采纳 | `ui-src/` 开发期用 React 19 + Tailwind v4 + `vite-plugin-singlefile` 编译为离线单文件 `ui/panel.html`，用户端仍保持零构建零运行时依赖。 |
+| **ADR-09** | `ui/panel.html` 采用自研零依赖 SEP-1865 桥接 `mcpBridge.ts` + Optical Lens SSOT 模板 | 已采纳（P2 升级） | `ui-src/` 开发期用 React 19 + Tailwind v4 + `vite-plugin-singlefile` 编译为离线单文件 `ui/panel.html`（~578 KB，已移除 `@modelcontextprotocol/ext-apps` / Zod），用户端保持零构建零运行时依赖。 |
 | **ADR-10** | `_meta.ui.resourceUri` 声明在工具定义级并启用 `aux_pane` 侧边栏入口 | 已验证 | 实测 Antigravity Desktop 通过 `com.google.antigravity/ui.entrypoints`（`aux_pane` + `hideFloatingComposer: true`）稳定加载面板。 |
 | **ADR-11** | “禁止忙轮询”后的异步任务完成推进机制 | 已升级（v1.4） | 并行派发 `turnout_run(..., wait_sec=0)` 后调用 `run_command` 跑零开销批量等待 `turnoutctl await --active [--conv <id>] --brief` 或 `turnoutctl await <ids> --brief`（`WaitMsBeforeAsync=500`）由宿主后台任务自动唤醒主控，零轮询且零额外 LLM Token；单任务也支持 `wait_sec` 上限 300s 及批量 `turnout_status(job_ids, wait_sec)`。 |
 | **ADR-12** | 子代理产出审查：确定性白名单 + 可执行验证循环 | 已收敛（v2 见 ADR-16） | **核心原则**：不信任模型口头自述，以确定性原语在服务端收口；同时坦诚隐含意图与主观体验仍由人签收。**v2 保留**：`files` 合入前白名单（统一 `server/acceptance.py` `normalize_file_allowlist` / `check_out_of_scope`，越界跳过自动合入并支持 `--force` 留痕）、纯 `diff_stat` 低 Token 变更指纹、`verify` 命令由 Worker 自验并由服务端在 Worktree 内独立复跑（`run_verify_command` → `verify_result`，失败仅跳过自动合入）、`ro` 写泄漏告警。**v2 已彻底移除**：`criteria`/`target_job_id`/`[SELF_*]`、静态语法体检、`build_impact_map`、`acceptance_report` 解析、`LARGE_DELETION`/`TESTS_MODIFIED` 与 `acceptance_policy`/`evaluate_acceptance_risk`/`ACCEPTANCE_REVIEW_REQUIRED` 启发式分级。 |

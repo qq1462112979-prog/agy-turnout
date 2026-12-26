@@ -1,4 +1,4 @@
-# agy-turnout 实时业务逻辑与工作流架构（v2 Orchestrator-Worker / v1.6）
+# agy-turnout 实时业务逻辑与工作流架构（v2.0 Orchestrator-Worker）
 
 > **定位**：本文档是 `agy-turnout` 当前线上运行（live）核心业务逻辑的维护视图，严格对照代码实测整理，包含可直读的 Mermaid 流程图、决策真值表与代码锚点。
 > **维护原则**：当任务分发门禁、看门狗策略、Worktree/验证循环或验收合入链路发生调整时，须同步更新本文档对应章节与第 5 节代码锚点。接口字段与错误码明细仍以 [API_SPEC.md](API_SPEC.md) 为准。
@@ -199,7 +199,7 @@ flowchart TD
 | `check_out_of_scope(changed_files, allowlist, repo_root=None)` | 统一服务于监控收尾与 `apply_job` 手动合入：返回未被精确路径或目录前缀（含/不含尾部 `/`）覆盖的排序越界文件；空清单或 `.` 返回 `[]`，非空但全非法清单 fail-closed 判全越界 |
 | `run_verify_command(worktree_dir, command, timeout_sec=180)` | 确定性执行验证命令：Windows 经 `cmd.exe /d /s /c`、POSIX 经 `/bin/sh -c`，固定 `shell=False`、`stdin=DEVNULL`、`PYTHONDONTWRITEBYTECODE=1`，超时调用 `terminate_process_tree` 清理整棵子进程树防 Windows 管道挂死；监控线程在 `verify` 运行期间每 15s 刷新 `last_activity_at` 心跳防 120s 孤儿误判；返回 `{command, exit_code, passed, output, timed_out, duration_ms}`，`output` 仅保留尾部 `MAX_VERIFY_OUTPUT_CHARS=4000` 字符；空命令返回 `passed=false` + `"empty verify command"` |
 
-- **Worker 自验 + 服务端独立复验**：Worker Prompt 在 `rw` 且提供 `verify` 时要求「完成前必须在 Worktree 内运行验证命令并修复至通过」；任务完成后服务端在 Worktree 内独立重跑 `verify` 并持久化 `verify_result`，不信任模型口头自述。
+- **Worker 自验 + 服务端独立复验 + 同 Worktree 单次自愈**：Worker Prompt 在 `rw` 且提供 `verify` 时要求「完成前必须在 Worktree 内运行验证命令并修复至通过」；任务完成后服务端在 Worktree 内独立重跑 `verify` 并持久化 `verify_result`。若首次 `verify` 失败且**未超时、未越界、未移交且持有有效 `session_id`**，监控线程自动在**同一 Worktree 内复用该 `session_id`** 限时执行**最多 1 次（`MAX_VERIFY_AUTO_FIX=1`）**自愈修复（喂回失败命令、退出码与尾部 1500 字错误摘要），修复退出 0 且未越界后自动复跑 `verify` 并记录 `verify_auto_fix`（`attempted`/`initial_exit_code`/`exit_code`/`timed_out`/`recovered`），无缝汇入后续 `apply_policy` 收口；若仍失败则不再循环。
 - **`verify` 失败不锁死人工审阅**：仅跳过 `apply` 自动合入并写 `warning`，任务保持 `completed`、`can_apply=true`；`review` 策略下 `verify` 通过也保持静默（不产生 `warning`/`error_code`）。
 - **`apply_job` 手动合入门禁**：`apply_job(force=False)` 复用统一的 `acceptance.check_out_of_scope`（fail-closed 列取变更；越界抛 `OUT_OF_SCOPE_EDIT`，details 含 `job_id`/`out_of_scope_files`，`force=true` 放行并记 `out_of_scope_override=true`）；`apply_worktree_changes` 的冲突检查仍由快照层兜底（`APPLY_CONFLICT`）。
 - **只读写泄漏加固**：`mode="ro"` 任务启动前记录仓库脏路径集合、`HEAD` OID 与 `git diff` 摘要；完成后比对并追加 `warning`（检测到新未提交改动 / HEAD 变化 / 已跟踪文件 diff 变化），不改变任务状态。
@@ -232,7 +232,8 @@ stateDiagram-v2
 ```
 
 - **快照事务保护（`server/snapshot.py`）**：`apply` 与 `undo` 均在仓库级跨进程锁（`server/file_lock.py`）内执行；所有 SHA-256 严格基于工作区**原始字节**（隐式基底比对在原字节不等时回退 `git hash-object --path` 消除 Windows CRLF 假冲突）；合入中途异常自动按备份回滚，回滚失败抛 `APPLY_ROLLBACK_FAILED` 并保留临时快照目录供人工抢救。
-- **清理保护**：`cleanup_expired` 清理过期日志（仅无 Worktree 关联的终态任务）与过期快照，并清理 24h 过期的孤立 `ro` Worktree（跳过已移交与活跃任务）。
+- **并发冲突预检与健康感知路由**：`start_job` 在检查并发上限同时校验同仓库在途 `rw` 任务的显式 `files` 路径/目录前缀重叠（命中即抛 `FILE_CONFLICT_WITH_ACTIVE_JOB`）；`server/backend_health.py` 将 `rate_limit`（180s）/ `auth_error`（300s）/ 连续 2 次 `adapter_error`（90s）持久化至 `${PLUGIN_DATA}/backend_health.json`，`resolve_route` 自动跳过冷却后端降级，`PreInvocation` 在 `[Turnout State]` 中透出 `degraded=`（按 `(name, reason)` 去重，不随剩余秒数抖动）并将 `ro` 调研量化为「`1-2` 文件主控局部读、`>=3` 文件先派 `turnout_run(mode='ro', task_type='explore')`」。
+- **清理保护与 Diff 侧边缓存**：`apply` 成功时同步将受控 Diff 持久化至 `snapshots/<job_id>/applied_diff.json`（不改动 `manifest.json`）；`cleanup_expired` 清理过期日志（仅无 Worktree 关联的终态任务）、过期快照、24h 过期的孤立 `ro` Worktree，以及**超出 1h 宽限（`APPLIED_WORKTREE_TTL_SEC=3600`）**或快照清单缺失的 `applied` Worktree（保留 `manifest.json` 供 14 天内 `undo`，释放前若缺 `applied_diff.json` 先补缓存，释放后 `diff_job()` 自动从 `applied_diff.json` 读回并标 `from_snapshot_cache=true`），随后 `git worktree prune`；除手动 `turnoutctl cleanup` 与 MCP 启动后台清理外，`apply` 成功后亦通过 30 分钟节流后台线程自动触发清理。
 
 ---
 
@@ -247,7 +248,8 @@ stateDiagram-v2
 | **确定性验收原语** | `server/acceptance.py` | `normalize_file_allowlist`、`check_out_of_scope`、`run_verify_command` | 保持零依赖纯原语；如需新增验证能力优先放适配器或独立命令，不做静态语法扫描与风险评分 |
 | **任务编排门面与启动** | `server/jobs.py` | `start_job`、`_launch_job_process`、`_resolve_session_reuse`、共享运行时状态与全量兼容 re-export | 调整启动编排、并发守卫与会话复用；保持对外与测试 `mock.patch` 兼容门面 |
 | **进程树与存储辅助** | `server/job_process.py`、`server/job_store.py` | `terminate_process_tree`、`_is_pid_alive`、`load_job`/`save_job`、`tail_log_chunk`、`assemble_worker_prompt`、`_format_job_result` | 独立维护 OS 进程句柄/PID 探活与任务持久化/日志解析缓存 |
-| **监控看门狗与生命周期动作** | `server/job_monitor.py`、`server/job_actions.py` | `_start_monitor_thread`、`reattach_live_jobs`、`await_jobs`、`stop_job`/`apply_job`/`undo_job`/`discard_job`/`cleanup_expired` | 调整双时钟看门狗、重启接管、孤儿自愈与手动合入/撤回流程 |
+| **后端健康与熔断冷却** | `server/backend_health.py` | `record_backend_success`、`record_backend_failure`、`get_degraded_backends`、`detect_auth_error` | 调整冷却时长/阈值与健康路由降级策略（持久化 `${PLUGIN_DATA}/backend_health.json`） |
+| **监控看门狗与生命周期动作** | `server/job_monitor.py`、`server/job_actions.py` | `_start_monitor_thread`、`MAX_VERIFY_AUTO_FIX`、`reattach_live_jobs`、`await_jobs`、`stop_job`/`apply_job`/`undo_job`/`discard_job`/`cleanup_expired`/`schedule_background_cleanup` | 调整双时钟看门狗、`verify` 单次自愈、重启接管、已合入 Diff 缓存与 1h Worktree 回收 |
 | **Worktree 与变更体量统计** | `server/worktree.py` | `create_worktree`、`_link_node_modules`、`_unlink_node_modules`、`remove_worktree`、`get_worktree_numstat`、`build_change_fingerprint`、`format_change_fingerprint_compact` | 调整 `node_modules` 链接探测范围与纯 `diff_stat` 展示上限 |
 | **原子快照与回滚** | `server/snapshot.py` | `apply_worktree_changes`、`undo_snapshot` | 高危区（改前须先确认）：仅在确认跨平台字节/行尾语义时调整 |
 | **外部 CLI 后端适配** | `server/adapters/*` | `BackendAdapter`、`inspect_stream_line`、`parse_log_events`、`register_adapter` | 接入 Codex / Claude Code / Aider 等新后端，**严禁污染核心层与前端** |

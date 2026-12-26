@@ -2,7 +2,7 @@
 
 轻量化、后端无关的 Google Antigravity 原生插件：将高吞吐、长输出或需独立视角的编码与审查任务拨离主会话，委派给本地已授权的外部 Agent CLI 执行，并提供绕开大模型的零 Token 本地控制面（实时监控面板、差异预览、紧急叫停、安全合入、快照撤回与模式切换）。
 
-> **当前状态**：v2 Orchestrator-Worker 精简基线与 P0 稳定性硬化就绪 —— 完成两轮大减法与 `server/jobs.py` 五模块拆解，彻底移除 `PreToolUse` 主控原生读写门禁、启发式风险打分与 `swarm.py` 重编排；收敛为二态触发（`auto`/`manual`）与二态合入（`review`/`auto`），打通 Worktree 内可执行 `verify` 独立验证闭环（含 `node_modules` 零拷贝链接、`PYTHONDONTWRITEBYTECODE=1`、超时进程树回收与监控心跳）、MCP 磁盘过期进程检测与面板提醒；全仓单元测试与约 **1000.6 KB** 单文件离线面板（`tsc --noEmit` 0 错误）全通过；实时核心工作流图谱见 [docs/WORKFLOW.md](docs/WORKFLOW.md)。
+> **当前状态**：**v2.0.0** Orchestrator-Worker 精简基线与核心业务硬化就绪 —— 完成两轮大减法与 `server/jobs.py` 五模块拆解，彻底移除 `PreToolUse` 主控原生读写门禁、启发式风险打分与 `swarm.py` 重编排；收敛为二态触发（`auto`/`manual`）与二态合入（`review`/`auto`），落地 `applied` Diff 快照缓存与 1h Worktree 自动回收、Worktree 内可执行 `verify` 单次自愈循环（含 `node_modules` 零拷贝链接、`PYTHONDONTWRITEBYTECODE=1`、超时进程树回收与监控心跳）、并行 `rw` `files` 重叠预检、后端健康冷却路由、MCP 磁盘过期进程检测与面板提醒；以自研零依赖 SEP-1865 桥接 `ui-src/src/mcpBridge.ts` 预打包约 **578.2 KB** 单文件离线面板（`tsc --noEmit` 0 错误），前后端单测与双平台 `mypy` 全绿；实时核心工作流图谱见 [docs/WORKFLOW.md](docs/WORKFLOW.md)。
 
 ### 面板预览
 
@@ -99,7 +99,7 @@ python server/web_bridge.py --host 127.0.0.1 --port 8765
 ```text
 agy-turnout/
 ├── plugin.json / mcp_config.json / hooks.json / config.example.json
-├── rules/AGENTS.md            # 极短常驻规则（正交优先级，实测 <= 120 tokens）
+├── rules/AGENTS.md            # 短常驻规则（正交优先级，auto 模式下高杠杆任务优先走 Turnout）
 ├── skills/turnout/SKILL.md    # 按需加载工作流指引（frontmatter 约 35 tokens）
 ├── bin/
 │   ├── turnoutctl             # POSIX 入口

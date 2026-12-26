@@ -1,7 +1,7 @@
 # agy-turnout 契约规范（MCP / App UI / CLI / Config / Snapshot）
 
 > 本文件是跨模块联调与协议实现的唯一事实来源（SSOT）。任何工具名、参数、返回结构、字段名或错误码变更必须同步更新本文件。
-> **状态**：v1.6.0 v2 Orchestrator-Worker 精简基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / 监控视图 / App UI 10 个零 Token 工具 / CLI / 双后端契约 / 跨进程文件锁 / 离线确定性验收原语 `normalize_file_allowlist`·`check_out_of_scope`·`run_verify_command` / 二态 `apply_policy` + 可执行 `verify` 验证循环 / `limits.max_concurrent_jobs` 并发守卫 / 无原生工具门禁的 `hooks.json` / 跨宿主 `turnoutctl run` 与本地回环 `server/web_bridge.py`；实时业务流程图谱见 [WORKFLOW.md](WORKFLOW.md)）。
+> **状态**：v2.0.0 Orchestrator-Worker 精简与核心业务硬化基线（核心 MCP 并发派发 / 对话作用域隔离 / 无头前置声明 / 监控视图 / App UI 10 个零 Token 工具 / CLI / 双后端契约 / 跨进程文件锁 / 离线确定性验收原语 `normalize_file_allowlist`·`check_out_of_scope`·`run_verify_command` / 二态 `apply_policy` + 可执行 `verify` 失败单次自愈循环 / `applied` Diff 快照缓存与 1h Worktree 回收 / 并行 `rw` `files` 冲突预检 / 后端健康冷却路由 / `limits.max_concurrent_jobs` 并发守卫 / 无原生工具门禁的 `hooks.json` / 跨宿主 `turnoutctl run` 与本地回环 `server/web_bridge.py`；实时业务流程图谱见 [WORKFLOW.md](WORKFLOW.md)）。
 
 ---
 
@@ -12,7 +12,7 @@
 - **UI 资源规范**：
   - URI：`ui://agy-turnout/panel.html`
   - MIME 类型：**必须严格为** `text/html;profile=mcp-app`
-  - 大小上限：10 MiB（本项目目标 `< 1.2 MiB`，实测约 1014.5 KB，单文件自包含 React + MCP Apps SDK 与 Geist 双字体 Latin 子集，遵循默认 CSP）
+  - 大小上限：10 MiB（本项目目标 `< 1.2 MiB`，实测约 578.0 KB，单文件自包含 React 19 + 自研零依赖 SEP-1865 `postMessage` 桥接 `ui-src/src/mcpBridge.ts` 与 Geist 双字体 Latin 子集，遵循默认 CSP）
   - 宿主硬约束：同一 App 最多 **24 个在途 `tools/call`**；关闭/重载 iframe 时宿主**不发送 `ui/resource-teardown`**，而是直接中止在途请求；`CallToolResult` 存入 trajectory 上限为 **1 MiB**。
 - **回包分层规则（重要）**：
   - `content`：面向主控 LLM 的精简文本摘要（严控 Token，不含冗长元数据或完整日志）。
@@ -27,7 +27,7 @@
 {
   "name": "agy-turnout",
   "displayName": "agy-turnout",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "description": "Switch heavy agent work off the main line. Backend-agnostic external CLI delegation with zero-token monitoring and snapshot rollback.",
   "logo": "assets/logo.svg"
 }
@@ -142,17 +142,18 @@
   - 传入显式 `session_id` 时，后端自动检索同 `session_id` 的最近任务：当 `backend="auto"` 时自动锁定至原后端，显式传入其他后端时返回 `INVALID_ARGUMENT`；若原 `mode="rw"` 任务尚有未合入的 Worktree 改动且本次继续以 `mode="rw"` 续接，返回 `INVALID_STATE` 防止记忆/磁盘分裂；若原任务已合入但尚未提交，则附加 `warning` 提示新 Worktree 基于最新 `HEAD`。
   - **同 Worktree `RO -> RW` 升级复用**：原 `ro` 任务以 `use_worktree=true` 保留隔离 Worktree 后，后续同 `session_id` 的 `rw`（含 `RO -> RO -> RW` 链）自动复用同一 Worktree 目录并记录 `reused_worktree_from`，原任务写 `worktree_handed_off_to` 表示归属移交；复用的原会话非 Worktree / Worktree 缺失 / 正被并发占用 / 跨目录复用时 fail-fast 返回 `INVALID_STATE`。`cleanup_expired` 自动清理 24h 过期的孤立 `RO` Worktree。
   - 子进程环境自动注入递增的 `AGY_TURNOUT_DEPTH`；当当前深度达到 `limits.max_recursion_depth`（默认 `1`）时，拒绝执行并返回 `RECURSION_LIMIT`。
-- **并发上限守卫**：`start_job` 统计当前 `running` 任务数，达到 `limits.max_concurrent_jobs`（默认 `3`，合法范围 `1..10`）时直接抛出 `SUBAGENT_LIMIT_REACHED`。
+- **并发上限与并行写文件冲突预检**：`start_job` 在进程内派发守卫锁下统计当前 `running` 与在途任务数，达到 `limits.max_concurrent_jobs`（默认 `3`，合法范围 `1..10`）时抛出 `SUBAGENT_LIMIT_REACHED`；对显式声明非空 `files` 的 `mode="rw"` 任务，同步比对同仓库运行中 `rw` 任务的规范化文件路径/目录前缀交集，命中重叠立即 fail-fast 抛出 `FILE_CONFLICT_WITH_ACTIVE_JOB`（details 含 `conflicts`）。
+- **后端短暂熔断与健康感知路由（`server/backend_health.py`）**：运行期健康状态持久化于 `${PLUGIN_DATA}/backend_health.json`（不改 `config.json`）：`rate_limit`（180s）/ `auth_error`（300s）立即触发冷却，`adapter_error` 连续失败 2 次触发 90s 冷却，首次成功即刻清零。`resolve_route(..., degraded=...)` 在自动/路由选型时跳过冷却后端并降级至健康备选（附 `warning`），全部就绪后端均冷却时抛出 `SUBAGENT_LIMIT_REACHED`（显式指定 `backend=<name>` 可强制覆写）；`PreInvocation` 在 `[Turnout State]` 中透出 `degraded=<name>(<reason>)` 并将其移出 `ready=`。
 - **UI 挂载规则（已验证，ADR-10）**：
   - `ui.resourceUri`（`ui://agy-turnout/panel.html`）声明在工具定义级（`tools/list` metadata），`turnout_status` 启用 `com.google.antigravity/ui.entrypoints`（右侧栏 `aux_pane` + `hideFloatingComposer: true`，以及左侧常驻导航栏 `global` 入口）。
   - 对话流中触发工具卡片时，前端依据 `ontoolresult` / `ontoolinput` 携带的 `job_id` 自动收敛为单任务内嵌卡；侧栏独立打开时呈现完整精简/监控面板。
-- **Token 预算实测**：3 个 LLM 工具序列化 Schema（<= 430 tokens）+ `rules/AGENTS.md`（<= 120 tokens）+ Skill frontmatter（<= 55 tokens）已通过 `tests/test_token_budget.py` 自动化门禁（总计 `< 600 tokens`）。
+- **Token 预算实测**：3 个 LLM 工具序列化 Schema（<= 430 tokens）与 Skill frontmatter（<= 55 tokens，合计 `<= 485` tokens）由 `tests/test_token_budget.py` 自动化门禁守护（已放开 `rules/AGENTS.md` 120-token 死限以保证量化委派红线清晰表达）。
 
 ### 3.3 `turnout_status`
 查询单个或批量任务最新状态与截断摘要，可选阻塞等待。
 - **输入参数**：`job_id`（可选，匹配 `^job_[a-zA-Z0-9_]+$`；留空且未传 `job_ids` 时返回面板总览状态）、`job_ids`（可选，string[] 批量查询）、`wait_sec`（可选，`0..300`，默认 `0`；`>0` 时该请求被提交至 MCP 线程池执行 `await_jobs` 阻塞等待，不阻塞 stdio 读循环）、`conversation_id`（可选，用于绑定侧栏当前对话作用域，缺省时尝试读取 `_meta.conversationId`）、`tail_chars`（可选，默认 `4000`，范围 `100..8000`）。
 - **并发派发与生命周期 Hook**：MCP stdio 读循环在收到带 `id` 的 `tools/call` 时，仅将 `_ASYNC_TOOL_NAMES`（`turnout_run`、`turnout_ui_models`）以及 `wait_sec>0` 的 `turnout_status` 提交至 `ThreadPoolExecutor(max_workers=16, thread_name_prefix="turnout-mcp")` 并发执行，响应写出统一经 `_STDOUT_LOCK` 串行化；其余工具（含 `wait_sec<=0` 的 `turnout_status`、面板状态/配置写入工具、`initialize`/`tools/list` 等）仍在 stdin 读线程线性执行。插件根目录 `hooks.json`（由 `server/hook_runner.py` 驱动）提供 `PreInvocation` 变更去重态注入（替代每轮手动 `turnout_list`），`PreToolUse` matcher 仅匹配 `(?i).*(mcp|turnout|run_command).*`，负责 `dispatch=manual` 人工确认门禁、`conversation_id` 自动补全与 `run_command` 看门狗守卫（`stop`/`discard` ask、`await` 携带 `NotificationTimeoutSeconds` deny），原生读写/研究工具零拦截。
-- **输出**：字段分层与 `turnout_run` 一致（含 `cache_hit_rate` / `has_recoverable_changes` / `termination_reason` / `verify_result` / `change_fingerprint` / `out_of_scope_files` / `out_of_scope_override` 等；批量查询时 `structuredContent` 返回 `{jobs, all_done, any_done, timed_out}`）。
+- **输出**：字段分层与 `turnout_run` 一致（含 `cache_hit_rate` / `has_recoverable_changes` / `termination_reason` / `verify_result` / `verify_auto_fix` / `change_fingerprint` / `out_of_scope_files` / `out_of_scope_override` 等；批量查询时 `structuredContent` 返回 `{jobs, all_done, any_done, timed_out}`）。
 
 ---
 
@@ -164,7 +165,7 @@
 | :--- | :--- | :--- |
 | `turnout_ui_state` | `job_id?`, `conversation_id?`, `repo_root?`（签名兼容，内部不使用 `repo_root` 过滤） | 返回当前模式开关（`dispatch_mode`、`view_mode`、`apply_policy`、`default_backend`、`routing` 与 `limits`（`idle_timeout_sec`/`default_timeout_sec`/`max_steps`/`max_concurrent_jobs`/`headless_preamble`/`worktree_base`））、`server_now`、`stale_process`（布尔值，磁盘插件源码变更且当前 MCP 进程未重载时为 `true`，面板据此展示顶部弱提醒）、后端状态（含 `default_model`/`mode_options`/`env_present`）、`secrets`/`secret_slots`/`supports_secret_slots` 与声明式 `adapter_schemas`（零回显密钥明文）、最近 150 条轻量任务列表（含 `has_full_prompt` / `current_activity` / `recent_activities` / `usage.output_tps` 等，剥离长提示词防轮询膨胀）、`host_conversation_id`（严格提取自宿主 `params._meta["antigravity.google/conversation_id"]` 及兼容键）、`active_conversation_id`、`active_repo_root`（来自 `${PLUGIN_DATA}/sessions.json`（`server/session_registry.py`）或对应会话任务，严禁回退他会话 `jobs[0]`）、`workspaces` 去重项目摘要、`conversations` 聚合摘要（含 `title` 只读解析自本地 `conversation_summaries.db`、`workspace_root` / `title_hint`）及选中任务详情（附 `prompt`/`assembled_prompt` 与最长 12000 字完整 `summary`）；不含 `swarms` 字段。对话流内嵌卡与侧栏共用零 Token 面板。 |
 | `turnout_ui_tail` | `job_id`, `offset`（>=0，默认 0）, `limit_bytes`（1..1048576，默认 65536） | 增量读取磁盘日志文件片段（`chunk`），`safe_limit` 限幅至 `262144`（256 KiB）；同时经适配层 `parse_backend_log_events` 返回结构化可读事件列表 `events`（`step`/`thinking`/`tool`/`text`/`error`/`status`），供面板默认渲染「执行过程」时间线并保留「原始日志」切换。事件解析最多读取末尾 `8 MiB` 行对齐日志（`limit=2000`），`events` 序列化载荷预算 `384,000` 字符确保总响应远低于 1 MiB；解析结果按 `(log_path, limit)` 缓存并以 `(size, mtime_ns)` 校验失效。 |
-| `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件与链接的 `node_modules`）。 |
+| `turnout_ui_diff` | `job_id` | 读取 Worktree 相对基准提交的 Unified Diff 与变更文件列表（硬截断防卡顿，过滤二进制/超大文件与链接的 `node_modules`）；当已合入任务的 Worktree 超出 1h 宽限被释放后，自动回退读取 `snapshots/<job_id>/applied_diff.json`（返回 `from_snapshot_cache: true`）。 |
 | `turnout_ui_stop` | `job_id` | 终止运行中的外部子进程树并更新状态为 `stopped`。 |
 | `turnout_ui_apply` | `job_id`, `force?`（默认 `false`，兼容字符串 `true`/`false`） | 前置白名单校验（fail-closed）-> 冲突检查 -> 拍摄主工作区原始字节快照 -> 应用改动（支持 `completed`、`reverted`，以及保留非空工作树改动的 `timed_out`/`stopped` 任务人工审阅抢救；也支持 `force=true` 恢复 `ORPHANED_JOB` 可恢复改动） -> 标记 `applied`。任务声明了非空 `files` 白名单且待合入改动越界时，非 `force` 拒绝合入并返回 `OUT_OF_SCOPE_EDIT`（附 `job_id`/`out_of_scope_files`，不触碰主工作区）；`force=true` 放行并记录 `out_of_scope_override=true` 与明细。 |
 | `turnout_ui_undo` | `job_id`, `force?` | 校验合入后 SHA-256 -> 无冲突时恢复快照、删除新增文件并安全递归清理变空的父目录 -> 标记 `reverted`，同时清除任务上的 `out_of_scope_override`。 |
@@ -392,7 +393,8 @@ running --(stop)--> stopped --(discard)--> discarded
 | `WORKTREE_ERROR` | 目标非 Git 仓库、无初始提交或 Worktree 创建失败。 |
 | `JOB_NOT_FOUND` | 指定的 `job_id` 不存在。 |
 | `INVALID_STATE` | 当前任务状态不允许执行该操作（如对 `ro` 任务执行 `apply`），或 `session_id` 复用 `ro → rw` 时原任务非 Worktree / Worktree 缺失 / 正被占用 / 跨目录。 |
-| `SUBAGENT_LIMIT_REACHED` | ① 活跃子代理任务数（`running`）达到 `limits.max_concurrent_jobs`（默认 `3`，范围 `1..10`）时拒绝启动；② 子代理触发 Token/配额/限流限制（含 `fallback_to_host: true`），应由主控 AGY 直接接管。 |
+| `SUBAGENT_LIMIT_REACHED` | ① 活跃子代理任务数（`running`）达到 `limits.max_concurrent_jobs`（默认 `3`，范围 `1..10`）时拒绝启动；② 子代理触发 Token/配额/限流限制（含 `fallback_to_host: true`），应由主控 AGY 直接接管；③ 自动路由下全部已启用可用后端均处于短暂熔断冷却期（显式指定 `backend` 可覆写）。 |
+| `FILE_CONFLICT_WITH_ACTIVE_JOB` | 并行启动的 `mode="rw"` 任务显式声明的 `files` 与同仓库当前 `running`/在途 `rw` 任务的 `files` 存在精确路径或目录前缀交集，fail-fast 拒绝启动（details 含 `conflicts: [{job_id, files}]`）。 |
 | `APPLY_CONFLICT` | 合入目标文件在主工作区存在未提交冲突改动。 |
 | `OUT_OF_SCOPE_EDIT` | 未移交 Worktree 的 `mode="rw"` 任务声明非空 `files` 白名单（规范化后非 `.`；全非法按全越界）时，待合入改动超出范围：`apply_policy="auto"` 在收尾阶段跳过自动合入（任务保持 `completed`、保留 Worktree、`auto_applied=false`、`can_apply=true`，写入 `warning` 并回传 `out_of_scope_files`）；手动 `apply_job(force=False)` / `turnoutctl apply` 拒绝合入（details 含 `job_id`/`out_of_scope_files`，不触碰主工作区）；`force=true` 放行并记录 `out_of_scope_override=true`。 |
 | `UNDO_CONFLICT` | 合入后文件已被人工修改，默认阻止覆盖式撤回。 |
