@@ -643,9 +643,9 @@ function installIframeWindow(options: IframeMockOptions = {}) {
     win.parent = parent;
   }
   vi.stubGlobal('window', win);
-  const dispatch = (data: unknown) => {
+  const dispatch = (data: unknown, source?: unknown) => {
     for (const cb of [...(listeners.get('message') ?? [])]) {
-      cb({ data });
+      cb(source === undefined ? { data } : { data, source });
     }
   };
   return { win, parent, dispatch, listeners };
@@ -929,5 +929,58 @@ describe('McpAppClient', () => {
 
     client.close();
     expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores postMessage events from non-host sources', async () => {
+    const { parent, dispatch } = installIframeHost(initializeResponder());
+    const ontoolinput = vi.fn();
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    client.ontoolinput = ontoolinput;
+    await client.connect(1000);
+
+    const rogueSource = { rogue: true };
+    dispatch(
+      {
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-input',
+        params: { arguments: { job_id: 'spoofed' } },
+      },
+      rogueSource,
+    );
+    expect(ontoolinput).not.toHaveBeenCalled();
+
+    const beforePosts = parent.postMessage.mock.calls.length;
+    dispatch({ jsonrpc: '2.0', id: 'spoof-ping', method: 'ping' }, rogueSource);
+    expect(parent.postMessage).toHaveBeenCalledTimes(beforePosts);
+
+    dispatch(
+      {
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-input',
+        params: { arguments: { job_id: 'legit' } },
+      },
+      parent,
+    );
+    expect(ontoolinput).toHaveBeenCalledWith({ arguments: { job_id: 'legit' } });
+    client.close();
+  });
+
+  it('replies with JSON-RPC -32601 for unknown host requests carrying an id', async () => {
+    const { parent, dispatch } = installIframeHost(initializeResponder());
+    const client = new McpAppClient({ name: 'a', version: '1' });
+    await client.connect(1000);
+
+    dispatch({ jsonrpc: '2.0', id: 'req-unknown', method: 'ui/future-method', params: {} }, parent);
+    await vi.waitFor(() => {
+      expect(parent.postMessage.mock.calls.at(-1)?.[0]).toEqual({
+        jsonrpc: '2.0',
+        id: 'req-unknown',
+        error: {
+          code: -32601,
+          message: 'Method not found: ui/future-method',
+        },
+      });
+    });
+    client.close();
   });
 });

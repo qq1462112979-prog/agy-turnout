@@ -205,6 +205,9 @@ export class McpAppClient implements McpAppClientCallbacks {
     if (this.closed) {
       return;
     }
+    if (event?.source != null && this.hostWindow && event.source !== this.hostWindow) {
+      return;
+    }
     const data: unknown = event?.data;
     if (!isPlainObject(data)) {
       return;
@@ -270,7 +273,16 @@ export class McpAppClient implements McpAppClientCallbacks {
     }
     if (method === 'ping') {
       this.post({ jsonrpc: '2.0', id, result: {} });
+      return;
     }
+    this.post({
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32601,
+        message: `Method not found: ${method}`,
+      },
+    });
   }
 
   private attachResizeObserver(): void {
