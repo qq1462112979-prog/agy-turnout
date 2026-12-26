@@ -16,6 +16,7 @@ from typing import Any
 
 from server.acceptance import (
     check_out_of_scope,
+    normalize_file_allowlist,
     run_verify_command,
 )
 from server.adapters import (
@@ -28,6 +29,7 @@ from server.adapters import (
     select_backend,
 )
 from server.adapters.base import _truncate_summary
+from server.backend_health import get_degraded_backends
 from server.config import (
     DEFAULT_HEADLESS_PREAMBLE,
     DEFAULT_MAX_CONCURRENT_JOBS,
@@ -59,12 +61,14 @@ from server.file_lock import (
     require_file_lock,
 )
 from server.job_actions import (
+    _cache_applied_diff,
     _is_orphan_recoverable,
     apply_job,
     cleanup_expired,
     diff_job,
     discard_job,
     get_job_status,
+    schedule_background_cleanup,
     stop_job,
     undo_job,
 )
@@ -156,14 +160,73 @@ from server.worktree import (
 
 _ORIG_SELECT_BACKEND = select_backend
 _ORIG_CREATE_WORKTREE = create_worktree
+APPLIED_WORKTREE_TTL_SEC = 3600
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _MONITOR_THREADS: dict[str, threading.Thread] = {}
 _STOP_REQUESTED: set[str] = set()
 _LOCK = threading.Lock()
 _JOB_IO_LOCK = threading.Lock()
+_DISPATCH_GUARD_LOCK = threading.Lock()
+_INFLIGHT_RW_SCOPES: dict[str, tuple[str, tuple[str, ...]]] = {}
 _CAN_REATTACH: bool = False
 _LOG_EVENTS_CACHE: OrderedDict[tuple[str, int], tuple[int, int, list[dict[str, Any]]]] = OrderedDict()
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    a = path_a.rstrip("/")
+    b = path_b.rstrip("/")
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _find_rw_file_overlaps(
+    norm_files: list[str],
+    target_repo_key: str,
+    existing_jobs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    requested = normalize_file_allowlist(norm_files)
+    if not requested:
+        return []
+    conflicts: list[dict[str, Any]] = []
+    seen_job_ids: set[str] = set()
+
+    def _collect(other_id: str, other_repo: Any, other_files: list[str]) -> None:
+        if not other_id or other_id in seen_job_ids or not other_files:
+            return
+        if not _same_path_any(other_repo, target_repo_key):
+            return
+        other_norm = normalize_file_allowlist(other_files)
+        if not other_norm:
+            return
+        overlaps: list[str] = []
+        for req in requested:
+            for active in other_norm:
+                if _paths_overlap(req, active):
+                    label = req if req == active else f"{req} <-> {active}"
+                    if label not in overlaps:
+                        overlaps.append(label)
+        if overlaps:
+            seen_job_ids.add(other_id)
+            conflicts.append({"job_id": other_id, "files": overlaps})
+
+    for job in existing_jobs:
+        if job.get("status") != "running" or job.get("mode") != "rw":
+            continue
+        raw_other_files = job.get("prompt_files")
+        if not isinstance(raw_other_files, list) or not raw_other_files:
+            continue
+        _collect(
+            str(job.get("job_id") or ""),
+            job.get("repo_root") or job.get("cwd"),
+            [str(f) for f in raw_other_files if isinstance(f, str)],
+        )
+
+    for inflight_id, (inflight_repo, inflight_files) in list(_INFLIGHT_RW_SCOPES.items()):
+        _collect(inflight_id, inflight_repo, list(inflight_files))
+
+    return conflicts
 
 
 def enable_monitor_reattach(enabled: bool = True) -> None:
@@ -437,9 +500,19 @@ def _launch_job_process(
     resolved_model: str | None = None
     route_warning: str | None = None
     if select_backend is _ORIG_SELECT_BACKEND:
-        bname, bcfg, resolved_model, route_warning = resolve_route(
-            cfg, requested=effective_backend, tier=tier, mode=mode
-        )
+        degraded_backends = get_degraded_backends(ddir)
+        if _accepts_keyword_callable(resolve_route, "degraded"):
+            bname, bcfg, resolved_model, route_warning = resolve_route(
+                cfg,
+                requested=effective_backend,
+                tier=tier,
+                mode=mode,
+                degraded=degraded_backends,
+            )
+        else:
+            bname, bcfg, resolved_model, route_warning = resolve_route(
+                cfg, requested=effective_backend, tier=tier, mode=mode
+            )
     else:
         bname, bcfg = select_backend(cfg, requested=effective_backend, tier=tier, mode=mode)
     if route_warning:
@@ -839,28 +912,57 @@ def start_job(
         conv_id = _sanitize_conversation_id(prior.get("conversation_id"))
     effective_backend = session_info["effective_backend"]
 
-    existing_jobs = _load_raw_jobs(ddir)
-    try:
-        max_concurrent = int(
-            limits.get("max_concurrent_jobs", DEFAULT_MAX_CONCURRENT_JOBS)
-        )
-    except (TypeError, ValueError):
-        max_concurrent = DEFAULT_MAX_CONCURRENT_JOBS
-    if max_concurrent <= 0:
-        max_concurrent = DEFAULT_MAX_CONCURRENT_JOBS
-    active_count = sum(1 for job in existing_jobs if job.get("status") == "running")
-    if active_count >= max_concurrent:
-        raise TurnoutError(
-            "SUBAGENT_LIMIT_REACHED",
-            f"活跃子代理任务数已达并发上限 {max_concurrent}（当前 {active_count}），请等待现有任务完成后再委派。",
-        )
-
     raw_prompt = prompt if isinstance(prompt, str) else ""
     norm_files = [
         str(f).strip() for f in (files or []) if isinstance(f, str) and str(f).strip()
     ]
 
     job_id = new_job_id()
+    target_repo_key = str(target_cwd)
+    if mode == "rw" and norm_files:
+        try:
+            target_repo_key = str(detect_repo_root(target_cwd))
+        except TurnoutError:
+            target_repo_key = str(target_cwd)
+
+    registered_inflight = False
+    with _DISPATCH_GUARD_LOCK:
+        existing_jobs = _load_raw_jobs(ddir)
+        try:
+            max_concurrent = int(
+                limits.get("max_concurrent_jobs", DEFAULT_MAX_CONCURRENT_JOBS)
+            )
+        except (TypeError, ValueError):
+            max_concurrent = DEFAULT_MAX_CONCURRENT_JOBS
+        if max_concurrent <= 0:
+            max_concurrent = DEFAULT_MAX_CONCURRENT_JOBS
+        active_ids = {
+            str(job.get("job_id") or "")
+            for job in existing_jobs
+            if job.get("status") == "running" and job.get("job_id")
+        }
+        active_count = len(active_ids | set(_INFLIGHT_RW_SCOPES.keys()))
+        if active_count >= max_concurrent:
+            raise TurnoutError(
+                "SUBAGENT_LIMIT_REACHED",
+                f"活跃子代理任务数已达并发上限 {max_concurrent}（当前 {active_count}），请等待现有任务完成后再委派。",
+            )
+        if mode == "rw" and norm_files:
+            conflicts = _find_rw_file_overlaps(norm_files, target_repo_key, existing_jobs)
+            if conflicts:
+                summary_parts = [
+                    f"{c['job_id']}({', '.join(c['files'])})" for c in conflicts
+                ]
+                raise TurnoutError(
+                    "FILE_CONFLICT_WITH_ACTIVE_JOB",
+                    "并行写任务文件范围冲突，存在活跃任务正占用相同路径："
+                    + "；".join(summary_parts)
+                    + "。请拆分为互不重叠的文件边界或等待占用任务完成后再委派。",
+                    {"conflicts": conflicts},
+                )
+            _INFLIGHT_RW_SCOPES[job_id] = (target_repo_key, tuple(norm_files))
+            registered_inflight = True
+
     launch_spec: dict[str, Any] = {
         "cwd": str(target_cwd),
         "prompt": raw_prompt,
@@ -879,13 +981,18 @@ def start_job(
         "session_reuse": session_reuse,
     }
 
-    job, monitor_thread = _launch_job_process(
-        job_id,
-        launch_spec,
-        cfg,
-        ddir,
-        reuse_info=session_info,
-    )
+    try:
+        job, monitor_thread = _launch_job_process(
+            job_id,
+            launch_spec,
+            cfg,
+            ddir,
+            reuse_info=session_info,
+        )
+    finally:
+        if registered_inflight:
+            with _DISPATCH_GUARD_LOCK:
+                _INFLIGHT_RW_SCOPES.pop(job_id, None)
     if wait_sec > 0:
         monitor_thread.join(timeout=wait_sec)
     return _format_job_result(load_job(job_id, ddir), tail_chars=max_summary, data_dir=ddir)

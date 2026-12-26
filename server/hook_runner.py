@@ -86,31 +86,52 @@ def _ready_backends(cfg: dict[str, Any]) -> list[str]:
     return ready_backends
 
 
-def _compute_state_fp(cfg: dict[str, Any], ready_backends: list[str]) -> str:
+def _compute_state_fp(
+    cfg: dict[str, Any],
+    ready_backends: list[str],
+    degraded_reasons: dict[str, str] | None = None,
+) -> str:
     dispatch_mode = str(cfg.get("dispatch_mode") or "auto")
     apply_policy = _normalize_apply_policy(cfg.get("apply_policy"))
     default_backend = str(cfg.get("default_backend") or "auto")
     routing = normalize_routing(cfg.get("routing"))
+    payload: dict[str, Any] = {
+        "dispatch_mode": dispatch_mode,
+        "apply_policy": apply_policy,
+        "default_backend": default_backend,
+        "routing": routing,
+        "ready": ready_backends,
+    }
+    if degraded_reasons:
+        payload["degraded"] = dict(sorted(degraded_reasons.items()))
     return json.dumps(
-        {
-            "dispatch_mode": dispatch_mode,
-            "apply_policy": apply_policy,
-            "default_backend": default_backend,
-            "routing": routing,
-            "ready": ready_backends,
-        },
+        payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
 
 
-def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
+def _build_state_fingerprint(
+    cfg: dict[str, Any],
+    data_dir: Path | None = None,
+) -> tuple[str, str]:
+    from server.backend_health import get_degraded_backends
+
     dispatch_mode = str(cfg.get("dispatch_mode") or "auto")
     apply_policy = _normalize_apply_policy(cfg.get("apply_policy"))
     routing = normalize_routing(cfg.get("routing"))
-    ready_backends = _ready_backends(cfg)
-    fp = _compute_state_fp(cfg, ready_backends)
+    all_ready = _ready_backends(cfg)
+    degraded_map = get_degraded_backends(data_dir)
+    degraded_reasons: dict[str, str] = {}
+    ready_backends: list[str] = []
+    for name in all_ready:
+        info = degraded_map.get(name)
+        if isinstance(info, dict):
+            degraded_reasons[name] = str(info.get("reason") or "degraded")
+        else:
+            ready_backends.append(name)
+    fp = _compute_state_fp(cfg, ready_backends, degraded_reasons)
 
     if dispatch_mode == "manual":
         system_msg = (
@@ -126,11 +147,18 @@ def _build_state_fingerprint(cfg: dict[str, Any]) -> tuple[str, str]:
             if backend:
                 route_parts.append(f"{slot}={backend}")
         routing_str = ",".join(route_parts) if route_parts else "none"
+        degraded_clause = ""
+        if degraded_reasons:
+            deg_str = ",".join(
+                f"{name}({reason})" for name, reason in sorted(degraded_reasons.items())
+            )
+            degraded_clause = f" degraded={deg_str}"
         system_msg = (
             f"[Turnout State] dispatch=auto apply={apply_policy} "
-            f"ready={ready_str} routing={routing_str}. "
-            "Orchestrator-Worker: read/edit freely in main; offload only high-leverage "
-            "independent work (broad explore, isolated build/test with verify, independent review)."
+            f"ready={ready_str}{degraded_clause} routing={routing_str}. "
+            "Orchestrator-Worker: keep targeted 1-2 file reads/edits in main; "
+            "for >=3-file surveys, do NOT batch read_file—call turnout_run(mode='ro',task_type='explore') first "
+            "(prefer turnout_run over research/self for explore/verify-edit/review)."
         )
     return fp, system_msg
 
@@ -253,7 +281,7 @@ def handle_pre_invocation(
 ) -> dict[str, Any]:
     record_session_context(payload, data_dir=data_dir)
     cfg, _, _ = load_config(data_dir)
-    fp, system_msg = _build_state_fingerprint(cfg)
+    fp, system_msg = _build_state_fingerprint(cfg, data_dir=data_dir)
     state_path = _state_file_path(payload, data_dir)
     raw_conv = payload.get("conversationId")
     conv_id = raw_conv.strip() if isinstance(raw_conv, str) else ""

@@ -609,13 +609,17 @@ class TestWorktreeEphemeral(unittest.TestCase):
         age_seconds: float = 0.0,
         with_snapshot: bool = True,
         handed_off_to: str | None = None,
+        omit_snapshot_path_field: bool = False,
     ) -> tuple[Path, dict]:
         wt, _repo_root, _commit = create_worktree(job_id, repo, data_dir=data, worktree_base="head")
-        snap_id = job_id if with_snapshot else None
+        manifest_path: Path | None = None
         if with_snapshot:
-            (snapshots_dir(data) / job_id).mkdir(parents=True, exist_ok=True)
+            sdir = snapshots_dir(data) / job_id
+            sdir.mkdir(parents=True, exist_ok=True)
+            manifest_path = sdir / "manifest.json"
+            manifest_path.write_text('{"job_id": "%s", "entries": []}\n' % job_id, encoding="utf-8")
         ts = time.time() - age_seconds
-        job = {
+        job: dict[str, object] = {
             "job_id": job_id,
             "status": "applied",
             "mode": "rw",
@@ -623,11 +627,12 @@ class TestWorktreeEphemeral(unittest.TestCase):
             "changed_files": [],
             "repo_root": str(repo.resolve()),
             "worktree_path": str(wt),
-            "snapshot_id": snap_id,
             "created_at": ts,
             "finished_at": ts,
             "log_path": str(data / "logs" / f"{job_id}.log"),
         }
+        if not omit_snapshot_path_field:
+            job["snapshot_path"] = str(manifest_path) if manifest_path else None
         if handed_off_to is not None:
             job["worktree_handed_off_to"] = handed_off_to
         jobs.save_job(job, data_dir=data)
@@ -648,6 +653,28 @@ class TestWorktreeEphemeral(unittest.TestCase):
                 self.assertTrue(wt.exists())
                 stored = jobs.load_job("job_applied_fresh", data_dir=data)
                 self.assertEqual(Path(str(stored["worktree_path"])).resolve(), wt.resolve())
+            finally:
+                remove_worktree(repo, wt, data_dir=data)
+
+    def test_cleanup_expired_keeps_legacy_applied_job_using_job_id_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            data = base / "data"
+            repo.mkdir()
+            data.mkdir()
+            self._init_repo(repo)
+            wt, _ = self._create_applied_job(
+                data,
+                repo,
+                "job_applied_legacy",
+                with_snapshot=True,
+                omit_snapshot_path_field=True,
+            )
+            try:
+                result = jobs.cleanup_expired(data_dir=data)
+                self.assertEqual(result["removed_applied_worktrees"], 0)
+                self.assertTrue(wt.exists())
             finally:
                 remove_worktree(repo, wt, data_dir=data)
 

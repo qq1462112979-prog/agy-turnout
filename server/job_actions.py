@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from server.config import (
     TurnoutError,
+    atomic_write_json,
     get_data_dir,
     load_config,
     snapshots_dir,
@@ -21,6 +24,94 @@ from server.file_lock import (
     require_file_lock,
 )
 from server.worktree import prune_worktrees
+
+_APPLIED_DIFF_FILENAME = "applied_diff.json"
+_BG_CLEANUP_LOCK = threading.Lock()
+_BG_CLEANUP_LAST_MONO: dict[str, float] = {}
+_BG_CLEANUP_MIN_INTERVAL_SEC = 1800.0
+
+
+def _applied_diff_path(job_id: str, data_dir: Path | None = None) -> Path:
+    return snapshots_dir(data_dir) / validate_job_id(job_id) / _APPLIED_DIFF_FILENAME
+
+
+def _cache_applied_diff(
+    job_id: str,
+    wt_path: Path,
+    base_commit: str | None,
+    max_bytes: int,
+    data_dir: Path | None = None,
+) -> Path | None:
+    """Best-effort persist a bounded diff beside the undo snapshot so diff_job survives worktree cleanup."""
+    import server.jobs as _jobs
+
+    try:
+        if not wt_path.exists():
+            return None
+        diff_kwargs: dict[str, Any] = {"max_bytes": max(1024, int(max_bytes))}
+        if _jobs._accepts_keyword_callable(_jobs.generate_diff, "base_commit"):
+            diff_kwargs["base_commit"] = base_commit
+        diff_data = _jobs.generate_diff(wt_path, **diff_kwargs)
+        if not isinstance(diff_data, dict):
+            return None
+        target = _applied_diff_path(job_id, data_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(diff_data)
+        payload["cached_at"] = _jobs.time.time()
+        atomic_write_json(target, payload)
+        return target
+    except Exception:
+        return None
+
+
+def _load_cached_applied_diff(
+    job_id: str,
+    data_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    try:
+        target = _applied_diff_path(job_id, data_dir)
+    except TurnoutError:
+        return None
+    if not target.is_file():
+        return None
+    try:
+        raw = read_json_with_retry(target)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(raw, dict) or "diff" not in raw:
+        return None
+    result = dict(raw)
+    result["from_snapshot_cache"] = True
+    return result
+
+
+def schedule_background_cleanup(
+    data_dir: Path | None = None,
+    *,
+    min_interval_sec: float = _BG_CLEANUP_MIN_INTERVAL_SEC,
+) -> bool:
+    """Throttled non-blocking cleanup trigger for long-lived MCP processes."""
+    ddir = Path(data_dir) if data_dir is not None else get_data_dir()
+    key = str(ddir)
+    now_mono = time.monotonic()
+    with _BG_CLEANUP_LOCK:
+        last = _BG_CLEANUP_LAST_MONO.get(key)
+        if last is not None and (now_mono - last) < max(0.0, float(min_interval_sec)):
+            return False
+        _BG_CLEANUP_LAST_MONO[key] = now_mono
+
+    def _run() -> None:
+        try:
+            cleanup_expired(ddir)
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_run,
+        name="turnout-bg-cleanup",
+        daemon=True,
+    ).start()
+    return True
 
 
 def get_job_status(
@@ -133,13 +224,16 @@ def diff_job(job_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     cfg, _, _ = load_config(data_dir)
     job = _jobs.load_job(job_id, data_dir)
     wt = job.get("worktree_path")
-    if not wt:
-        raise TurnoutError("INVALID_STATE", f"任务 {job_id} 没有关联的 Git Worktree。")
-    max_bytes = int(cfg.get("limits", {}).get("max_diff_ui_bytes", 262144))
-    diff_kwargs: dict[str, Any] = {"max_bytes": max_bytes}
-    if _jobs._accepts_keyword_callable(_jobs.generate_diff, "base_commit"):
-        diff_kwargs["base_commit"] = job.get("base_commit")
-    return _jobs.generate_diff(Path(wt), **diff_kwargs)
+    if wt and Path(str(wt)).exists():
+        max_bytes = int(cfg.get("limits", {}).get("max_diff_ui_bytes", 262144))
+        diff_kwargs: dict[str, Any] = {"max_bytes": max_bytes}
+        if _jobs._accepts_keyword_callable(_jobs.generate_diff, "base_commit"):
+            diff_kwargs["base_commit"] = job.get("base_commit")
+        return _jobs.generate_diff(Path(wt), **diff_kwargs)
+    cached = _load_cached_applied_diff(job_id, data_dir)
+    if cached is not None:
+        return cached
+    raise TurnoutError("INVALID_STATE", f"任务 {job_id} 没有关联的 Git Worktree。")
 
 
 def _is_orphan_recoverable(job: dict[str, Any]) -> bool:
@@ -244,6 +338,14 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
                     "INVALID_STATE",
                     f"任务 {job_id} 的隔离工作树没有可合入的改动。",
                 )
+            max_diff_bytes = int(cfg.get("limits", {}).get("max_diff_ui_bytes", 262144))
+            _cache_applied_diff(
+                job_id,
+                wt_path_apply,
+                job.get("base_commit"),
+                max_diff_bytes,
+                ddir,
+            )
             job["status"] = "applied"
             job["applied_at"] = _jobs.time.time()
             job["snapshot_path"] = res.get("snapshot_path")
@@ -254,6 +356,7 @@ def apply_job(job_id: str, force: bool = False, data_dir: Path | None = None) ->
             else:
                 job.pop("out_of_scope_override", None)
             _jobs.save_job(job, ddir)
+    schedule_background_cleanup(ddir)
     result: dict[str, Any] = {"job_id": job_id, "status": "applied", **res}
     if out_of_scope_override:
         result["out_of_scope_override"] = True
@@ -434,15 +537,29 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
                 shutil.rmtree(sdir, ignore_errors=True)
                 removed_snaps += 1
 
+    max_diff_bytes = int(limits.get("max_diff_ui_bytes", 262144))
+    applied_wt_ttl = float(getattr(_jobs, "APPLIED_WORKTREE_TTL_SEC", 3600.0))
     for item in all_jobs:
         if item.get("status") != "applied":
             continue
         if not item.get("worktree_path") or item.get("worktree_handed_off_to"):
             continue
-        age_days = (now - float(item.get("finished_at") or item.get("created_at") or now)) / 86400.0
-        snap_id = item.get("snapshot_id")
-        snap_missing = not snap_id or not (sroot / str(snap_id)).exists()
-        if not (age_days > snap_days or snap_missing):
+        ts_applied = float(
+            item.get("applied_at") or item.get("finished_at") or item.get("created_at") or now
+        )
+        age_sec = now - ts_applied
+        snap_exists = False
+        snap_path_raw = item.get("snapshot_path")
+        if isinstance(snap_path_raw, str) and snap_path_raw.strip():
+            snap_exists = Path(snap_path_raw).is_file()
+        elif "snapshot_path" not in item:
+            try:
+                valid_jid = validate_job_id(str(item.get("job_id") or ""))
+                snap_exists = (sroot / valid_jid / "manifest.json").is_file()
+            except TurnoutError:
+                snap_exists = False
+        snap_missing = not snap_exists
+        if not (age_sec > applied_wt_ttl or snap_missing):
             continue
         try:
             job = _jobs.load_job(str(item["job_id"]), data_dir)
@@ -454,6 +571,19 @@ def cleanup_expired(data_dir: Path | None = None) -> dict[str, int]:
             continue
         wt_now = Path(str(job["worktree_path"]))
         rr_now = job.get("repo_root")
+        if snap_exists:
+            try:
+                cached_target = _applied_diff_path(str(job["job_id"]), data_dir)
+                if not cached_target.is_file():
+                    _cache_applied_diff(
+                        str(job["job_id"]),
+                        wt_now,
+                        job.get("base_commit"),
+                        max_diff_bytes,
+                        data_dir,
+                    )
+            except TurnoutError:
+                pass
         try:
             _jobs.remove_worktree(
                 Path(str(rr_now)) if rr_now else wt_now.parent,

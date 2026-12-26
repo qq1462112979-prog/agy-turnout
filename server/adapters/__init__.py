@@ -189,6 +189,7 @@ def resolve_route(
     requested: str = "auto",
     tier: str = "cheap",
     mode: str = "ro",
+    degraded: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any], str, str | None]:
     """Resolve the ``(backend, model)`` for one delegation.
 
@@ -247,7 +248,19 @@ def resolve_route(
     pinned_backend = active_entry["backend"]
     pinned_model = active_entry["model"]
 
-    def _is_ready(name: str) -> tuple[bool, str]:
+    degraded_map: dict[str, dict[str, Any]] = degraded if isinstance(degraded, dict) else {}
+
+    def _degraded_reason(name: str) -> str | None:
+        info = degraded_map.get(name)
+        if not isinstance(info, dict):
+            return None
+        reason = str(info.get("reason") or "degraded").strip()
+        rem = info.get("remaining_sec")
+        if isinstance(rem, (int, float)) and rem > 0:
+            return f"暂时熔断：{reason}，剩余 {int(rem)}s"
+        return f"暂时熔断：{reason}"
+
+    def _is_ready(name: str, *, allow_degraded: bool = False) -> tuple[bool, str]:
         bcfg = backends.get(name)
         if not isinstance(bcfg, dict):
             return False, "未配置"
@@ -259,7 +272,22 @@ def resolve_route(
         exe, _reason = _resolve_cmd_argv(str(bcfg.get("command", "")))
         if not exe:
             return False, "CLI 不可用"
+        if not allow_degraded:
+            deg_reason = _degraded_reason(name)
+            if deg_reason:
+                return False, deg_reason
         return True, ""
+
+    def _degraded_summary() -> list[str]:
+        parts: list[str] = []
+        for name in _candidate_names():
+            deg = _degraded_reason(name)
+            if not deg:
+                continue
+            ok_phys, _ = _is_ready(name, allow_degraded=True)
+            if ok_phys:
+                parts.append(f"{name}（{deg}）")
+        return parts
 
     def _candidate_names(skip_name: str | None = None) -> list[str]:
         priority = cfg.get("priority")
@@ -299,17 +327,36 @@ def resolve_route(
             warn += "。"
             return fb_name, fb_cfg, fb_model, warn
 
+        deg_parts = _degraded_summary()
+        if deg_parts:
+            raise TurnoutError(
+                "SUBAGENT_LIMIT_REACHED",
+                f"所有可用后端均处于短暂冷却期（{'; '.join(deg_parts)}），建议由主控直接接管或显式指定 backend 强制重试。",
+            )
         supported = " / ".join(registered_adapter_types())
         raise TurnoutError("NO_BACKEND_AVAILABLE", f"没有已启用且本机可用的后端 CLI（已注册：{supported}）。")
 
+    skipped_degraded: list[str] = []
     for name in _candidate_names():
-        ok, _reason = _is_ready(name)
+        ok, reason = _is_ready(name)
         if not ok:
+            if name in degraded_map and _is_ready(name, allow_degraded=True)[0]:
+                skipped_degraded.append(f"{name}（{reason}）")
             continue
         bcfg = backends[name]
         model = pinned_model or _pick_model(bcfg, effective_tier)
-        return name, bcfg, model, None
+        auto_warn: str | None = (
+            f"跳过冷却中后端 {'; '.join(skipped_degraded)}，已路由至 {name}。"
+            if skipped_degraded
+            else None
+        )
+        return name, bcfg, model, auto_warn
 
+    if skipped_degraded:
+        raise TurnoutError(
+            "SUBAGENT_LIMIT_REACHED",
+            f"所有可用后端均处于短暂冷却期（{'; '.join(skipped_degraded)}），建议由主控直接接管或显式指定 backend 强制重试。",
+        )
     supported = " / ".join(registered_adapter_types())
     raise TurnoutError("NO_BACKEND_AVAILABLE", f"没有已启用且本机可用的后端 CLI（已注册：{supported}）。")
 

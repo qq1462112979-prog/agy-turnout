@@ -11,10 +11,16 @@ from typing import Any
 
 from server.acceptance import run_verify_command
 from server.adapters import StreamSignal, get_adapter
+from server.backend_health import (
+    detect_auth_error,
+    record_backend_failure,
+    record_backend_success,
+)
 from server.config import (
     TurnoutError,
     atomic_write_json,
     get_data_dir,
+    hidden_window_creationflags,
     jobs_dir,
     load_config,
     redact_secrets,
@@ -30,6 +36,9 @@ from server.file_lock import (
 _AWAIT_WATCHDOG_BUFFER_SEC = 15
 _MAX_AWAIT_TIMEOUT_SEC = 3660
 _DEFAULT_ORPHAN_GRACE_SEC = 15.0
+MAX_VERIFY_AUTO_FIX = 1
+_VERIFY_AUTO_FIX_MAX_TIMEOUT_SEC = 300.0
+_VERIFY_AUTO_FIX_OUTPUT_TAIL_CHARS = 1500
 
 
 def _start_monitor_thread(
@@ -602,61 +611,342 @@ def _start_monitor_thread(
                             current["warning"] = oos_warn
                     verify_cmd = str(current.get("prompt_verify") or "").strip()
                     verify_res: dict[str, Any] | None = None
-                    if verify_cmd:
+
+                    def _touch_activity_msg(activity_text: str) -> None:
+                        ts = _jobs.time.time()
+                        last_activity_wall[0] = max(last_activity_wall[0], ts)
+                        try:
+                            with interprocess_file_lock(
+                                _jobs._job_lock_path(job_id, ddir), timeout_sec=5.0
+                            ) as acquired:
+                                if not acquired:
+                                    return
+                                touch_path = _jobs._job_path(job_id, ddir)
+                                if not touch_path.exists():
+                                    return
+                                raw_touch = read_json_with_retry(touch_path)
+                                if (
+                                    isinstance(raw_touch, dict)
+                                    and raw_touch.get("status") == "running"
+                                ):
+                                    raw_touch["last_activity_at"] = ts
+                                    raw_touch["current_activity"] = activity_text
+                                    atomic_write_json(touch_path, raw_touch)
+                        except (OSError, json.JSONDecodeError, ValueError):
+                            pass
+
+                    def _run_verify_checked(activity_label: str) -> dict[str, Any]:
                         verify_hb_stop = threading.Event()
 
-                        def _touch_verify_activity() -> None:
-                            ts = _jobs.time.time()
-                            last_activity_wall[0] = max(last_activity_wall[0], ts)
-                            try:
-                                with interprocess_file_lock(
-                                    _jobs._job_lock_path(job_id, ddir), timeout_sec=5.0
-                                ) as acquired:
-                                    if not acquired:
-                                        return
-                                    touch_path = _jobs._job_path(job_id, ddir)
-                                    if not touch_path.exists():
-                                        return
-                                    raw_touch = read_json_with_retry(touch_path)
-                                    if (
-                                        isinstance(raw_touch, dict)
-                                        and raw_touch.get("status") == "running"
-                                    ):
-                                        raw_touch["last_activity_at"] = ts
-                                        raw_touch["current_activity"] = (
-                                            "正在运行 verify 独立验证…"
-                                        )
-                                        atomic_write_json(touch_path, raw_touch)
-                            except (OSError, json.JSONDecodeError, ValueError):
-                                pass
-
-                        def _verify_heartbeat_loop() -> None:
+                        def _verify_hb_loop() -> None:
                             while not verify_hb_stop.wait(15.0):
-                                _touch_verify_activity()
+                                _touch_activity_msg(activity_label)
 
-                        _touch_verify_activity()
+                        _touch_activity_msg(activity_label)
                         verify_hb_thread = threading.Thread(
-                            target=_verify_heartbeat_loop,
+                            target=_verify_hb_loop,
                             name=f"turnout-verify-hb-{job_id}",
                             daemon=True,
                         )
                         verify_hb_thread.start()
                         try:
-                            verify_res = run_verify_command(wt_path, verify_cmd)
+                            return run_verify_command(wt_path, verify_cmd)
                         finally:
                             verify_hb_stop.set()
                             verify_hb_thread.join(timeout=2.0)
                             last_activity_wall[0] = max(
                                 last_activity_wall[0], _jobs.time.time()
                             )
+
+                    def _stop_flag_set() -> bool:
+                        with _jobs._LOCK:
+                            if job_id in _jobs._STOP_REQUESTED:
+                                return True
+                        try:
+                            raw_cur = read_json_with_retry(_jobs._job_path(job_id, ddir))
+                            return isinstance(raw_cur, dict) and bool(
+                                raw_cur.get("stop_requested")
+                            )
+                        except (OSError, json.JSONDecodeError, ValueError):
+                            return False
+
+                    def _run_verify_auto_fix_once(
+                        cur_job: dict[str, Any],
+                        failed_verify: dict[str, Any],
+                    ) -> tuple[bool, int | None, bool]:
+                        """Single-shot same-worktree session_id self-heal when verify fails."""
+                        sid = str(cur_job.get("session_id") or "").strip()
+                        bname_fix = str(
+                            cur_job.get("backend") or job_snapshot.get("backend") or ""
+                        ).strip()
+                        backends_map = latest_cfg.get("backends") or {}
+                        bcfg_fix = (
+                            backends_map.get(bname_fix)
+                            if isinstance(backends_map, dict)
+                            else None
+                        )
+                        if not sid or not bname_fix or not isinstance(bcfg_fix, dict):
+                            return False, None, False
+                        if _stop_flag_set():
+                            return False, None, False
+                        raw_tail = str(failed_verify.get("output") or "")
+                        if len(raw_tail) > _VERIFY_AUTO_FIX_OUTPUT_TAIL_CHARS:
+                            raw_tail = raw_tail[-_VERIFY_AUTO_FIX_OUTPUT_TAIL_CHARS:]
+                        tail_clean = redact_secrets(raw_tail).strip()
+                        files_hint = cur_job.get("prompt_files") or []
+                        scope_line = ""
+                        if isinstance(files_hint, list) and files_hint:
+                            scope_line = (
+                                "\nStay strictly within declared files: "
+                                + ", ".join(str(x) for x in files_hint)
+                            )
+                        fix_prompt = (
+                            f"Independent verification command failed inside this worktree.\n"
+                            f"Command: {verify_cmd}\n"
+                            f"Exit code: {failed_verify.get('exit_code')}\n"
+                            f"Output tail:\n{tail_clean or '(no output)'}\n"
+                            f"Fix the failure in this worktree, re-run the verify command until it passes, "
+                            f"and summarize what you fixed.{scope_line}"
+                        )
+                        tier_fix = str(cur_job.get("tier") or "cheap")
+                        model_fix = str(cur_job.get("model") or "").strip()
+                        fix_plan: Any = None
+                        fix_proc: subprocess.Popen[Any] | None = None
+                        fix_exit: int | None = None
+                        fix_timed_out = False
+                        fix_hb_stop = threading.Event()
+                        fix_hb_thread: threading.Thread | None = None
+                        try:
+                            build_kwargs: dict[str, Any] = {
+                                "prompt": fix_prompt,
+                                "tier": tier_fix,
+                                "mode": "rw",
+                                "session_id": sid,
+                                "data_dir": ddir,
+                                "job_id": f"{job_id}_fix1",
+                            }
+                            if model_fix:
+                                build_kwargs["model_override"] = model_fix
+                            fix_plan = _jobs.build_command(
+                                bname_fix, bcfg_fix, **build_kwargs
+                            )
+                            fix_env = _jobs.build_child_env(
+                                bcfg_fix, ddir, backend_name=bname_fix
+                            )
+                            if getattr(fix_plan, "env_updates", None):
+                                fix_env.update(fix_plan.env_updates)
+                            try:
+                                with lpath.open("ab") as log_marker:
+                                    marker = (
+                                        f"\n[turnout] verify failed (exit_code={failed_verify.get('exit_code')}); "
+                                        "starting auto-fix attempt 1/1 in same worktree\n"
+                                    )
+                                    log_marker.write(marker.encode("utf-8", errors="replace"))
+                            except OSError:
+                                pass
+
+                            def _fix_hb_loop() -> None:
+                                while not fix_hb_stop.wait(15.0):
+                                    _touch_activity_msg(
+                                        "verify 未通过，正在同 Worktree 自动修复（1/1）…"
+                                    )
+
+                            _touch_activity_msg(
+                                "verify 未通过，正在同 Worktree 自动修复（1/1）…"
+                            )
+                            fix_hb_thread = threading.Thread(
+                                target=_fix_hb_loop,
+                                name=f"turnout-autofix-hb-{job_id}",
+                                daemon=True,
+                            )
+                            fix_hb_thread.start()
+
+                            fix_stdin_text = getattr(fix_plan, "stdin_text", None)
+                            fix_stdin_pipe = (
+                                subprocess.PIPE
+                                if fix_stdin_text is not None
+                                else subprocess.DEVNULL
+                            )
+                            log_fh = lpath.open("ab")
+                            try:
+                                fix_proc = subprocess.Popen(
+                                    fix_plan.argv,
+                                    cwd=str(run_cwd),
+                                    env=fix_env,
+                                    stdin=fix_stdin_pipe,
+                                    stdout=log_fh,
+                                    stderr=subprocess.STDOUT,
+                                    shell=False,
+                                    creationflags=hidden_window_creationflags(),
+                                )
+                            finally:
+                                log_fh.close()
+                            if fix_stdin_text is not None and fix_proc.stdin is not None:
+                                try:
+                                    fix_proc.stdin.write(
+                                        str(fix_stdin_text).encode("utf-8", errors="replace")
+                                    )
+                                    fix_proc.stdin.close()
+                                except OSError:
+                                    pass
+                            fix_budget = float(
+                                min(
+                                    idle_timeout_sec if idle_timeout_sec > 0 else _VERIFY_AUTO_FIX_MAX_TIMEOUT_SEC,
+                                    _VERIFY_AUTO_FIX_MAX_TIMEOUT_SEC,
+                                )
+                            )
+                            fix_deadline = _jobs.time.monotonic() + max(10.0, fix_budget)
+                            while True:
+                                polled = fix_proc.poll()
+                                if polled is not None:
+                                    fix_exit = polled
+                                    break
+                                if _stop_flag_set():
+                                    _jobs.terminate_process_tree(fix_proc)
+                                    fix_exit = fix_proc.poll()
+                                    break
+                                if _jobs.time.monotonic() >= fix_deadline:
+                                    fix_timed_out = True
+                                    _jobs.terminate_process_tree(fix_proc)
+                                    fix_exit = fix_proc.poll()
+                                    break
+                                _jobs.time.sleep(0.1)
+                            return True, fix_exit, fix_timed_out
+                        except Exception:
+                            if fix_proc is not None and fix_proc.poll() is None:
+                                try:
+                                    _jobs.terminate_process_tree(fix_proc)
+                                except Exception:
+                                    pass
+                            return True, fix_exit, fix_timed_out
+                        finally:
+                            fix_hb_stop.set()
+                            if fix_hb_thread is not None:
+                                fix_hb_thread.join(timeout=2.0)
+                            _jobs._cleanup_plan_files(fix_plan)
+                            last_activity_wall[0] = max(
+                                last_activity_wall[0], _jobs.time.time()
+                            )
+
+                    if verify_cmd:
+                        verify_res = _run_verify_checked("正在运行 verify 独立验证…")
                         current["verify_result"] = verify_res
+                        if (
+                            MAX_VERIFY_AUTO_FIX > 0
+                            and not verify_res.get("passed")
+                            and not verify_res.get("timed_out")
+                            and not out_of_scope
+                            and not current.get("worktree_handed_off_to")
+                            and str(current.get("session_id") or "").strip()
+                        ):
+                            initial_exit_code = verify_res.get("exit_code")
+                            attempted, fix_exit, fix_timed_out = _run_verify_auto_fix_once(
+                                current, verify_res
+                            )
+                            if attempted:
+                                auto_fix_info: dict[str, Any] = {
+                                    "attempted": True,
+                                    "initial_exit_code": initial_exit_code,
+                                    "exit_code": fix_exit,
+                                    "timed_out": fix_timed_out,
+                                    "recovered": False,
+                                }
+                                try:
+                                    _jobs._sanitize_log_in_place(lpath)
+                                    re_max_summary = int(
+                                        latest_cfg.get("limits", {}).get(
+                                            "max_summary_chars", 4000
+                                        )
+                                    )
+                                    re_parsed = _jobs.parse_ndjson_summary(
+                                        lpath,
+                                        backend_type=backend_type,
+                                        tail_chars=re_max_summary,
+                                    )
+                                    if re_parsed.get("summary"):
+                                        current["summary"] = re_parsed["summary"]
+                                    if re_parsed.get("session_id"):
+                                        current["session_id"] = re_parsed["session_id"]
+                                    if re_parsed.get("usage") is not None:
+                                        elapsed_now = int(
+                                            (_jobs.time.time() - started) * 1000
+                                        )
+                                        current["duration_ms"] = max(0, elapsed_now)
+                                        current["usage"] = _jobs._attach_usage_tps(
+                                            re_parsed["usage"], current["duration_ms"]
+                                        )
+                                except Exception:
+                                    pass
+                                if wt_path.exists():
+                                    try:
+                                        re_changed_kwargs: dict[str, Any] = {}
+                                        if _jobs._accepts_keyword_callable(
+                                            _jobs.get_changed_files, "base_commit"
+                                        ):
+                                            re_changed_kwargs["base_commit"] = current.get(
+                                                "base_commit"
+                                            )
+                                        re_changes = _jobs.get_changed_files(
+                                            wt_path, **re_changed_kwargs
+                                        )
+                                        current["changed_files"] = [
+                                            item["path"] for item in re_changes
+                                        ]
+                                        _jobs._apply_change_fingerprint(
+                                            current, re_changes
+                                        )
+                                        re_paths = [
+                                            str(p)
+                                            for p in (current.get("changed_files") or [])
+                                            if isinstance(p, str) and p.strip()
+                                        ]
+                                        out_of_scope = _jobs._check_out_of_scope_gate(
+                                            current, re_paths
+                                        )
+                                        if out_of_scope:
+                                            current["out_of_scope_files"] = list(
+                                                out_of_scope
+                                            )
+                                            oos_warn = (
+                                                "自动修复后检测到超出任务申报 files 范围的改动（OUT_OF_SCOPE_EDIT）："
+                                                + ", ".join(out_of_scope)
+                                                + "；已跳过自动合入并保留 Worktree。"
+                                            )
+                                            if current.get("warning"):
+                                                current["warning"] = (
+                                                    f"{current['warning']}；{oos_warn}"
+                                                )
+                                            else:
+                                                current["warning"] = oos_warn
+                                    except TurnoutError:
+                                        pass
+                                if (
+                                    fix_exit == 0
+                                    and not fix_timed_out
+                                    and not out_of_scope
+                                    and not _stop_flag_set()
+                                ):
+                                    verify_res = _run_verify_checked(
+                                        "自动修复完成，正在复跑 verify 独立验证…"
+                                    )
+                                    current["verify_result"] = verify_res
+                                    auto_fix_info["recovered"] = bool(
+                                        verify_res.get("passed")
+                                    )
+                                current["verify_auto_fix"] = auto_fix_info
                         if not verify_res.get("passed"):
                             if verify_res.get("timed_out"):
                                 fail_detail = "timeout（超时）"
                             else:
                                 fail_detail = f"exit_code={verify_res.get('exit_code')}"
+                            auto_fix_note = (
+                                "（已尝试 1 次同 Worktree 自动修复仍未通过）"
+                                if isinstance(current.get("verify_auto_fix"), dict)
+                                and current["verify_auto_fix"].get("attempted")
+                                else ""
+                            )
                             verify_warn = (
-                                f"独立验证命令（verify）未通过（{fail_detail}：{verify_cmd}），"
+                                f"独立验证命令（verify）未通过（{fail_detail}：{verify_cmd}）{auto_fix_note}，"
                                 "已跳过自动合入并保留 Worktree。"
                             )
                             if current.get("warning"):
@@ -717,11 +1007,24 @@ def _start_monitor_thread(
                                     else:
                                         current["warning"] = no_change_warn
                                 else:
+                                    max_diff_bytes = int(
+                                        latest_cfg.get("limits", {}).get(
+                                            "max_diff_ui_bytes", 262144
+                                        )
+                                    )
+                                    _jobs._cache_applied_diff(
+                                        job_id,
+                                        wt_path,
+                                        str(base_commit or "") or None,
+                                        max_diff_bytes,
+                                        ddir,
+                                    )
                                     current["status"] = "applied"
                                     current["applied_at"] = _jobs.time.time()
                                     current["auto_applied"] = True
                                     current["snapshot_path"] = apply_res.get("snapshot_path")
                                     current["error"] = None
+                                    _jobs.schedule_background_cleanup(ddir)
                         except TurnoutError as exc:
                             current["status"] = "completed"
                             current["error"] = None
@@ -735,6 +1038,57 @@ def _start_monitor_thread(
                                 current["warning"] = warn_msg
                     last_activity_wall[0] = max(last_activity_wall[0], _jobs.time.time())
                     current["last_activity_at"] = last_activity_wall[0]
+
+            bname_health = str(
+                current.get("backend") or job_snapshot.get("backend") or ""
+            ).strip()
+            if bname_health:
+                try:
+                    final_status = current.get("status")
+                    if final_status in ("completed", "applied"):
+                        record_backend_success(bname_health, ddir)
+                    elif final_status == "failed" and not stopped and not timed_out:
+                        err_obj = current.get("error")
+                        err_code = (
+                            str(err_obj.get("code") or "")
+                            if isinstance(err_obj, dict)
+                            else ""
+                        )
+                        if current.get("termination_reason") == "rate_limit" or err_code == "SUBAGENT_LIMIT_REACHED":
+                            record_backend_failure(
+                                bname_health,
+                                "rate_limit",
+                                detail=str(
+                                    err_obj.get("message") if isinstance(err_obj, dict) else ""
+                                ),
+                                data_dir=ddir,
+                            )
+                        else:
+                            auth_hit = detect_auth_error(str(parsed.get("summary") or ""))
+                            if not auth_hit:
+                                auth_hit = detect_auth_error(
+                                    _jobs.read_log_tail(lpath, tail_chars=2000)
+                                )
+                            if auth_hit:
+                                record_backend_failure(
+                                    bname_health,
+                                    "auth_error",
+                                    detail=auth_hit,
+                                    data_dir=ddir,
+                                )
+                            elif err_code == "ADAPTER_ERROR":
+                                record_backend_failure(
+                                    bname_health,
+                                    "adapter_error",
+                                    detail=str(
+                                        err_obj.get("message")
+                                        if isinstance(err_obj, dict)
+                                        else ""
+                                    ),
+                                    data_dir=ddir,
+                                )
+                except Exception:
+                    pass
         except Exception as exc:
             if current is None:
                 try:

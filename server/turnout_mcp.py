@@ -1407,6 +1407,21 @@ def main() -> int:
         reattached = []
     if reattached:
         _append_lifecycle_log("reattach", f"count={len(reattached)} jobs={','.join(reattached)}")
+
+    def _run_startup_cleanup() -> None:
+        try:
+            stats = jobs.cleanup_expired()
+            if any(stats.values()):
+                summary = " ".join(f"{k}={v}" for k, v in stats.items() if v)
+                _append_lifecycle_log("cleanup", summary)
+        except Exception as exc:
+            _append_lifecycle_log("cleanup_error", str(exc))
+
+    threading.Thread(
+        target=_run_startup_cleanup,
+        name="turnout-startup-cleanup",
+        daemon=True,
+    ).start()
     try:
         rc = serve_stdio()
     except SystemExit as exc:
